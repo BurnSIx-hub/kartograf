@@ -1137,6 +1137,13 @@ impl App {
             app.settings.export_3d = true;
         }
         if let Some(file) = args.file {
+            // Выгрузка ключом: карта не открылась — отказ, а не «Выгружено» с пустой картой.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !app.open_path(&file) && app.export_args.is_some() {
+                eprintln!("Не выгружено. {}", app.error.as_deref().unwrap_or("карта не открылась"));
+                std::process::exit(1);
+            }
+            #[cfg(target_arch = "wasm32")]
             app.open_path(&file);
         } else if app.test.is_none() && app.shot.is_none() && app.export_args.is_none() && args.plan.is_none() && args.osm.is_none() && args.place.is_none() && app.orphans.is_empty() {
             // Запуск без карты — сразу спросить размер новой.
