@@ -29,6 +29,86 @@ pub struct Part3 {
 pub struct Model3d {
     pub parts: Vec<Part3>,
     pub images: Vec<image::RgbaImage>,
+    /// Верх модели сверху вниз — считается раз ([`Model3d::tops`]).
+    pub tops: std::sync::OnceLock<Tops>,
+}
+
+/// Столбцов в рамке модели по стороне ([`Tops`]).
+const TOPS: usize = 24;
+/// Ровно — в пределах этого (клетки, 12 см).
+const LEVEL: f32 = 0.08;
+/// Площадка: такая доля рамки в одном уровне. У столов, бочек и сундуков — от 0,4, у деревьев и
+/// кустов — не больше 0,06.
+const LEVEL_SHARE: f32 = 0.35;
+
+/// Высота модели сверху по столбцам рамки: на чём стоит предмет, чья середина внутри неё.
+#[derive(Clone, Debug)]
+pub struct Tops {
+    /// Высота столбца; пусто — сквозь него виден пол.
+    h: Vec<Option<f32>>,
+    /// Высота площадки, если модель вообще площадка.
+    level: Option<f32>,
+}
+
+impl Tops {
+    fn of(m: &Model3d) -> Self {
+        let mut h: Vec<Option<f32>> = vec![None; TOPS * TOPS];
+        if let Some([lo, hi]) = m.bounds() {
+            let n = TOPS as f32;
+            let grid = |v: f32, k: usize| (v - lo[k]) / (hi[k] - lo[k]).max(1e-4) * n - 0.5;
+            for part in &m.parts {
+                for t in part.mesh.idx.chunks_exact(3) {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| part.mesh.v[i as usize].p);
+                    let (x, z) = ([a, b, c].map(|p| grid(p[0], 0)), [a, b, c].map(|p| grid(p[2], 2)));
+                    let area = (x[1] - x[0]) * (z[2] - z[0]) - (x[2] - x[0]) * (z[1] - z[0]);
+                    if area.abs() < 1e-9 {
+                        continue;
+                    }
+                    let span = |v: [f32; 3]| {
+                        let (l, r) = (v[0].min(v[1]).min(v[2]).ceil().max(0.0), v[0].max(v[1]).max(v[2]).floor().min(n - 1.0));
+                        (l as usize, if r < l { None } else { Some(r as usize) })
+                    };
+                    let ((i0, Some(i1)), (j0, Some(j1))) = (span(x), span(z)) else { continue };
+                    for j in j0..=j1 {
+                        for i in i0..=i1 {
+                            let (u, v) = (i as f32, j as f32);
+                            let wa = ((x[1] - u) * (z[2] - v) - (x[2] - u) * (z[1] - v)) / area;
+                            let wb = ((x[2] - u) * (z[0] - v) - (x[0] - u) * (z[2] - v)) / area;
+                            let wc = 1.0 - wa - wb;
+                            if wa.min(wb).min(wc) >= -1e-5 {
+                                let y = wa * a[1] + wb * b[1] + wc * c[1];
+                                let cell = &mut h[j * TOPS + i];
+                                *cell = Some(cell.map_or(y, |o| o.max(y)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Площадка — уровень, на котором столбцов больше всего.
+        let mut all: Vec<f32> = h.iter().flatten().copied().collect();
+        all.sort_by(f32::total_cmp);
+        let mut best = (0usize, 0usize);
+        for (i, v) in all.iter().enumerate() {
+            let to = all.partition_point(|w| *w <= v + LEVEL);
+            if to - i > best.1 - best.0 {
+                best = (i, to);
+            }
+        }
+        let level = (best.1 - best.0) as f32 >= LEVEL_SHARE * (TOPS * TOPS) as f32;
+        Self { level: level.then(|| all[(best.0 + best.1) / 2]), h }
+    }
+
+    /// Высота опоры в точке рамки (доли 0–1): ровно вокруг точки — там и стоит; над площадкой с
+    /// посудой и прочим — на ней. Крона, куст, трава — не опора.
+    pub fn at(&self, u: f32, v: f32) -> Option<f32> {
+        let cell = |t: f32| ((t * TOPS as f32).floor().max(0.0) as usize).min(TOPS - 1);
+        let (i, j) = (cell(u), cell(v));
+        let here = self.h[j * TOPS + i]?;
+        let near = |k: usize| k.saturating_sub(1)..=(k + 1).min(TOPS - 1);
+        let flat = near(j).all(|b| near(i).all(|a| self.h[b * TOPS + a].is_some_and(|y| (y - here).abs() <= LEVEL / 2.0)));
+        if flat { Some(here) } else { self.level }
+    }
 }
 
 impl Model3d {
@@ -36,6 +116,30 @@ impl Model3d {
         let mut it = self.parts.iter().flat_map(|p| p.mesh.v.iter().map(|v| v.p)).peekable();
         it.peek()?;
         Some(it.fold([[f32::MAX; 3], [f32::MIN; 3]], |[lo, hi], p| [[lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])]]))
+    }
+
+    /// Верх модели по столбцам: на чём стоят предметы.
+    pub fn tops(&self) -> &Tops {
+        self.tops.get_or_init(|| Tops::of(self))
+    }
+
+    /// Ствол у земли: середина (x, z) и поперечник, клетки. Берётся самая высокая из нижних полос
+    /// модели, что ещё похожа на ствол, — круглая и не шире пятой части рамки: у ели в полосу повыше
+    /// попадают ветви до земли.
+    pub fn foot(&self) -> Option<([f32; 2], f32)> {
+        let [lo, hi] = self.bounds()?;
+        let widest = (hi[0] - lo[0]).max(hi[2] - lo[2]) * 0.2;
+        [0.12, 0.08, 0.05, 0.03, 0.01].into_iter().find_map(|top| {
+            let mut r: Option<[[f32; 2]; 2]> = None;
+            for v in self.parts.iter().flat_map(|p| p.mesh.v.iter()).filter(|v| v.p[1] <= top) {
+                let q = [v.p[0], v.p[2]];
+                r = Some(r.map_or([q, q], |[a, b]| [[a[0].min(q[0]), a[1].min(q[1])], [b[0].max(q[0]), b[1].max(q[1])]]));
+            }
+            let [a, b] = r?;
+            let (w, d) = (b[0] - a[0], b[1] - a[1]);
+            let (big, small) = (w.max(d), w.min(d));
+            (small > 0.02 && big <= widest && big <= small * 1.4).then(|| ([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], big))
+        })
     }
 
     #[cfg(test)]
@@ -804,7 +908,52 @@ mod tests {
                 Part3 { mesh: side, material: Material { look: Look::Color([200, 40, 40]), alpha: Alpha::Opaque, two_sided: true, repeat: true, opacity: 1.0, maps: None } },
             ],
             images: vec![img],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_flat_top_carries_things_and_a_crown_does_not() {
+        let part = |tris: &[[[f32; 3]; 3]]| {
+            let mut mesh = Mesh::default();
+            for t in tris {
+                let at = mesh.v.len() as u32;
+                mesh.v.extend(t.iter().map(|&p| Vertex { p, n: [0.0, 1.0, 0.0], uv: [0.0; 2] }));
+                mesh.idx.extend([at, at + 1, at + 2]);
+            }
+            Part3 { mesh, material: Material { look: Look::Color([90, 90, 90]), alpha: Alpha::Opaque, two_sided: true, repeat: true, opacity: 1.0, maps: None } }
+        };
+        let quad = |x: [f32; 2], z: [f32; 2], y: f32| vec![[[x[0], y, z[0]], [x[1], y, z[0]], [x[1], y, z[1]]], [[x[0], y, z[0]], [x[1], y, z[1]], [x[0], y, z[1]]]];
+        let model = |tris: Vec<[[f32; 3]; 3]>| Model3d { parts: vec![part(&tris)], ..Default::default() };
+        // Стул: сиденье на 0,4 и спинка до 1,0 сзади — свеча встаёт на сиденье, а не на спинку.
+        let mut chair = quad([-0.5, 0.5], [-0.5, 0.5], 0.4);
+        chair.extend(quad([-0.5, 0.5], [-0.5, -0.42], 1.0));
+        let chair = model(chair);
+        assert!((chair.tops().at(0.5, 0.6).unwrap() - 0.4).abs() < 1e-4, "на сиденье");
+        assert_eq!(model(quad([-1.0, 1.0], [-0.5, 0.5], 0.5)).tops().at(0.5, 0.5), Some(0.5));
+        // Крона: листья вразнобой от 1 до 5 клеток — не опора ни в одной точке.
+        let mut leaves = Vec::new();
+        for k in 0..900u32 {
+            let r = |m: u32| (k.wrapping_mul(m) % 997) as f32 / 997.0;
+            let (x, z, y) = (r(7919) * 4.0 - 2.0, r(104_729) * 4.0 - 2.0, 1.0 + r(1_299_709) * 4.0);
+            leaves.extend(quad([x, x + 0.2], [z, z + 0.2], y));
+        }
+        let mut tree = leaves;
+        tree.extend(quad([-0.15, 0.15], [-0.45, -0.15], 0.0));
+        let tree = model(tree);
+        for (u, v) in [(0.5, 0.5), (0.2, 0.7), (0.8, 0.3), (0.35, 0.1)] {
+            assert_eq!(tree.tops().at(u, v), None, "крона держит предмет в {u} {v}");
+        }
+        // Ствол — нижняя полоса: середина и толщина.
+        let (at, d) = tree.foot().unwrap();
+        assert!((at[0]).abs() < 1e-4 && (at[1] + 0.3).abs() < 1e-4 && (d - 0.3).abs() < 1e-4, "{at:?} {d}");
+        // Ель: ветви висят почти до земли — в толщину ствола не идут. Куст без ствола — пусто.
+        let mut spruce = quad([-0.2, 0.2], [-0.2, 0.2], 0.0);
+        spruce.extend(quad([0.5, 2.0], [-0.1, 0.1], 0.06));
+        spruce.extend(quad([-2.0, 2.0], [-2.0, 2.0], 3.0));
+        let (at, d) = model(spruce).foot().unwrap();
+        assert!(at[0].abs() < 1e-4 && (d - 0.4).abs() < 1e-4, "{at:?} {d}");
+        assert!(model(quad([-1.0, 1.0], [-1.0, 1.0], 0.05)).foot().is_none());
     }
 
     #[test]

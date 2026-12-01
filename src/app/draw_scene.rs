@@ -106,8 +106,9 @@ impl App {
     pub(super) fn tree_shade(&mut self) -> Option<std::rc::Rc<Mask>> {
         use std::hash::{Hash, Hasher};
         let m = &self.map;
+        let solid = self.export.as_ref().is_some_and(|e| e.canopies && e.solid());
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (m.rooms.w, m.rooms.h, m.shadows.on, m.shadows.angle.to_bits()).hash(&mut h);
+        (m.rooms.w, m.rooms.h, m.shadows.on, m.shadows.angle.to_bits(), solid).hash(&mut h);
         for p in m.props.iter().filter(|p| p.is_canopy()) {
             p.asset.hash(&mut h);
             (p.shadow, p.canopy).hash(&mut h);
@@ -135,7 +136,7 @@ impl App {
         {
             return trees.clone();
         }
-        let trees = roofs::tree_shade(m).map(std::rc::Rc::new);
+        let trees = roofs::tree_shade(m, solid).map(std::rc::Rc::new);
         self.tree_shade = Some((key, trees.clone()));
         trees
     }
@@ -398,7 +399,19 @@ impl App {
                     // Вариант пня от места дерева: тот же на каждой плитке выгрузки.
                     |s| s[(prop.pos[0] * 7.0 + prop.pos[1] * 13.0).abs() as usize % s.len()].clone(),
                 );
-                let stump = Prop { asset, size: [3.0, 3.0], scale: prop.scale * prop.size[0].max(prop.size[1]) * library::STUMP_SHARE / 3.0, ..prop.clone() };
+                let mut stump = Prop { asset, size: [3.0, 3.0], scale: prop.scale * prop.size[0].max(prop.size[1]) * library::STUMP_SHARE / 3.0, ..prop.clone() };
+                // У дерева с моделью пень — под её стволом и в его толщину: в 3D его закрывает ствол.
+                #[cfg(not(target_arch = "wasm32"))]
+                if map::name_traits(&prop.asset).model
+                    && let Some(m) = self.prop_model(&prop.asset)
+                {
+                    let Some((at, d)) = m.foot() else { continue };
+                    let k = super::props3d::fit(&m, [prop.size[0] * prop.scale, prop.size[1] * prop.scale]);
+                    let (x, z) = (at[0] * k[0] * if prop.flip { -1.0 } else { 1.0 }, at[1] * k[2]);
+                    let (s, c) = prop.rot.to_radians().sin_cos();
+                    stump.pos = [prop.pos[0] + x * c - z * s, prop.pos[1] + x * s + z * c];
+                    stump.scale = (d * k[1]).clamp(0.2, prop.size[0].max(prop.size[1]) * prop.scale * library::STUMP_SHARE) / 3.0;
+                }
                 self.draw_prop(painter, canvas, &stump, Color32::WHITE);
             } else {
                 let tint = prop.tint.map_or(Color32::WHITE, |[r, g, b]| Color32::from_rgb(r, g, b));

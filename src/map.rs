@@ -805,7 +805,7 @@ pub fn layer_by_name(key: &str) -> i16 {
         100
     } else if k.starts_with("crane_") {
         ABOVE_ROOFS
-    } else if key == crate::library::TREE || ["tree", "дерев"].iter().any(|w| k.contains(w)) {
+    } else if key == crate::library::TREE || ["tree", "дерев"].iter().any(|w| k.contains(w)) || model_tree(key) {
         400
     } else {
         LAYER_DEFAULT
@@ -992,7 +992,45 @@ pub fn glow_by_name(key: &str) -> Option<Glow> {
 /// тайлом над токенами без затухания, а в картинке под ним ничего, даже пня.
 pub fn is_bare_tree(key: &str) -> bool {
     let lower = key.to_lowercase();
-    lower.contains("bare_tree") || lower.contains("tree_bare") || lower.ends_with("builtin:tree_bare")
+    lower.contains("bare_tree") || lower.contains("tree_bare") || lower.ends_with("builtin:tree_bare") || (lower.contains("dead_tree") && model_tree(key))
+}
+
+/// Рядом с картинкой лежит её 3D-модель (`.glb`: полки WoW и CC0).
+pub fn own_model(key: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = std::path::Path::new(key);
+        p.is_absolute() && p.with_extension("glb").is_file()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = key;
+        false
+    }
+}
+
+/// Дерево-модель с полки: крона по имени породы. Полка WoW — нет: её деревья остаются предметами,
+/// как были на готовых картах. Мельче полутора клеток — не дерево, а саженец или бонсай.
+pub fn model_tree(key: &str) -> bool {
+    tree_name(&crate::library::label(key)) && !key.to_lowercase().replace('\\', "/").contains("/wow/") && own_model(key)
+}
+
+/// Имя файла — дерево: порода среди слов и ни одного слова про изделие или часть дерева.
+fn tree_name(label: &str) -> bool {
+    const TREES: [&str; 38] = [
+        "tree", "oak", "pine", "spruce", "birch", "maple", "fir", "willow", "elm", "beech", "poplar", "aspen", "cedar", "cypress", "larch", "linden", "alder", "rowan", "palm", "redwood", "sequoia", "дерево", "дуб",
+        "сосна", "ель", "ёлка", "елка", "берёза", "береза", "клён", "клен", "ива", "липа", "осина", "пихта", "кедр", "тополь", "рябина",
+    ];
+    const PARTS: [&str; 34] = [
+        "stump", "log", "logs", "root", "roots", "trunk", "branch", "branches", "leaf", "leaves", "cone", "nut", "bark", "table", "chair", "bench", "stool", "shelf", "barrel", "crate", "chest", "desk", "door", "plank", "planks",
+        "cabinet", "bed", "house", "sapling", "seedling", "пень", "бревно", "корни", "ветка",
+    ];
+    if crate::library::size_from_name(label).is_some_and(|s| s[0].max(s[1]) < 1.5) {
+        return false;
+    }
+    let lower = label.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| TREES.contains(w)) && !words.iter().any(|w| PARTS.contains(w))
 }
 
 /// Сила пола этажа `m` в точке (0–255): местность и пол комнат (в пределах комнат).
@@ -1044,7 +1082,7 @@ pub fn under_floor(ring: &[[f32; 2]], above: &[&Map]) -> bool {
 /// из папки `trees`. Парус, полог и прочее, отмеченное кроной рукой, ствола не имеют.
 pub fn has_trunk(key: &str) -> bool {
     let lower = key.to_lowercase();
-    key == crate::library::TREE || lower.contains("tree") || lower.contains("дерев")
+    key == crate::library::TREE || lower.contains("tree") || lower.contains("дерев") || model_tree(key)
 }
 
 /// Куст: в Foundry уходит тайлом, который качает ветер «Wild Canvas», как крону.
@@ -1240,7 +1278,7 @@ pub fn line_by_name(key: &str) -> bool {
 }
 
 pub fn canopy_by_name(key: &str) -> bool {
-    key == crate::library::TREE || key.contains("/Tree_Tops/")
+    key == crate::library::TREE || key.contains("/Tree_Tops/") || model_tree(key)
 }
 
 /// Что предмет делает по имени своего файла. Имя переводится в нижний регистр и
@@ -1261,6 +1299,8 @@ pub struct NameTraits {
     pub swing: bool,
     pub web: bool,
     pub stairs_shade: bool,
+    /// Своя 3D-модель рядом с картинкой ([`own_model`]).
+    pub model: bool,
 }
 
 pub fn name_traits(key: &str) -> NameTraits {
@@ -1285,6 +1325,7 @@ pub fn name_traits(key: &str) -> NameTraits {
         swing: swing_by_name(key),
         web: web_by_name(key),
         stairs_shade: key.ends_with("stairs_shade"),
+        model: own_model(key),
     };
     SEEN.with(|s| s.borrow_mut().insert(key.into(), t));
     t
@@ -1870,7 +1911,11 @@ impl Label {
 /// (`Sunken_…`) лежит на дне: в картинке карты, и вода «Wild Canvas» идёт поверх него.
 pub fn flat_by_name(key: &str) -> bool {
     let k = crate::library::label(key).to_lowercase();
-    ["rug", "carpet", "mat_", "drone_pad", "floor_fan", "manhole", "shadow", "puddle", "stain", "blood", "decal", "fern_", "lilypad", "cable", "sunken", "submerged", "ковёр", "ковер", "ковр", "тень", "лужа", "кровь", "пятно", "кабел", "утопл", "затонув"].iter().any(|w| k.contains(w))
+    // Папоротник FA — плоский рисунок; со своей моделью он стоит.
+    if k.contains("fern_") && !own_model(key) {
+        return true;
+    }
+    ["rug", "carpet", "mat_", "drone_pad", "floor_fan", "manhole", "shadow", "puddle", "stain", "blood", "decal", "lilypad", "cable", "sunken", "submerged", "ковёр", "ковер", "ковр", "тень", "лужа", "кровь", "пятно", "кабел", "утопл", "затонув"].iter().any(|w| k.contains(w))
 }
 
 /// Падающие тени: свет с одной стороны, тень — смещённый размытый силуэт стен
@@ -3482,6 +3527,30 @@ mod tests {
         assert!(!has_trunk("pack:fa.dungeondraft_pack|textures/objects/Vehicles/Ships/Sails/Sail_Yard_Light_Tan_A1_14x3.webp"));
         assert!(prop("pack:fa.dungeondraft_pack|textures/objects/Nature/Trees/Tree_Tops/Tree_Top_Oak_A_5x5.webp").is_canopy());
         assert!(!Prop { canopy: Some(false), ..prop("builtin:tree") }.is_canopy());
+        // Дерево-модель с полки: крона, высокий слой; папоротник с моделью стоит, без неё — плоский.
+        let dir = std::env::temp_dir().join(format!("kartograf-model-tree-{}", std::process::id()));
+        let wow = dir.join("wow");
+        std::fs::create_dir_all(&wow).unwrap();
+        let shelf = |d: &std::path::Path, name: &str, model: bool| {
+            let png = d.join(format!("{name}.png"));
+            std::fs::write(&png, b"").unwrap();
+            if model {
+                std::fs::write(png.with_extension("glb"), b"").unwrap();
+            }
+            png.to_string_lossy().into_owned()
+        };
+        let oak = prop(&shelf(&dir, "oak_7.35x7.8", true));
+        assert!(oak.is_canopy() && has_trunk(&oak.asset) && oak.layer() == 400 && !oak.own_tile());
+        assert!(!prop(&shelf(&dir, "pine_6.3x6.7", false)).is_canopy(), "картинка без модели — как была");
+        assert!(!prop(&shelf(&wow, "Elwynn_Pine_01_2.08x1.91", true)).is_canopy(), "деревья WoW — как были");
+        for plain in ["oak_table_1.6x0.8", "pine_stump_1.6x1.6", "birch_0.4x0.4", "stump_1.01x0.92", "fire_2x2"] {
+            assert!(!prop(&shelf(&dir, plain, true)).is_canopy(), "{plain}");
+        }
+        assert!(is_bare_tree(&shelf(&dir, "dead_tree_3.84x5.69", true)));
+        let fern = prop(&shelf(&dir, "fern_0.93x0.97", true));
+        assert!(fern.own_tile() && fern.casts_shadow() && !flat_by_name(&fern.asset));
+        assert!(flat_by_name(&shelf(&dir, "fern_big_1.5x1.6", false)) && flat_by_name("pack:fa.dungeondraft_pack|textures/objects/Fern_A_1x1.webp"));
+        let _ = std::fs::remove_dir_all(&dir);
         // Слой по имени: ковёр на полу, дерево выше обычного, своё — как выбрано.
         assert_eq!(prop("pack:fa.dungeondraft_pack|textures/objects/Rug_Round_A.webp").layer(), 100);
         assert_eq!(prop("builtin:tree").layer(), 400);

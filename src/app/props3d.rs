@@ -656,19 +656,27 @@ impl App {
     }
 }
 
-/// Предмет для укладки в 3D: середина, рамка (клетки), поворот (градусы) и верх его модели над
-/// его же низом (клетки; нет модели — плоский).
+/// Предмет для укладки в 3D: середина, рамка (клетки), поворот (градусы) и модель (нет модели —
+/// плоский).
 pub(super) struct Rest {
     pub pos: [f32; 2],
     pub size: [f32; 2],
     pub rot: f32,
-    pub top: Option<f32>,
+    pub flip: bool,
+    pub model: Option<Arc<Model3d>>,
+}
+
+impl Rest {
+    pub(super) fn new(p: &Prop, model: Option<Arc<Model3d>>) -> Self {
+        Self { pos: p.pos, size: [p.size[0] * p.scale, p.size[1] * p.scale], rot: p.rot, flip: p.flip, model }
+    }
 }
 
 /// На какой высоте над полом стоит каждый предмет (клетки), по порядку рисования на карте (снизу
 /// вверх): на 2D-карте «на столе» — просто слой выше, в 3D подсвечник иначе провалился бы под стол.
-/// Предмет встаёт на верх модели, что ниже его по порядку, если его середина внутри её рамки и сам
-/// он меньше её; таких несколько — на самую высокую.
+/// Предмет встаёт на модель, что ниже его по порядку, если его середина внутри её рамки и сам
+/// он меньше её; таких несколько — на самую высокую. Держит ровный верх ([`model3d::Tops`]): стол,
+/// бочка, пень, сиденье стула. Дерево и куст не держат — гриб под дубом остаётся на земле.
 pub(super) fn rests(items: &[Rest]) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::with_capacity(items.len());
     // Окно 3D укладывает заново при каждой правке предметов: поворот — один раз на предмет.
@@ -677,7 +685,7 @@ pub(super) fn rests(items: &[Rest]) -> Vec<f32> {
         let area = it.size[0] * it.size[1];
         let mut h = 0.0f32;
         for (j, under) in items[..i].iter().enumerate() {
-            let Some(top) = under.top else { continue };
+            let Some(model) = &under.model else { continue };
             if under.size[0] * under.size[1] <= area {
                 continue;
             }
@@ -686,7 +694,10 @@ pub(super) fn rests(items: &[Rest]) -> Vec<f32> {
             let (dx, dy) = (it.pos[0] - under.pos[0], it.pos[1] - under.pos[1]);
             let (lx, ly) = (dx * c - dy * s, dx * s + dy * c);
             if lx.abs() <= under.size[0] / 2.0 && ly.abs() <= under.size[1] / 2.0 {
-                h = h.max(out[j] + top);
+                let u = lx / under.size[0].max(1e-3) * if under.flip { -1.0 } else { 1.0 } + 0.5;
+                if let Some(top) = model.tops().at(u, ly / under.size[1].max(1e-3) + 0.5) {
+                    h = h.max(out[j] + top * fit(model, under.size)[1]);
+                }
             }
         }
         out.push(h);
@@ -720,7 +731,15 @@ mod tests {
 
     #[test]
     fn a_candle_stands_on_the_table_under_it_and_a_chair_beside_stays_on_the_floor() {
-        let r = |pos: [f32; 2], size: [f32; 2], rot: f32, top: Option<f32>| Rest { pos, size, rot, top };
+        // Ящик: ровный верх во всю рамку на высоте `top`.
+        let slab = |size: [f32; 2], top: f32| {
+            let (x, z) = (size[0] / 2.0, size[1] / 2.0);
+            let v = [[-x, top, -z], [x, top, -z], [x, top, z], [-x, top, z]].map(|p| crate::scene3d::Vertex { p, n: [0.0, 1.0, 0.0], uv: [0.0; 2] });
+            let mesh = crate::scene3d::Mesh { v: v.to_vec(), idx: vec![0, 2, 1, 0, 3, 2] };
+            let material = crate::scene3d::Material { look: crate::scene3d::Look::Color([9, 9, 9]), alpha: crate::scene3d::Alpha::Opaque, two_sided: true, repeat: true, opacity: 1.0, maps: None };
+            Arc::new(Model3d { parts: vec![model3d::Part3 { mesh, material }], ..Default::default() })
+        };
+        let r = |pos: [f32; 2], size: [f32; 2], rot: f32, top: Option<f32>| Rest { pos, size, rot, flip: false, model: top.map(|t| slab(size, t)) };
         let items = [
             r([5.0, 5.0], [2.0, 1.0], 90.0, Some(0.5)), // стол, повёрнут: вдоль y
             r([5.0, 5.8], [0.2, 0.2], 0.0, Some(0.3)),  // подсвечник у края — внутри повёрнутого стола

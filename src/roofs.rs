@@ -905,7 +905,9 @@ pub const TREE_HEIGHT: f32 = 1.0;
 /// Под крышами (своими и OSM) тени нет: пол там под крышей, а дерево у стены
 /// клало тень в комнату. Где уже лежит нарисованная тень (дома, кисть), крона
 /// темнит лишь до своей силы, а не поверх: тень в тени не гуще.
-pub fn tree_shade(m: &map::Map) -> Option<crate::mask::Mask> {
+///
+/// `solid` — снимок для 3D: у дерева с моделью тени на полу нет, её бросает сама модель.
+pub fn tree_shade(m: &map::Map, solid: bool) -> Option<crate::mask::Mask> {
     let sh = &m.shadows;
     if !sh.on {
         return None;
@@ -930,7 +932,7 @@ pub fn tree_shade(m: &map::Map) -> Option<crate::mask::Mask> {
             }
         }
     };
-    for p in m.props.iter().filter(|p| p.is_canopy() && p.casts_shadow()) {
+    for p in m.props.iter().filter(|p| p.is_canopy() && p.casts_shadow() && !(solid && map::name_traits(&p.asset).model)) {
         let d = p.size[0].max(p.size[1]) * p.scale;
         if d <= 0.0 {
             continue;
@@ -2190,7 +2192,7 @@ mod tests {
         // Дом с плоской крышей там, куда легла бы тень второго дерева.
         let wall = vec![vec![[19.0, 7.0], [26.0, 7.0], [26.0, 14.0], [19.0, 14.0]]];
         m.outline_roofs.push(OutlineRoof { pieces: vec![RoofPiece { rings: wall, form: RoofForm::Flat, paint: "grey".into(), height: 3.0, eaves: 3.0, down: None, across: false, overhang: None }] });
-        let s = tree_shade(&m).expect("тени крон нет");
+        let s = tree_shade(&m, false).expect("тени крон нет");
         let res = crate::mask::RES as f32;
         let at = |x: f32, y: f32| s.get((x * res) as isize, (y * res) as isize);
         let dir = { let l = m.shadows.light(); [-l[0], -l[1]] };
@@ -2201,9 +2203,9 @@ mod tests {
         // Нарисованная тень гуще кроны — крона её не темнит.
         let mut shaded = m.clone();
         shaded.shade = Some(crate::mask::Mask::filled(m.rooms.w, m.rooms.h, 200));
-        assert_eq!(tree_shade(&shaded).map_or(0, |s| s.values().max().unwrap_or(0)), 0);
+        assert_eq!(tree_shade(&shaded, false).map_or(0, |s| s.values().max().unwrap_or(0)), 0);
         m.shadows.on = false;
-        assert!(tree_shade(&m).is_none());
+        assert!(tree_shade(&m, false).is_none());
     }
 
     #[test]

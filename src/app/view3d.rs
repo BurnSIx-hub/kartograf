@@ -1468,10 +1468,7 @@ impl App {
             let items: Vec<props3d::Rest> = here
                 .iter()
                 .map(|&i| {
-                    let p = &plans[i].2;
-                    let size = [p.size[0] * p.scale, p.size[1] * p.scale];
-                    let top = found[i].as_ref().and_then(|(_, m)| m.bounds().map(|[_, hi]| hi[1] * props3d::fit(m, size)[1]));
-                    props3d::Rest { pos: p.pos, size, rot: p.rot, top }
+                    props3d::Rest::new(&plans[i].2, found[i].as_ref().map(|(_, m)| m.clone()))
                 })
                 .collect();
             for (i, h) in here.iter().zip(props3d::rests(&items)) {

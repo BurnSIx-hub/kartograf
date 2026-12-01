@@ -550,7 +550,7 @@ impl App {
         // Предметы с 3D-моделью (полки WoW и CC0): их тайлам — модель 3D Canvas рядом со сценой.
         #[cfg(not(target_arch = "wasm32"))]
         let models3d = if e.three_d && e.canopies && !chunk {
-            let keys: Vec<String> = (0..n).flat_map(|k| self.export_level(e, k).props.iter().filter(|p| p.own_tile()).map(|p| p.asset.clone()).collect::<Vec<_>>()).collect();
+            let keys: Vec<String> = (0..n).flat_map(|k| self.export_level(e, k).props.iter().filter(|p| p.own_tile() || (p.is_canopy() && map::name_traits(&p.asset).model)).map(|p| p.asset.clone()).collect::<Vec<_>>()).collect();
             self.models_for(keys)
         } else {
             Default::default()
@@ -753,6 +753,19 @@ impl App {
                     tile.ground = true;
                     tile.fade = false;
                 }
+                // Дерево с моделью: в 2D крона над токенами, в 3D модель стоит на земле.
+                #[cfg(not(target_arch = "wasm32"))]
+                if prop.is_canopy()
+                    && let Some(found) = models3d.get(&prop.asset)
+                {
+                    set_model(&mut tile, &prop.asset, size, found, &e.dir, &mut model_srcs, &mut files)?;
+                    tile.model_base = Some(ground3d.as_ref().map_or(0.0, |g| g.at(prop.pos)));
+                    tile.prop = map.props.iter().position(|q| std::ptr::eq(q, prop));
+                    modelled.0 += 1;
+                    if self.on_wow_shelf(&prop.asset) {
+                        modelled.1 += 1;
+                    }
+                }
                 tiles.push(tile);
             }
             // Паутина и сундуки — тайлами на полу: паутину покачивает, сундук
@@ -770,11 +783,7 @@ impl App {
             } else {
                 let rest: Vec<super::props3d::Rest> = items
                     .iter()
-                    .map(|p| {
-                        let size = [p.size[0] * p.scale, p.size[1] * p.scale];
-                        let top = models3d.get(&p.asset).and_then(|(m, _)| m.bounds().map(|[_, hi]| hi[1] * super::props3d::fit(m, size)[1]));
-                        super::props3d::Rest { pos: p.pos, size, rot: p.rot, top }
-                    })
+                    .map(|p| super::props3d::Rest::new(p, models3d.get(&p.asset).map(|(m, _)| m.clone())))
                     .collect();
                 super::props3d::rests(&rest)
             };
@@ -817,22 +826,8 @@ impl App {
                 #[cfg(target_arch = "wasm32")]
                 let _ = idx;
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some((model, file)) = models3d.get(&prop.asset) {
-                    let src = match model_srcs.get(&prop.asset) {
-                        Some(s) => s.clone(),
-                        None => {
-                            let bytes = std::fs::read(file).map_err(|x| format!("{}: {x}", file.display()))?;
-                            let tag = export::content_tag(&bytes);
-                            let path = export::shared_dir(&e.dir).join(format!("{}_{}.glb", export::asset_stem(&prop.asset), &tag[..tag.len().min(8)]));
-                            let s = export::asset_src(&path);
-                            files.push((path, bytes));
-                            model_srcs.insert(prop.asset.clone(), s.clone());
-                            s
-                        }
-                    };
-                    let fit = super::props3d::fit(model, size);
-                    let tall = model.bounds().map_or(0.1, |[lo, hi]| (hi[1] - lo[1]).max(0.01)) * fit[1];
-                    tile.model = Some((src, tall));
+                if let Some(found) = models3d.get(&prop.asset) {
+                    set_model(&mut tile, &prop.asset, size, found, &e.dir, &mut model_srcs, &mut files)?;
                     modelled.0 += 1;
                     if self.on_wow_shelf(&prop.asset) {
                         modelled.1 += 1;
@@ -1501,6 +1496,35 @@ fn roof_model(tile: &mut export::RoofTile, roof: &crate::scene3d::Roof3, bytes: 
     tile.model = Some((export::foundry_src(&path), hi[1] - lo[1]));
     tile.model_base = Some(lo[1]);
     files.push((path, glb));
+    Ok(())
+}
+
+/// Тайлу предмета — его модель: `.glb` в общей папке ассетов (одна на вид предмета, `srcs`) и
+/// высота в клетках при рамке `size`.
+#[cfg(not(target_arch = "wasm32"))]
+fn set_model(
+    tile: &mut export::RoofTile,
+    key: &str,
+    size: [f32; 2],
+    (model, file): &(std::sync::Arc<crate::model3d::Model3d>, PathBuf),
+    dir: &Path,
+    srcs: &mut std::collections::HashMap<String, String>,
+    files: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), String> {
+    let src = match srcs.get(key) {
+        Some(s) => s.clone(),
+        None => {
+            let bytes = std::fs::read(file).map_err(|x| format!("{}: {x}", file.display()))?;
+            let tag = export::content_tag(&bytes);
+            let path = export::shared_dir(dir).join(format!("{}_{}.glb", export::asset_stem(key), &tag[..tag.len().min(8)]));
+            let s = export::asset_src(&path);
+            files.push((path, bytes));
+            srcs.insert(key.to_owned(), s.clone());
+            s
+        }
+    };
+    let tall = model.bounds().map_or(0.1, |[lo, hi]| (hi[1] - lo[1]).max(0.01)) * super::props3d::fit(model, size)[1];
+    tile.model = Some((src, tall));
     Ok(())
 }
 
