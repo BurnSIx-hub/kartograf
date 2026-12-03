@@ -3,7 +3,7 @@
   "title": "🔥 Картограф",
   "version": "0.0.1",
   "compatibility": { "minimum": "14", "verified": "14" },
-  "description": "Редактор карт Картограф внутри Foundry: тот же код, что у программы, собранный в WebAssembly. Только у Мастера.",
+  "description": "Редактор карт Картограф внутри Foundry. Доступен только Мастеру.",
   "authors": [{ "name": "Vyazn & Claude" }],
   "url": "https://github.com/BurnSIx-hub/kartograf",
   "manifest": "https://github.com/BurnSIx-hub/kartograf-releases/releases/latest/download/module.json",
@@ -11,6 +11,10 @@
   "license": "LICENSE",
   "esmodules": ["scripts/main.js"],
   "socket": true,
+  "languages": [
+    { "lang": "ru", "name": "Русский", "path": "lang/ru.json" },
+    { "lang": "en", "name": "English", "path": "lang/en.json" }
+  ],
   "relationships": {
     "requires": [{ "id": "burn-living-map", "type": "module", "manifest": "https://github.com/BurnSIx-hub/burn-living-map/releases/latest/download/module.json", "compatibility": { "minimum": "0.32.2" } }]
   }

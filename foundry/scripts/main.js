@@ -12,8 +12,8 @@ function build() {
   root.style.cssText = "position:fixed;inset:0;z-index:2147483000;background:#1b1b1b;display:flex;flex-direction:column";
   root.innerHTML = `
     <div style="display:flex;align-items:center;gap:8px;padding:4px 8px;background:#111;color:#ddd;font:13px sans-serif">
-      <span>🔥 Картограф</span><span id="kartograf-status" style="opacity:.6"></span>
-      <button type="button" id="kartograf-close" style="margin-left:auto;width:auto;line-height:20px;padding:0 10px">Закрыть</button>
+      <span>${tr("Title")}</span><span id="kartograf-status" style="opacity:.6"></span>
+      <button type="button" id="kartograf-close" style="margin-left:auto;width:auto;line-height:20px;padding:0 10px">${tr("Close")}</button>
     </div>
     <canvas id="kartograf-canvas" tabindex="0" style="flex:1;width:100%;height:100%;outline:none"></canvas>`;
   document.body.append(root);
@@ -51,15 +51,15 @@ export async function open() {
   restore().catch((err) => console.warn(`${MODULE_ID} | паки не восстановились`, err));
   if (!started) {
     const status = root.querySelector("#kartograf-status");
-    status.textContent = "загрузка…";
+    status.textContent = tr("Loading");
     const t = performance.now();
     // Настройки и автосейв редактор читает при запуске — сначала список данных.
     started = dataPreload()
       .catch((err) => console.warn(`${MODULE_ID} | данные редактора не подгрузились`, err))
       .then(() => import(`../pkg/kartograf.js`))
       .then((m) => m.default({ module_or_path: `modules/${MODULE_ID}/pkg/kartograf_bg.wasm` }))
-      .then(() => { status.textContent = `загружен за ${((performance.now() - t) / 1000).toFixed(1)} с`; })
-      .catch((err) => { status.textContent = "не загрузился, подробности в консоли"; console.error(`${MODULE_ID} |`, err); started = null; });
+      .then(() => { status.textContent = tr("Loaded", { seconds: ((performance.now() - t) / 1000).toFixed(1) }); })
+      .catch((err) => { status.textContent = tr("LoadFailed"); console.error(`${MODULE_ID} |`, err); started = null; });
   }
   root.querySelector("#kartograf-canvas").focus();
   return started;
@@ -86,6 +86,7 @@ const INSPECT = "burn-cinema.inspect";
 const INSPECT_STORE = "burn-inspect-secret";
 const KEEP_FIELDS = ["name", "navigation", "navName", "navOrder", "environment", "playlist", "playlistSound", "journal", "journalEntryPage", "fog"];
 const FOLDER = "Картограф";
+const tr = (key, data) => game.i18n.format(`KARTOGRAF.${key}`, data);
 
 function lastScene() {
   return game.scenes.get(game.settings.get(MODULE_ID, "lastScene"));
@@ -128,12 +129,12 @@ async function applyScene(scene, old, { source } = {}) {
   let doc;
   if (old) {
     doc = await refresh(old, scene);
-    ui.notifications.info(`Картограф: сцена «${doc.name}» обновлена`);
+    ui.notifications.info(tr("SceneUpdated", { name: doc.name }));
   } else {
     const folder = game.folders.find((f) => f.type === "Scene" && f.name === FOLDER) ?? (await Folder.implementation.create({ name: FOLDER, type: "Scene" }));
     Object.assign(scene, { folder: folder.id, navigation: false });
     doc = await Scene.implementation.create(scene, { keepEmbeddedIds: true });
-    ui.notifications.info(`Картограф: сцена «${doc.name}» создана`);
+    ui.notifications.info(tr("SceneCreated", { name: doc.name }));
   }
   await game.settings.set(MODULE_ID, "lastScene", doc.id);
   await inspectStore(doc);
@@ -155,16 +156,16 @@ function inspectGate(scene) {
   const cinema = game.modules.get("burn-cinema");
   if (cinema?.active && CONFIG.RegionBehavior.dataModels[INSPECT]) {
     if (foundry.utils.isNewerVersion("1.3.1", cinema.version)) {
-      ui.notifications.warn(`Картограф: зонам осмотра нужен 🔥 Cinema 1.3.1, а включён ${cinema.version} — тексты не покажутся`, { permanent: true });
+      ui.notifications.warn(tr("CinemaOld", { version: cinema.version }), { permanent: true });
     } else if (foundry.utils.isNewerVersion("1.3.2", cinema.version) && zones.some((r) => r.flags?.[MODULE_ID]?.inspect?.tile)) {
       // Мост осмотра в 3D Canvas работает через открытый API 🔥 Cinema 1.3.2; без него в 3D
       // осмотр молчит, а в 2D всё как было.
-      ui.notifications.warn(`Картограф: в 3D-виде предметы осматриваются с 🔥 Cinema 1.3.2, а включён ${cinema.version} — в 2D осмотр работает`, { permanent: true });
+      ui.notifications.warn(tr("CinemaOld3D", { version: cinema.version }), { permanent: true });
     }
     return;
   }
   scene.regions = scene.regions.filter((r) => !zones.includes(r));
-  ui.notifications.warn(`Картограф: зон осмотра ${zones.length} пропущено — в мире не включён 🔥 Cinema. Включи модуль и обнови сцену из выгрузки.`, { permanent: true });
+  ui.notifications.warn(tr("CinemaMissing", { count: zones.length }), { permanent: true });
 }
 
 // Память осмотров (флаг `inspectSeen` поведения, его ведёт 🔥 Cinema) — состояние игры: при
@@ -217,13 +218,13 @@ async function credits(doc) {
     if (c.url) parts.push(link(c.url));
     return `<li><strong>${esc(c.what)}</strong>${parts.length ? " — " + parts.join(" — ") : ""}${c.note ? `<br><em>${esc(c.note)}</em>` : ""}</li>`;
   };
-  const content = `<p>Что использовано в этой сцене и чьё оно.</p><ul>${list.map(item).join("")}</ul><p>Карта сделана в Картографе.</p>`;
-  const name = `Авторы — ${doc.name}`;
+  const content = `<p>${tr("CreditsIntro")}</p><ul>${list.map(item).join("")}</ul><p>${tr("CreditsOutro")}</p>`;
+  const name = tr("CreditsName", { name: doc.name });
   let entry = game.journal.find((j) => j.flags?.[MODULE_ID]?.creditsFor === doc.id);
   if (entry) {
     const page = entry.pages.contents[0];
     if (page) await page.update({ "text.content": content });
-    else await entry.createEmbeddedDocuments("JournalEntryPage", [{ name: "Авторы", type: "text", text: { content } }]);
+    else await entry.createEmbeddedDocuments("JournalEntryPage", [{ name: tr("CreditsPage"), type: "text", text: { content } }]);
     if (entry.name !== name) await entry.update({ name });
   } else {
     const folder = game.folders.find((f) => f.type === "JournalEntry" && f.name === FOLDER) ?? (await Folder.implementation.create({ name: FOLDER, type: "JournalEntry" }));
@@ -232,7 +233,7 @@ async function credits(doc) {
       folder: folder.id,
       ownership: { default: CONST.DOCUMENT_OWNERSHIP_LEVELS.OBSERVER },
       flags: { [MODULE_ID]: { creditsFor: doc.id } },
-      pages: [{ name: "Авторы", type: "text", text: { content } }],
+      pages: [{ name: tr("CreditsPage"), type: "text", text: { content } }],
     });
   }
   if (!doc.journal) await doc.update({ journal: entry.id });
@@ -303,7 +304,7 @@ async function fromExport() {
     current: "kartograf",
     callback: (path) => importExport(path).catch((err) => {
       console.error(`${MODULE_ID} | из выгрузки`, err);
-      ui.notifications.error("Картограф: сцена из выгрузки не получилась, подробности в консоли");
+      ui.notifications.error(tr("ImportFailed"));
     })
   }).render({ force: true });
 }
@@ -355,16 +356,16 @@ async function chooseScene(scene, path) {
   const esc = foundry.utils.escapeHTML ?? ((s) => s);
   const opts = game.scenes.contents.slice().sort((a, b) => a.name.localeCompare(b.name, "ru"))
     .map((s) => `<option value="${s.id}"${s === same ? " selected" : ""}>${esc(s.name)}${s.folder ? ` — ${esc(s.folder.name)}` : ""}</option>`).join("");
-  const content = `<p>Выгрузка <b>${esc(path)}</b></p>
-    <div class="form-group"><label>Куда</label><select name="target"><option value=""${same ? "" : " selected"}>Новая сцена (папка «${FOLDER}»)</option>${opts}</select></div>
-    <p class="hint">Обновляемая сцена сохранит фишки, заметки, рисунки, шаблоны, звуки, своё имя, тьму и свет (пока на карте не сменят «Свет сцены»), музыку и место в навигации. Если карта выросла, фишки сдвинутся вслед за ней.</p>`;
+  const content = `<p>${tr("Export")} <b>${esc(path)}</b></p>
+    <div class="form-group"><label>${tr("Target")}</label><select name="target"><option value=""${same ? "" : " selected"}>${tr("NewScene", { folder: FOLDER })}</option>${opts}</select></div>
+    <p class="hint">${tr("UpdateHint")}</p>`;
   const res = await foundry.applications.api.DialogV2.wait({
-    window: { title: "Картограф: сцена из выгрузки" },
+    window: { title: tr("ImportTitle") },
     position: { width: 520 },
     content,
     buttons: [
-      { action: "ok", label: "Готово", icon: "fa-solid fa-check", default: true, callback: (e, button) => button.form.elements.target.value },
-      { action: "cancel", label: "Отмена", icon: "fa-solid fa-xmark" }
+      { action: "ok", label: tr("Confirm"), icon: "fa-solid fa-check", default: true, callback: (e, button) => button.form.elements.target.value },
+      { action: "cancel", label: tr("Cancel"), icon: "fa-solid fa-xmark" }
     ],
     rejectClose: false
   });
@@ -403,7 +404,7 @@ async function chests(scene) {
   if (!marked.length) return;
   const api = game.modules.get("item-piles")?.active ? game.itempiles?.API : null;
   if (!api?.createItemPile) {
-    ui.notifications.info("Картограф: сундуки откроются, если включить модуль Item Piles");
+    ui.notifications.info(tr("NeedItemPiles"));
     return;
   }
   const grid = scene.grid.size;
@@ -418,9 +419,9 @@ async function chests(scene) {
         sceneId: scene.id,
         position: { x, y },
         createActor: true,
-        actorOverrides: { name: "Сундук" },
+        actorOverrides: { name: tr("Chest") },
         tokenOverrides: {
-          name: "Сундук",
+          name: tr("Chest"),
           displayName: CONST.TOKEN_DISPLAY_MODES.OWNER,
           width: t.width / grid, height: t.height / grid,
           rotation: t.rotation ?? 0,
@@ -556,7 +557,7 @@ async function toggleLight(sceneId, lightId) {
 
 function requestToggle(doc) {
   if (game.user.isGM) return toggleLight(doc.parent.id, doc.id);
-  if (!game.users.activeGM) return ui.notifications.warn("Картограф: огонь переключит Мастер — его сейчас нет в игре");
+  if (!game.users.activeGM) return ui.notifications.warn(tr("NoGM"));
   game.socket.emit(SOCKET, { action: "light", scene: doc.parent.id, light: doc.id });
 }
 
@@ -713,7 +714,7 @@ function pick(accept, multiple) {
         fsaBlocked();
         // Пока жест пользователя ещё действует, сразу открываем обычное окно; иначе просим нажать ещё раз.
         if (navigator.userActivation?.isActive) pickInput(accept, multiple);
-        else ui.notifications?.warn("Картограф: этот браузер не даёт читать паки через новое окно выбора. Нажмите «добавить пак» ещё раз — откроется обычное окно.");
+        else ui.notifications?.warn(tr("PickerPack"));
       });
     return;
   }
@@ -797,7 +798,7 @@ function pickFolder() {
         console.warn(`${MODULE_ID} | новое окно выбора папки не сработало — обычное`, err);
         if (err.name === "NotAllowedError" || err.name === "SecurityError") fsaBlocked();
         if (navigator.userActivation?.isActive) pickFolderInput();
-        else ui.notifications?.warn("Картограф: выберите папку ещё раз — откроется обычное окно.");
+        else ui.notifications?.warn(tr("PickerFolder"));
       });
     return;
   }
@@ -1003,7 +1004,7 @@ function dataPut(p, bytes) {
         await upload(p, data.get(p) ?? new Uint8Array(0));
       } catch (err) {
         console.error(`${MODULE_ID} | ${p} не записался`, err);
-        ui.notifications?.error(`Картограф: файл ${p} не записался в данные Foundry, подробности в консоли`);
+        ui.notifications?.error(tr("WriteFailed", { path: p }));
       }
     }
     u.busy = false;
@@ -1482,7 +1483,7 @@ Hooks.once("init", () => {
   game.settings.register(MODULE_ID, "lastScene", { scope: "world", config: false, type: String, default: "" });
   window.kartografLastScene = () => lastScene()?.name ?? null;
   window.kartografToScene = (files, update) => {
-    toScene(files, update).catch((err) => { console.error(`${MODULE_ID} | на сцену`, err); ui.notifications.error("Картограф: сцена не создалась, подробности в консоли"); });
+    toScene(files, update).catch((err) => { console.error(`${MODULE_ID} | на сцену`, err); ui.notifications.error(tr("SceneFailed")); });
   };
   // `takeFolder(имя, [[путь, File]…])` — своя папка без окна выбора (для проверок и макросов).
   // `importExport(путь к .json, id сцены | "")` — сцена из выгрузки без окна (для проверок и макросов).
@@ -1508,13 +1509,13 @@ Hooks.on("renderSceneDirectory", (app, html) => {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "kartograf-open";
-  btn.innerHTML = `<i class="fa-solid fa-map"></i> Картограф`;
+  btn.innerHTML = `<i class="fa-solid fa-map"></i> ${tr("Name")}`;
   btn.addEventListener("click", () => open());
   const imp = document.createElement("button");
   imp.type = "button";
   imp.className = "kartograf-import";
-  imp.innerHTML = `<i class="fa-solid fa-file-import"></i> Из выгрузки`;
-  imp.dataset.tooltip = "Сцена из выгрузки Картографа в данных Foundry — новая или поверх старой";
+  imp.innerHTML = `<i class="fa-solid fa-file-import"></i> ${tr("FromExport")}`;
+  imp.dataset.tooltip = tr("FromExportHint");
   imp.addEventListener("click", () => fromExport());
   const header = el.querySelector(".directory-header .header-actions") ?? el.querySelector(".directory-header") ?? el;
   header.append(btn, imp);
