@@ -3098,6 +3098,60 @@ mod tests {
         }
     }
 
+    /// Чужой человек без своей папки и паков: каждый генератор (кроме киберпанка — он
+    /// без своего набора спрятан) во всех вариантах берёт только встроенные картинки.
+    /// Ключ `set:`, `pack:`, путь к файлу или несуществующий `builtin:` — дыра на карте.
+    #[test]
+    fn every_generator_uses_only_builtin_pictures() {
+        use crate::plan::{CaveKind, District, DungeonKind, Hills, Season};
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => {
+                    let lower = s.to_lowercase();
+                    let picture = [".webp", ".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e));
+                    if picture || s.starts_with(library::BUILTIN) || s.starts_with(library::SET) || s.starts_with("pack:") || s.starts_with(library::TINT) {
+                        out.push(s.clone());
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut variants: Vec<Options> = Vec::new();
+        for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::Cyber) {
+            let base = Options { kind, ..Default::default() };
+            variants.push(base.clone());
+            match kind {
+                Kind::Cave => variants.extend(CaveKind::ALL.map(|cave| Options { cave, ..base.clone() })),
+                Kind::Dungeon => variants.extend(DungeonKind::ALL.map(|dungeon| Options { dungeon, ..base.clone() })),
+                Kind::Town => variants.extend(District::ALL.into_iter().flat_map(|district| Season::ALL.map(|season| Options { district, season, ..base.clone() }))),
+                Kind::Forest => variants.extend(Season::ALL.into_iter().flat_map(|season| Hills::ALL.map(|hills| Options { season, hills, ..base.clone() }))),
+                _ => variants.extend(Season::ALL.map(|season| Options { season, ..base.clone() })),
+            }
+        }
+        let mut holes: Vec<String> = Vec::new();
+        for o in &variants {
+            for (seed, size) in [("а", [40, 30]), ("б", [60, 60]), ("в", [24, 24])] {
+                let o = Options { seed: seed.into(), ..o.clone() };
+                let mut m = Map::new(size[0], size[1]);
+                let plan = Plan::random(&o, size);
+                build(&mut m, &plan, 0, Palette::builtin()).unwrap();
+                let mut keys = Vec::new();
+                walk(&serde_json::from_str(&m.to_json()).unwrap(), &mut keys);
+                for k in keys {
+                    let inner = library::untint(&k).1;
+                    if !library::is_builtin_key(inner) {
+                        holes.push(format!("{:?}/{:?}/{:?}/{:?}/{:?} {seed}: {k}", o.kind, o.season, o.cave, o.dungeon, o.district));
+                    }
+                }
+            }
+        }
+        holes.sort();
+        holes.dedup();
+        assert!(holes.is_empty(), "дыры у чужого ({}):\n{}", holes.len(), holes.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
     #[test]
     fn caves_and_dungeons_have_a_way_out() {
         for seed in ["а", "б", "в", "г"] {

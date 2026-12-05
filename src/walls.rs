@@ -374,7 +374,8 @@ pub(super) fn town_wall(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Str
 
     // ----- улица вдоль стены и поле -----
     let lane = Room { x: 0, y: wy + THICK, w, h: LANE };
-    let stuff = ["cart", "hay", "crate", "barrel", "sacks", "water_barrel", "firewood_pile"];
+    // Сено, бочка с водой, поленница — только если картинка есть (своя): встроенных нет.
+    let stuff: Vec<&str> = ["cart", "hay", "crate", "barrel", "sacks", "water_barrel", "firewood_pile"].into_iter().filter(|n| !missing(n)).collect();
     for _ in 0..(w / 9).max(2) {
         let n = pick(rng, &stuff);
         by_side(m, &mut sp, rng, lane, n, 0.8, false, &[0]);
