@@ -126,7 +126,8 @@ pub const BUILTIN_OBJECTS: [(&str, &str, [f32; 2], &[u8]); 54] = [
 
 /// Стены, зашитые в программу: имя, подпись, толщина в клетках, байты. Картинка —
 /// полоса гребня стены, бесшовная по длине, высотой «толщина × 256» с обводкой
-/// по краям, как в паках FA (`tools/walls.py`).
+/// по краям, как в паках FA (`tools/walls.py`); исходные текстуры — ambientCG CC0,
+/// сборка всех стен и проёмов — `tools/walls_cc0.py`.
 pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 21] = [
     ("wall_stone_blocks", "Каменные блоки", 0.45, include_bytes!("../assets/builtin/walls/stone_blocks.webp")),
     ("wall_sandstone", "Песчаник", 0.45, include_bytes!("../assets/builtin/walls/sandstone.webp")),
@@ -965,16 +966,25 @@ pub fn own_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Байты замены для ключа `builtin:` или `set:` из папки `dir`, если она там есть.
-fn own_bytes(dir: &Path, key: &str) -> Option<Vec<u8>> {
+/// Файл замены для ключа `builtin:` или `set:` в папке `dir`, если он там есть.
+fn own_file(dir: &Path, key: &str) -> Option<PathBuf> {
     // Ключ приходит из файла карты: только простые имена, без выходов из папки.
     let plain = |rel: &str| Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
     if let Some(rel) = key.strip_prefix(SET) {
-        plain(rel).then(|| std::fs::read(dir.join("sets").join(rel)).ok()).flatten()
+        plain(rel).then(|| dir.join("sets").join(rel)).filter(|p| p.is_file())
     } else {
         let id = key.strip_prefix(BUILTIN).filter(|id| plain(id))?;
-        ["webp", "png"].iter().find_map(|ext| std::fs::read(dir.join("builtin").join(format!("{id}.{ext}"))).ok())
+        ["webp", "png"].iter().map(|ext| dir.join("builtin").join(format!("{id}.{ext}"))).find(|p| p.is_file())
     }
+}
+
+fn own_bytes(dir: &Path, key: &str) -> Option<Vec<u8>> {
+    std::fs::read(own_file(dir, key)?).ok()
+}
+
+/// Файл своей папки, что заменяет встроенную картинку `key` (для кэша снимков).
+pub fn own_replacement(key: &str) -> Option<PathBuf> {
+    own_file(own_dir()?, untint(key).1)
 }
 
 fn read_source(key: &str, sources: &Sources) -> Result<Vec<u8>, String> {

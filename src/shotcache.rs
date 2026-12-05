@@ -94,6 +94,10 @@ pub fn assets_stamp<'a>(keys: impl Iterator<Item = &'a str>, sources: &crate::li
         key.hash(&mut h);
         let inner = library::untint(key.strip_prefix(library::VARY).unwrap_or(key)).1;
         if inner.starts_with(library::BUILTIN) || inner.starts_with(library::SET) {
+            // Встроенная меняется с программой, а её замена из своей папки — сама по себе.
+            if let Some(file) = library::own_replacement(inner) {
+                meta(&file).hash(&mut h);
+            }
             continue;
         }
         if inner.starts_with("pack:") {
