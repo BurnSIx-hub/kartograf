@@ -950,8 +950,38 @@ pub fn set_of(key: &str) -> Option<&str> {
     key.strip_prefix(SET)?.split('/').next()
 }
 
+/// Своя папка картинок: перекрывает встроенные под теми же ключами, и карты не меняются.
+/// `own/builtin/<имя>.webp|png` и `own/sets/<набор>/<вид>/<файл>` рядом с программой;
+/// другое место — переменная `KARTOGRAF_OWN`.
+pub fn own_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if cfg!(target_arch = "wasm32") {
+            return None;
+        }
+        let dir = std::env::var_os("KARTOGRAF_OWN").map(PathBuf::from).or_else(|| Some(std::env::current_exe().ok()?.parent()?.join("own")))?;
+        dir.is_dir().then_some(dir)
+    })
+    .as_deref()
+}
+
+/// Байты замены для ключа `builtin:` или `set:` из папки `dir`, если она там есть.
+fn own_bytes(dir: &Path, key: &str) -> Option<Vec<u8>> {
+    // Ключ приходит из файла карты: только простые имена, без выходов из папки.
+    let plain = |rel: &str| Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if let Some(rel) = key.strip_prefix(SET) {
+        plain(rel).then(|| std::fs::read(dir.join("sets").join(rel)).ok()).flatten()
+    } else {
+        let id = key.strip_prefix(BUILTIN).filter(|id| plain(id))?;
+        ["webp", "png"].iter().find_map(|ext| std::fs::read(dir.join("builtin").join(format!("{id}.{ext}"))).ok())
+    }
+}
+
 fn read_source(key: &str, sources: &Sources) -> Result<Vec<u8>, String> {
     let key = untint(key).1;
+    if let Some(bytes) = own_dir().and_then(|dir| own_bytes(dir, key)) {
+        return Ok(bytes);
+    }
     if let Some(rel) = key.strip_prefix(SET) {
         crate::sets::SET_FILES.iter().find(|f| f.0 == rel).map(|f| f.1.to_vec()).ok_or_else(|| format!("нет картинки набора {key}"))
     } else if key.starts_with(BUILTIN) {
@@ -1662,7 +1692,14 @@ impl Library {
         let portals = BUILTIN_PORTALS.iter().map(|t| Asset::new(format!("{BUILTIN}{}", t.0), &format!("Встроенные/{}", t.1), Kind::Door));
         let roofs = BUILTIN_ROOFS.iter().map(|t| Asset::new(format!("{BUILTIN}{}", t.0), &format!("Встроенные/{}", t.1), Kind::Roof));
         // Встроенные наборы — как своя папка: «Киберпанк/objects/…».
-        let sets = crate::sets::SET_FILES.iter().filter_map(|(rel, _)| {
+        // Картинки своей папки, которых в программе нет, тоже встают на полку набора.
+        let own: Vec<String> = own_dir()
+            .map(|dir| {
+                let base = dir.join("sets");
+                scan(&base).iter().filter_map(|p| Some(p.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/"))).filter(|rel| !crate::sets::SET_FILES.iter().any(|f| f.0 == rel)).collect()
+            })
+            .unwrap_or_default();
+        let sets = crate::sets::SET_FILES.iter().map(|f| f.0).chain(own.iter().map(String::as_str)).filter_map(|rel| {
             let kind = kind_of(rel, false)?;
             let (set, rest) = rel.split_once('/')?;
             let title = SET_TITLES.iter().find(|t| t.0 == set).map_or(set, |t| t.1);
@@ -1821,6 +1858,24 @@ mod tests {
         assert_eq!(super::frame_for_width(&format!("{b}frame_wood_1"), 6.0), format!("{b}frame_wood_3"));
         assert_eq!(super::frame_for_width("pack:x|Door_Frame_Wood_2x1.webp", 2.0), "pack:x|Door_Frame_Wood_2x1.webp");
         assert_eq!(super::builtin_size(&format!("{b}frame_wood_2")), Some([3.0, 1.0]));
+    }
+
+    #[test]
+    fn own_folder_replaces_builtin_and_set_pictures_only_inside_itself() {
+        let dir = std::env::temp_dir().join(format!("kartograf-own-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("builtin")).unwrap();
+        std::fs::create_dir_all(dir.join("sets/trees/objects")).unwrap();
+        std::fs::write(dir.join("builtin/chair.webp"), b"chair").unwrap();
+        std::fs::write(dir.join("sets/trees/objects/a.webp"), b"tree").unwrap();
+        std::fs::write(dir.join("secret.webp"), b"no").unwrap();
+        let get = |key: &str| super::own_bytes(&dir, key);
+        assert_eq!(get("builtin:chair"), Some(b"chair".to_vec()));
+        assert_eq!(get("set:trees/objects/a.webp"), Some(b"tree".to_vec()));
+        assert_eq!(get("builtin:table"), None);
+        assert_eq!(get("builtin:../secret"), None);
+        assert_eq!(get("set:../secret.webp"), None);
+        assert_eq!(get("pack:x|a.webp"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
