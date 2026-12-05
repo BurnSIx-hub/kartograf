@@ -993,8 +993,9 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, u: Use, plot: &Plo
             let piles = !missing("storage_pile");
             // Груда FA — одна: их картинки шире своих клеток и ложатся друг на друга.
             let mut pile = piles;
-            for _ in 0..(r.w * r.h / 3).clamp(4, 14) {
-                let n = if pile { "storage_pile" } else { pick(rng, &["barrel", "barrel", "barrel", "barrel", "crate", "sacks"]) };
+            for k in 0..(r.w * r.h / 3).clamp(4, 14) {
+                // Первые бочки — всегда: погреб без бочек не погреб.
+                let n = if pile { "storage_pile" } else if k <= 3 { "barrel" } else { pick(rng, &["barrel", "barrel", "barrel", "barrel", "crate", "sacks"]) };
                 pile = false;
                 by_wall(m, sp, rng, r, n, if n == "storage_pile" { 1.0 } else { f }, false);
             }
