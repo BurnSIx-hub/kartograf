@@ -92,6 +92,10 @@ impl App {
             });
             ui.menu_button("Процедурно", |ui| {
                 for kind in generate::Kind::ALL {
+                    // Киберпанк — только с его набором в своей папке (см. `build_plan`).
+                    if kind == generate::Kind::Cyber && !self.library.has_set("cyberpunk") {
+                        continue;
+                    }
                     if item(ui, &format!("{}…", kind.label()), "") {
                         if kind == generate::Kind::Dungeon {
                             self.material = crate::procgen::dungeon_look(&mut self.map);

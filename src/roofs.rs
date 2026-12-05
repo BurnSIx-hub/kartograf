@@ -2493,8 +2493,10 @@ mod tests {
 
     #[test]
     fn flat_cyber_roof_gets_steel_parapet() {
-        let load = |rel: &str| image::load_from_memory(crate::sets::SET_FILES.iter().find(|f| f.0 == rel).unwrap().1).unwrap().to_rgba8();
-        let (tex, pt) = (load("cyberpunk/roofs/Roof_Flat_Membrane_A.webp"), load("cyberpunk/walls/Roof_Parapet_Steel_A.webp"));
+        // Картинок набора в программе нет — вместо них ровные цвета: кровля, отлив, слив.
+        let load = |_: &str| image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 40, 48, 255]));
+        let tex = image::RgbaImage::from_pixel(256, 256, image::Rgba([150, 150, 140, 255]));
+        let pt = image::RgbaImage::from_pixel(256, 64, image::Rgba([90, 95, 105, 255]));
         let roof = Roof { overhang: 0.0, ..Roof::new([0.0, 0.0], [6.0, 4.0], RoofShape::Flat, "set:cyberpunk/roofs/Roof_Flat_Membrane_A.webp".into()) };
         assert!(roof.parapet().is_some());
         let tile = tile_cells([tex.width(), tex.height()]);

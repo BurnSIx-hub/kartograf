@@ -2408,9 +2408,6 @@ mod tests {
         build(&mut m, &plan, 0, Palette::builtin()).unwrap();
         assert!(m.labels.iter().any(|l| l.text.ends_with("Клуб")), "нет клуба");
         assert!(m.labels.iter().all(|l| !l.text.contains("Гробница")));
-        // Набор встроен: его ассеты есть в библиотеке и помечены своим набором.
-        let lib = crate::library::Library::default();
-        assert!(lib.assets.iter().any(|a| crate::library::set_of(&a.key) == Some("cyberpunk") && a.key.contains("Sofa_Neon")));
     }
 
     #[test]

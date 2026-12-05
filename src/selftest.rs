@@ -306,7 +306,7 @@ impl SelfTest {
                 let wrote = tile.save(&floor).is_ok() && brick.save(&wall).is_ok();
                 app.set_textures_dir(dir.clone());
                 // Две картинки папки, встроенные текстуры, объекты, стены и двери и
-                // встроенный набор «Киберпанк» (`set:`), что лежит рядом с ними.
+                // наборы своей папки (`set:`), если она есть рядом с программой.
                 let sets = app.library.assets.iter().filter(|a| a.key.starts_with(crate::library::SET)).count();
                 let builtin = crate::library::BUILTIN_TEXTURES.len() + crate::library::BUILTIN_OBJECTS.len() + crate::library::BUILTIN_WALLS.len() + crate::library::BUILTIN_PORTALS.len() + crate::library::BUILTIN_ROOFS.len() + sets;
                 self.check("папка текстур прочиталась", wrote && app.library.assets.len() == 2 + builtin, &format!("ассетов {}", app.library.assets.len()));
@@ -389,7 +389,7 @@ impl SelfTest {
                 app.add_pack(pack);
             }
             27 => {
-                // Из пака — не встроенное и не из набора «Киберпанк».
+                // Из пака — не встроенное и не из наборов своей папки.
                 let from_pack = |k: Kind| app.library.assets.iter().filter(|a| a.kind == k && !a.is_builtin() && !a.key.starts_with(crate::library::SET)).count();
                 let (objects, doors) = (from_pack(Kind::Object), from_pack(Kind::Door));
                 self.check("пак прочитан: 2 объекта и дверь", objects == 2 && doors == 1, &format!("объектов {objects}, дверей {doors}, паки {:?}", app.library.packs));

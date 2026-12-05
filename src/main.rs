@@ -48,7 +48,6 @@ mod scene3d;
 mod selftest;
 mod shotcache;
 mod skeleton;
-mod sets;
 #[cfg(not(target_arch = "wasm32"))]
 mod update;
 #[cfg(target_arch = "wasm32")]

@@ -19,6 +19,12 @@ impl App {
             self.error = Some(format!("План не годится:\n{e}"));
             return None;
         }
+        // Стены, пол, люк и обстановка киберпанка — только из его набора, а набор
+        // лежит лишь в своей папке: без него карта вышла бы с дырами.
+        if plan.kind == generate::Kind::Cyber && !self.library.has_set("cyberpunk") {
+            self.error = Some("Киберпанк строится из набора «Киберпанк», а его нет: положите картинки набора в папку own/sets/cyberpunk рядом с программой.".into());
+            return None;
+        }
         if size != [self.map.width, self.map.height] && self.levels.len() > 1 {
             self.error = Some(format!("План рассчитан на карту {}×{}, а у этой карты несколько этажей размером {}×{}", size[0], size[1], self.map.width, self.map.height));
             return None;

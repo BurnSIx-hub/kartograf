@@ -932,8 +932,8 @@ pub type Sources = Arc<RwLock<HashMap<String, (PathBuf, u64, u64)>>>;
 /// Ключ картинки встроенного набора: `set:cyberpunk/objects/Sofa_Neon_A_2x1.webp`.
 pub const SET: &str = "set:";
 
-/// Подписи встроенных наборов на полке. Свои ассеты (мосты, кусты, деревья…) —
-/// из папки OSM-сборки, перенесены в программу 18.11.2026.
+/// Подписи наборов на полке. Самих картинок в программе нет (их рисовал генератор,
+/// убраны 05.12.2026): наборы читаются только из своей папки, `own/sets/<набор>/…`.
 pub const SET_TITLES: [(&str, &str); 8] = [
     ("cyberpunk", "Киберпанк"),
     ("bridges", "Мосты"),
@@ -945,7 +945,7 @@ pub const SET_TITLES: [(&str, &str); 8] = [
     ("trees", "Деревья"),
 ];
 
-/// Набор ассета (`cyberpunk`), если он из встроенного набора. Киберпанк идёт
+/// Набор ассета (`cyberpunk`), если он из набора своей папки. Киберпанк идёт
 /// только в свой генератор, прочие наборы — как своя папка.
 pub fn set_of(key: &str) -> Option<&str> {
     key.strip_prefix(SET)?.split('/').next()
@@ -978,6 +978,22 @@ fn own_file(dir: &Path, key: &str) -> Option<PathBuf> {
     }
 }
 
+/// Наборы своей папки `dir/sets/<набор>/<вид>/<файл>` на полке — как своя папка:
+/// «Киберпанк/objects/…», ключ `set:<набор>/<вид>/<файл>`.
+fn set_assets(dir: Option<&Path>) -> Vec<Asset> {
+    let Some(base) = dir.map(|d| d.join("sets")) else { return Vec::new() };
+    let mut rels: Vec<String> = scan(&base).iter().filter_map(|p| Some(p.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/"))).collect();
+    rels.sort();
+    rels.iter()
+        .filter_map(|rel| {
+            let kind = kind_of(rel, false)?;
+            let (set, rest) = rel.split_once('/')?;
+            let title = SET_TITLES.iter().find(|t| t.0 == set).map_or(set, |t| t.1);
+            Some(Asset::new(format!("{SET}{rel}"), &format!("{title}/{rest}"), kind))
+        })
+        .collect()
+}
+
 fn own_bytes(dir: &Path, key: &str) -> Option<Vec<u8>> {
     std::fs::read(own_file(dir, key)?).ok()
 }
@@ -992,8 +1008,8 @@ fn read_source(key: &str, sources: &Sources) -> Result<Vec<u8>, String> {
     if let Some(bytes) = own_dir().and_then(|dir| own_bytes(dir, key)) {
         return Ok(bytes);
     }
-    if let Some(rel) = key.strip_prefix(SET) {
-        crate::sets::SET_FILES.iter().find(|f| f.0 == rel).map(|f| f.1.to_vec()).ok_or_else(|| format!("нет картинки набора {key}"))
+    if key.starts_with(SET) {
+        Err(format!("нет картинки набора {key}: наборы лежат только в своей папке (own/sets)"))
     } else if key.starts_with(BUILTIN) {
         builtin(key).map(|t| t.1.to_vec()).ok_or_else(|| format!("нет встроенной картинки {key}"))
     } else if key.starts_with("pack:") {
@@ -1701,22 +1717,14 @@ impl Library {
         let walls = BUILTIN_WALLS.iter().map(|t| Asset::new(format!("{BUILTIN}{}", t.0), &format!("Встроенные/{}", t.1), Kind::Wall));
         let portals = BUILTIN_PORTALS.iter().map(|t| Asset::new(format!("{BUILTIN}{}", t.0), &format!("Встроенные/{}", t.1), Kind::Door));
         let roofs = BUILTIN_ROOFS.iter().map(|t| Asset::new(format!("{BUILTIN}{}", t.0), &format!("Встроенные/{}", t.1), Kind::Roof));
-        // Встроенные наборы — как своя папка: «Киберпанк/objects/…».
-        // Картинки своей папки, которых в программе нет, тоже встают на полку набора.
-        let own: Vec<String> = own_dir()
-            .map(|dir| {
-                let base = dir.join("sets");
-                scan(&base).iter().filter_map(|p| Some(p.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/"))).filter(|rel| !crate::sets::SET_FILES.iter().any(|f| f.0 == rel)).collect()
-            })
-            .unwrap_or_default();
-        let sets = crate::sets::SET_FILES.iter().map(|f| f.0).chain(own.iter().map(String::as_str)).filter_map(|rel| {
-            let kind = kind_of(rel, false)?;
-            let (set, rest) = rel.split_once('/')?;
-            let title = SET_TITLES.iter().find(|t| t.0 == set).map_or(set, |t| t.1);
-            Some(Asset::new(format!("{SET}{rel}"), &format!("{title}/{rest}"), kind))
-        });
+        let sets = set_assets(own_dir());
         let builtin = textures.chain(objects).chain(walls).chain(portals).chain(roofs).chain(sets);
         self.assets = builtin.chain(self.baked.iter().cloned()).chain(self.wow.iter().cloned()).chain(self.cc0.iter().cloned()).chain(self.folder.iter().cloned()).chain(self.from_packs.iter().cloned()).collect();
+    }
+
+    /// Есть ли на полке набор `set` (`cyberpunk`) — он бывает только в своей папке.
+    pub fn has_set(&self, set: &str) -> bool {
+        self.assets.iter().any(|a| set_of(&a.key) == Some(set))
     }
 
     /// Номера ассетов нужного вида, подходящих под строку поиска.
@@ -1914,10 +1922,29 @@ mod tests {
     }
 
     #[test]
-    fn own_sets_are_built_in_with_titles_kinds_and_behaviour() {
-        let lib = super::Library::default();
-        let find = |name: &str| lib.assets.iter().find(|a| a.key.ends_with(name)).unwrap_or_else(|| panic!("нет {name}"));
+    fn sets_come_only_from_the_own_folder_with_titles_kinds_and_behaviour() {
+        // В программе наборов нет: без своей папки их нет и на полке.
+        assert!(super::set_assets(None).is_empty());
+        let dir = std::env::temp_dir().join(format!("kartograf-sets-{}", std::process::id()));
+        let files = [
+            "bridges/objects/Bridge_Boardwalk_Straight_A_3x4.webp",
+            "bushes/objects/Esparto_A1.webp",
+            "trees/objects/Olivo_A1.webp",
+            "ground/floors/Cobblestone_Scale_Slate.webp",
+            "scifi/floors/Water_Cryo_Fluid_A1.webp",
+            "cyberpunk/objects/Sofa_Neon_A_2x1.webp",
+        ];
+        for rel in files {
+            let path = dir.join("sets").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let assets = super::set_assets(Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(assets.len(), files.len());
+        let find = |name: &str| assets.iter().find(|a| a.key.ends_with(name)).unwrap_or_else(|| panic!("нет {name}"));
         let bridge = find("/Bridge_Boardwalk_Straight_A_3x4.webp");
+        assert_eq!(bridge.key, "set:bridges/objects/Bridge_Boardwalk_Straight_A_3x4.webp");
         assert_eq!((bridge.kind, super::set_of(&bridge.key)), (super::Kind::Object, Some("bridges")));
         assert_eq!(bridge.folder, "Мосты/objects");
         assert!(crate::map::bridge_by_name(&bridge.key));
@@ -1925,12 +1952,10 @@ mod tests {
         assert!(crate::map::has_trunk(&find("/Olivo_A1.webp").key));
         assert_eq!(find("/Cobblestone_Scale_Slate.webp").kind, super::Kind::Floor);
         assert_eq!(find("/Water_Cryo_Fluid_A1.webp").kind, super::Kind::Floor);
-        // Все картинки наборов читаются и у каждого набора есть подпись.
-        for (rel, bytes) in crate::sets::SET_FILES {
-            image::load_from_memory(bytes).unwrap_or_else(|e| panic!("{rel}: {e}"));
-            let set = rel.split('/').next().unwrap();
-            assert!(super::SET_TITLES.iter().any(|t| t.0 == set), "нет подписи набора {set}");
-        }
+        assert_eq!(find("/Sofa_Neon_A_2x1.webp").folder, "Киберпанк/objects");
+        // Картинки набора без своей папки нет — ошибка с подсказкой, а не паника.
+        let none = super::read_source("set:cyberpunk/objects/Nope_A_1x1.webp", &Default::default());
+        assert!(none.is_err_and(|e| e.contains("own/sets")));
     }
 
     #[test]
