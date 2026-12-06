@@ -409,13 +409,14 @@ async function chests(scene) {
   }
   const grid = scene.grid.size;
   const done = [];
+  const folder = await chestFolder();
   for (const t of marked) {
     const { open, empty } = t.flags[MODULE_ID].chest;
     const x = Math.round(t.x - t.width / 2), y = Math.round(t.y - t.height / 2);
     // Сундук после обновления сцены мог сдвинуться вслед за картой с округлением — допуск в четверть клетки.
     const there = scene.tokens.some((k) => k.flags?.[MODULE_ID]?.chest && Math.abs(k.x - x) < grid / 4 && Math.abs(k.y - y) < grid / 4);
     if (!there) {
-      await api.createItemPile({
+      const made = await api.createItemPile({
         sceneId: scene.id,
         position: { x, y },
         createActor: true,
@@ -434,11 +435,34 @@ async function chests(scene) {
           openSound: CHEST_SFX_OPEN, closeSound: CHEST_SFX_CLOSE
         }
       });
+      // Item Piles заводит на каждый сундук своего актёра. Опцию `folders` не берём:
+      // она ищет папку по имени без типа и попала бы в папку сцен «Картограф».
+      const actor = made?.actorUuid ? await fromUuid(made.actorUuid) : null;
+      if (actor) await actor.update({ folder: folder.id, [`flags.${MODULE_ID}.chest`]: true });
     }
     done.push(t.id);
   }
   await scene.deleteEmbeddedDocuments("Tile", done);
 }
+
+async function chestFolder() {
+  return game.folders.find((f) => f.type === "Actor" && f.name === FOLDER) ?? (await Folder.implementation.create({ name: FOLDER, type: "Actor" }));
+}
+
+// Сундуки прошлых версий лежат в корне актёров — убрать их в папку «Картограф».
+// Свои узнаём по метке актёра, по токенам-сундукам на сценах или по звуку открытия
+// из модуля — так находятся и сундуки удалённых сцен.
+async function tidyChestActors() {
+  if (game.user !== game.users.activeGM) return;
+  const ours = (a) => a.flags?.[MODULE_ID]?.chest || a.flags?.["item-piles"]?.data?.openSound === CHEST_SFX_OPEN;
+  const ids = new Set(game.actors.filter(ours).map((a) => a.id));
+  for (const s of game.scenes) for (const k of s.tokens) if (k.flags?.[MODULE_ID]?.chest && k.actorId) ids.add(k.actorId);
+  const loose = [...ids].map((id) => game.actors.get(id)).filter((a) => a && !a.folder);
+  if (!loose.length) return;
+  const folder = await chestFolder();
+  await Actor.implementation.updateDocuments(loose.map((a) => ({ _id: a.id, folder: folder.id, [`flags.${MODULE_ID}.chest`]: true })));
+}
+Hooks.once("ready", () => tidyChestActors().catch((err) => console.error(`${MODULE_ID} | папка сундуков`, err)));
 
 // Паутина — тайл с пометкой `web`: нить между двумя стенами угла. Как бельё
 // у «Wild Canvas»: концы (по длинной стороне тайла) стоят — они прицеплены к
