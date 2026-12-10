@@ -1863,55 +1863,63 @@ pub fn foundry_layered(map: &Map, name: &str, levels: &[SceneLevel], layers: &[L
             // Болото и вода — труднопроходимые: шаг вдвое дороже (поведение ядра
             // Foundry, работает в любой системе). Без него токен шёл по топи и
             // бочагам Виру раба, как по лугу.
-            let behaviors = if matches!(z.effect, "swamp" | "water") {
-                json!([{"_id": doc_id('b', regions.len()), "type": "modifyMovementCost", "system": {"difficulties": {"walk": 2}}}])
+            let mut behaviors = Vec::new();
+            if matches!(z.effect, "swamp" | "water") {
+                behaviors.push(json!({"_id": doc_id('b', regions.len()), "type": "modifyMovementCost", "system": {"difficulties": {"walk": 2}}}));
+            }
+            // Эффект и звук места «Wild Canvas» — его поведениями области (`fx.js` модуля),
+            // а не пометками: так их видно, выключают и дополняют в окне области. Чего
+            // Картограф не задаёт, того в `system` нет: ползунки берут своё начальное, а
+            // «закреплённые» (течение, вид рыб…) — настройку мира.
+            if z.effect == "place" {
+                let name = crate::plan::PLACES.iter().find(|(k, _)| *k == z.place).map_or(title, |(_, n)| *n);
+                behaviors.push(json!({"_id": doc_id('p', regions.len()), "type": format!("{LIVE_MODULE}.place"), "name": name, "disabled": false,
+                    "system": {"place": z.place, "volume": 1}}));
             } else {
-                json!([])
-            };
+                let mut fx = json!({"effect": z.effect});
+                // Глубокая вода — гавань, море: блики на дне гаснут по доле глубины.
+                if z.effect == "water" && z.shallow < 0.95 {
+                    fx["caustic"] = json!(((z.shallow.max(0.15) as f64) * 100.0).round() / 100.0);
+                }
+                // Корабль на ходу: вода уходит мимо борта.
+                // Участок со своим течением — его скорость (и стоячая вода, если 0).
+                let (current, drift) = z.flow.unwrap_or((map.current, map.drift));
+                // Мутная вода (болото, тёмный пруд): ни бликов на дне, ни рыб, а стоячая — и
+                // без пены у берега. Бегущая и мутная пенится у камня и за кормой.
+                if z.effect == "water" && z.murky >= 0.5 {
+                    if current <= 0.0 {
+                        fx["foam"] = json!(0);
+                    }
+                    fx["caustic"] = json!(0);
+                    fx["fish"] = json!(0);
+                }
+                // Криожидкость, охладитель, кислота: рыб нет, вид «Без рыбы» (номер 3 в Wild Canvas).
+                if z.effect == "water" && z.fishless >= 0.5 {
+                    fx["fish"] = json!(0);
+                    fx["fishKind"] = json!(3);
+                }
+                // Стоячая вода (разлив в коридоре, лужа): без зыби и пены у стен, свет на дне
+                // слабый и медленный — зеркало, по которому еле ходят блики. С течением — как обычная.
+                if z.effect == "water" && z.still >= 0.5 && current <= 0.0 {
+                    let caustic = fx["caustic"].as_f64().unwrap_or(1.0);
+                    fx["ripple"] = json!(STILL_WATER.0);
+                    fx["foam"] = json!(0);
+                    fx["caustic"] = json!((caustic * STILL_WATER.1 * 100.0).round() / 100.0);
+                    fx["glint"] = json!(STILL_WATER.2);
+                    fx["speed"] = json!(STILL_WATER.3);
+                    // Стоячая вода не журчит: звук области «вода» в «Wild Canvas» — ручей.
+                    fx["sound"] = json!("off");
+                }
+                if z.effect == "water" && current > 0.0 {
+                    fx["current"] = json!((current as f64 * 10.0).round() / 10.0);
+                    fx["drift"] = json!(drift.rem_euclid(360.0).round() as i64);
+                }
+                behaviors.push(json!({"_id": doc_id('f', regions.len()), "type": format!("{LIVE_MODULE}.effect"), "name": title, "disabled": false, "system": fx}));
+            }
             let region = json!({
                 "_id": doc_id('r', regions.len()), "name": title, "color": color, "shapes": shapes,
-                "elevation": {"bottom": null, "top": null}, "behaviors": behaviors,
-                "flags": if z.effect == "place" { json!({LIVE_MODULE: {"place": z.place}}) } else { json!({LIVE_MODULE: {"effect": z.effect, "fish": z.effect == "water"}}) }
+                "elevation": {"bottom": null, "top": null}, "behaviors": behaviors
             });
-            let mut region = region;
-            // Глубокая вода — гавань, море: блики на дне гаснут по доле глубины.
-            if z.effect == "water" && z.shallow < 0.95 {
-                region["flags"][LIVE_MODULE]["caustic"] = json!(((z.shallow.max(0.15) as f64) * 100.0).round() / 100.0);
-            }
-            // Корабль на ходу: вода уходит мимо борта.
-            // Участок со своим течением — его скорость (и стоячая вода, если 0).
-            let (current, drift) = z.flow.unwrap_or((map.current, map.drift));
-            // Мутная вода (болото, тёмный пруд): ни бликов на дне, ни рыб, а стоячая — и
-            // без пены у берега. Бегущая и мутная пенится у камня и за кормой.
-            if z.effect == "water" && z.murky >= 0.5 {
-                if current <= 0.0 {
-                    region["flags"][LIVE_MODULE]["foam"] = json!(0);
-                }
-                region["flags"][LIVE_MODULE]["caustic"] = json!(0);
-                region["flags"][LIVE_MODULE]["fish"] = json!(false);
-            }
-            // Криожидкость, охладитель, кислота: рыб нет, вид «Без рыбы» (номер 3 в Wild Canvas).
-            if z.effect == "water" && z.fishless >= 0.5 {
-                region["flags"][LIVE_MODULE]["fish"] = json!(false);
-                region["flags"][LIVE_MODULE]["fishKind"] = json!(3);
-            }
-            // Стоячая вода (разлив в коридоре, лужа): без зыби и пены у стен, свет на дне
-            // слабый и медленный — зеркало, по которому еле ходят блики. С течением — как обычная.
-            if z.effect == "water" && z.still >= 0.5 && current <= 0.0 {
-                let flags = &mut region["flags"][LIVE_MODULE];
-                let caustic = flags["caustic"].as_f64().unwrap_or(1.0);
-                flags["ripple"] = json!(STILL_WATER.0);
-                flags["foam"] = json!(0);
-                flags["caustic"] = json!((caustic * STILL_WATER.1 * 100.0).round() / 100.0);
-                flags["glint"] = json!(STILL_WATER.2);
-                flags["speed"] = json!(STILL_WATER.3);
-                // Стоячая вода не журчит: звук области «вода» в «Wild Canvas» — ручей.
-                flags["sound"] = json!("off");
-            }
-            if z.effect == "water" && current > 0.0 {
-                region["flags"][LIVE_MODULE]["current"] = json!((current as f64 * 10.0).round() / 10.0);
-                region["flags"][LIVE_MODULE]["drift"] = json!(drift.rem_euclid(360.0).round() as i64);
-            }
             regions.push(tag(region));
         }
         // Зоны осмотра этажа (🔥 Cinema). У одного этажа — без `levels`: на всех.
@@ -2343,6 +2351,11 @@ pub fn foundry_data_dir() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    /// Ползунки поведения «Эффект Wild Canvas» области; `Null`, если его нет.
+    fn fx(r: &Value) -> &Value {
+        r["behaviors"].as_array().and_then(|b| b.iter().find(|b| b["type"] == "burn-living-map.effect")).map_or(&Value::Null, |b| &b["system"])
+    }
+
     #[test]
     fn file_names_are_latin_and_named_by_the_asset() {
         assert_eq!(ascii_name("Криогеника"), "Kriogenika");
@@ -2397,6 +2410,12 @@ mod tests {
         let z = lay.zones.iter().find(|z| z.effect == "place").expect("нет области звука");
         assert_eq!(z.place, "tavern");
         assert_eq!(z.loops.len(), 1);
+        // В сцене — поведением «Звук внутри», не пометкой.
+        let scene = foundry_levels(&m, "Таверна", &[SceneLevel { name: "Таверна".into(), image_src: "t.jpg".into(), layout: &lay, roofs: Vec::new() }], 100, &Default::default());
+        let r = scene["regions"].as_array().unwrap().iter().find(|r| r["behaviors"][0]["type"] == "burn-living-map.place").expect("нет поведения звука");
+        assert_eq!(r["behaviors"][0]["system"], json!({"place": "tavern", "volume": 1}));
+        assert_eq!(r["behaviors"][0]["name"], "Таверна");
+        assert!(r.get("flags").is_none());
     }
 
     #[test]
@@ -2537,7 +2556,8 @@ mod tests {
         assert_eq!(z.loops.iter().filter(|l| l.1).count(), 1);
         let scene = foundry_levels(&m, "Пруд", &[SceneLevel { name: "Пруд".into(), image_src: "p.jpg".into(), layout: &lay, roofs: Vec::new() }], 100, &Default::default());
         let r = &scene["regions"][0];
-        assert_eq!(r["flags"][LIVE_MODULE]["effect"], "water");
+        assert_eq!(fx(r)["effect"], "water");
+        assert!(r.get("flags").is_none(), "без пометок effect/place");
         // Вода — труднопроходимая: шаг вдвое дороже.
         assert_eq!(r["behaviors"][0]["type"], "modifyMovementCost");
         assert_eq!(r["behaviors"][0]["system"]["difficulties"]["walk"], 2);
@@ -2615,12 +2635,12 @@ mod tests {
         let lay = layout(&m, &[]);
         let level = |lay| [SceneLevel { name: "Море".into(), image_src: "s.jpg".into(), layout: lay, roofs: Vec::new() }];
         let still = foundry_levels(&m, "Море", &level(&lay), 100, &Default::default());
-        assert!(still["regions"][0]["flags"][LIVE_MODULE].get("current").is_none(), "стоячая вода без течения");
+        assert!(fx(&still["regions"][0]).get("current").is_none(), "стоячая вода без течения");
         (m.current, m.drift) = (1.25, 450.0);
         let back: Map = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!((back.current, back.drift), (1.25, 450.0));
         let sea = foundry_levels(&m, "Море", &level(&lay), 100, &Default::default());
-        let f = &sea["regions"][0]["flags"][LIVE_MODULE];
+        let f = fx(&sea["regions"][0]);
         assert_eq!((f["effect"].as_str(), f["current"].as_f64(), f["drift"].as_i64()), (Some("water"), Some(1.3), Some(90)));
         let old: Map = serde_json::from_str(&serde_json::to_string(&Map::new(2, 2)).unwrap().replace(",\"drift\":90.0", "")).unwrap();
         assert_eq!((old.current, old.drift), (0.0, 90.0), "старые карты: вода стоит, направление вниз");
@@ -2642,9 +2662,9 @@ mod tests {
             m.prune();
             let lay = layout(&m, &[]);
             let scene = foundry_levels(&m, "Вода", &[SceneLevel { name: "Вода".into(), image_src: "w.jpg".into(), layout: &lay, roofs: Vec::new() }], 100, &Default::default());
-            let water: Vec<&Value> = scene["regions"].as_array().unwrap().iter().filter(|r| r["flags"][LIVE_MODULE]["effect"] == "water").collect();
+            let water: Vec<&Value> = scene["regions"].as_array().unwrap().iter().filter(|r| fx(r)["effect"] == "water").collect();
             assert_eq!(water.len(), 1);
-            water[0]["flags"][LIVE_MODULE]["caustic"].as_f64()
+            fx(water[0])["caustic"].as_f64()
         };
         assert_eq!(caustic(0), None);
         assert_eq!(caustic(10), Some(0.15));
@@ -2663,19 +2683,19 @@ mod tests {
             m.prune();
             let lay = layout(&m, &[]);
             let scene = foundry_levels(&m, "Топь", &[SceneLevel { name: "Топь".into(), image_src: "w.jpg".into(), layout: &lay, roofs: Vec::new() }], 100, &Default::default());
-            scene["regions"].as_array().unwrap().iter().find(|r| r["flags"][LIVE_MODULE]["effect"] == "water").unwrap()["flags"][LIVE_MODULE].clone()
+            scene["regions"].as_array().unwrap().iter().find(|r| fx(r)["effect"] == "water").map(|r| fx(r).clone()).unwrap()
         };
         let murky = flags("Мутная вода");
-        assert_eq!((murky["foam"].as_f64(), murky["caustic"].as_f64(), murky["fish"].as_bool()), (Some(0.0), Some(0.0), Some(false)));
+        assert_eq!((murky["foam"].as_f64(), murky["caustic"].as_f64(), murky["fish"].as_f64()), (Some(0.0), Some(0.0), Some(0.0)));
         let clear = flags("Мелководье");
-        assert_eq!((clear.get("foam"), clear["fish"].as_bool()), (None, Some(true)));
+        assert_eq!((clear.get("foam"), clear.get("fish")), (None, None));
         // Кислота: рыб нет, вид «Без рыбы», а блики на дне и пена как у чистой воды.
         let acid = flags("Кислота");
-        assert_eq!((acid["fish"].as_bool(), acid["fishKind"].as_i64(), acid.get("foam"), acid.get("caustic"), acid.get("ripple")), (Some(false), Some(3), None, None, None));
+        assert_eq!((acid["fish"].as_f64(), acid["fishKind"].as_i64(), acid.get("foam"), acid.get("caustic"), acid.get("ripple")), (Some(0.0), Some(3), None, None, None));
         // Криожидкость — разлив на полу: без рыб и стоячая — ни зыби, ни пены у стен,
         // блики на дне слабые и медленные.
         let cryo = flags("Криожидкость");
-        assert_eq!((cryo["fish"].as_bool(), cryo["fishKind"].as_i64()), (Some(false), Some(3)));
+        assert_eq!((cryo["fish"].as_f64(), cryo["fishKind"].as_i64()), (Some(0.0), Some(3)));
         assert_eq!((cryo["foam"].as_f64(), cryo["ripple"].as_f64(), cryo["caustic"].as_f64(), cryo["glint"].as_f64(), cryo["speed"].as_f64()), (Some(0.0), Some(0.15), Some(0.65), Some(0.3), Some(0.5)));
         // Стоячая жидкость молчит; у кислоты с её рябью звук воды остаётся.
         assert_eq!((cryo["sound"].as_str(), acid.get("sound")), (Some("off"), None));
@@ -3464,12 +3484,12 @@ mod tests {
         assert_eq!(harbour.loops.iter().filter(|l| l.1).count(), 0);
         let scene = foundry_levels(&m, "Канал", &[SceneLevel { name: "Канал".into(), image_src: "p.jpg".into(), layout: &lay, roofs: Vec::new() }], 100, &Default::default());
         let regions = scene["regions"].as_array().unwrap();
-        let flowing: Vec<&Value> = regions.iter().filter(|r| r["flags"][LIVE_MODULE]["current"].is_number()).collect();
+        let flowing: Vec<&Value> = regions.iter().filter(|r| fx(r)["current"].is_number()).collect();
         assert_eq!(flowing.len(), 1, "течёт только канал");
-        assert_eq!((flowing[0]["flags"][LIVE_MODULE]["current"].as_f64(), flowing[0]["flags"][LIVE_MODULE]["drift"].as_i64()), (Some(0.8), Some(90)));
-        assert!(flowing[0]["flags"][LIVE_MODULE].get("foam").is_none(), "бегущая мутная вода пенится у камня");
-        let still = regions.iter().find(|r| r["flags"][LIVE_MODULE]["effect"] == "water" && !r["flags"][LIVE_MODULE]["current"].is_number()).unwrap();
-        assert_eq!((still["flags"][LIVE_MODULE]["foam"].as_i64(), still["flags"][LIVE_MODULE]["fish"].as_bool()), (Some(0), Some(false)));
+        assert_eq!((fx(flowing[0])["current"].as_f64(), fx(flowing[0])["drift"].as_i64()), (Some(0.8), Some(90)));
+        assert!(fx(flowing[0]).get("foam").is_none(), "бегущая мутная вода пенится у камня");
+        let still = regions.iter().find(|r| fx(r)["effect"] == "water" && !fx(r)["current"].is_number()).unwrap();
+        assert_eq!((fx(still)["foam"].as_i64(), fx(still)["fish"].as_f64()), (Some(0), Some(0.0)));
         m.grow(1, 0, 0, 0);
         assert_eq!(m.flows[0].points[0], [1.0, 0.0]);
     }

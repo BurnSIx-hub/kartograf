@@ -84,6 +84,9 @@ const KEEP = ["tokens", "notes", "sounds", "drawings", "templates"];
 // сцене, а файлом в INSPECT_STORE данных Foundry (FORMAT.md модуля): сцену получает каждый игрок.
 const INSPECT = "burn-cinema.inspect";
 const INSPECT_STORE = "burn-inspect-secret";
+// Эффект и звук места «Wild Canvas» — его поведения области (с 2026-12; до того — пометки).
+const LIVE = "burn-living-map";
+const LIVE_BEHAVIORS = [`${LIVE}.effect`, `${LIVE}.place`];
 const KEEP_FIELDS = ["name", "navigation", "navName", "navOrder", "environment", "playlist", "playlistSound", "journal", "journalEntryPage", "fog"];
 const FOLDER = "Картограф";
 const tr = (key, data) => game.i18n.format(`KARTOGRAF.${key}`, data);
@@ -124,6 +127,7 @@ async function toScene(files, update) {
 async function applyScene(scene, old, { source } = {}) {
   delete scene._id;
   inspectGate(scene);
+  liveGate(scene);
   scene.flags ??= {};
   scene.flags[MODULE_ID] = { ...(scene.flags[MODULE_ID] ?? {}), ...(source ? { source } : {}) };
   let doc;
@@ -166,6 +170,20 @@ function inspectGate(scene) {
   }
   scene.regions = scene.regions.filter((r) => !zones.includes(r));
   ui.notifications.warn(tr("CinemaMissing", { count: zones.length }), { permanent: true });
+}
+
+// Без включённого Wild Canvas ядро не знает его поведений и не создало бы сцену. Тогда
+// они ложатся старыми пометками области: модуль читает их и сам переводит в поведения,
+// когда его включат.
+function liveGate(scene) {
+  if (LIVE_BEHAVIORS.every((t) => CONFIG.RegionBehavior.dataModels[t])) return;
+  for (const r of scene.regions ?? []) {
+    const fx = (r.behaviors ?? []).filter((b) => LIVE_BEHAVIORS.includes(b.type));
+    if (!fx.length) continue;
+    r.behaviors = r.behaviors.filter((b) => !fx.includes(b));
+    r.flags ??= {};
+    r.flags[LIVE] = Object.assign(r.flags[LIVE] ?? {}, ...fx.map((b) => b.system));
+  }
 }
 
 // Память осмотров (флаг `inspectSeen` поведения, его ведёт 🔥 Cinema) — состояние игры: при
