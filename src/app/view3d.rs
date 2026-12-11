@@ -1525,9 +1525,10 @@ impl App {
         !self.view3d_auto && self.view3d.as_ref().is_none_or(|v| v.painted >= 8)
     }
 
-    /// Окно 3D глазами самопроверки.
+    /// Окно 3D глазами самопроверки. Закрытого окна на экране нет — нет его и здесь: пока идёт
+    /// снимок, окна не обрабатываются, и закрытое лежит в `view3d` до нового снимка.
     pub(crate) fn view3d_probe(&self) -> Option<Probe3d> {
-        let v = self.view3d.as_ref()?;
+        let v = self.view3d.as_ref().filter(|v| v.open)?;
         // Где на экране середины предметов — их этаж и номер на карте.
         let spots = v.vp.map_or_else(Vec::new, |vp| {
             v.props
@@ -1695,8 +1696,9 @@ impl App {
         v.base = (0..self.levels.len()).map(|k| still(self.level_ref(k))).collect();
         v.checked = self.rev;
         v.took = e.began.elapsed().as_secs_f32();
-        // Пересняли — камера, время, фишка и открытые двери те же.
-        if let Some(old) = self.view3d.take() {
+        // Пересняли — камера, время, фишка и открытые двери те же. Закрытое окно (закрыли перед
+        // снимком) не передаёт ничего: оно ждёт уборки, пока идёт снимок.
+        if let Some(old) = self.view3d.take().filter(|o| o.open) {
             v.carry(old);
         }
         if let Ok(preset) = std::env::var("KARTOGRAF_VIEW3D") {

@@ -1642,8 +1642,9 @@ impl SelfTest {
                 map.platforms.push(pl);
                 map.roofs.push(map::Roof::new([2.0, 2.0], [12.0, 8.0], map::RoofShape::Gable, crate::library::DEFAULT_ROOF.into()));
                 app.reset_doc(map, None);
-                // Окно с прошлой карты ещё открыто и давно нарисовало кадры: без закрытия шаг 162
-                // проверял бы его, пока новый снимок не готов (на занятой машине — секунды).
+                // Окно с прошлой карты ещё открыто и давно нарисовало кадры. Закрытое, оно
+                // не видно пробе: пока идёт снимок, окна не обрабатываются, и иначе шаг 162
+                // проверял бы прошлую сцену, а не новую (снимок за краем экрана с --aside — секунды).
                 app.close_view3d();
                 app.start_view3d();
                 self.deadline = now + 30.0;
@@ -1657,7 +1658,7 @@ impl SelfTest {
                         self.step = 162;
                         self.resume_at = now + 0.1;
                     } else {
-                        self.check("окно 3D с помостом открылось", false, "за 30 секунд не нарисовало кадра");
+                        self.check("окно 3D с помостом открылось", false, &format!("за 30 секунд не нарисовало кадра; {:?}", app.error));
                         self.step = 999;
                     }
                     return true;
@@ -1683,8 +1684,8 @@ impl SelfTest {
             #[cfg(not(target_arch = "wasm32"))]
             165 => {
                 let Some(p) = app.view3d_probe() else { return false };
-                let at = p.token.unwrap_or_default();
-                self.check("A свела фишку с помоста по ступеням на пол", p.feet.abs() < 1e-3 && at[0] < 4.8, &format!("{at:?}, ступни {}", p.feet));
+                // Фишки нет — не «на полу»: иначе [0, 0] и ступни 0 сошли бы за спуск.
+                self.check("A свела фишку с помоста по ступеням на пол", p.feet.abs() < 1e-3 && p.token.is_some_and(|t| t[0] < 4.8), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.hold(Key::D, true);
                 self.resume_at = now + 1.4;
             }
@@ -1697,9 +1698,8 @@ impl SelfTest {
             #[cfg(not(target_arch = "wasm32"))]
             167 => {
                 let Some(p) = app.view3d_probe() else { return false };
-                let at = p.token.unwrap_or_default();
                 let rise = 0.4 * crate::ground3d::RISE;
-                self.check("D подняла фишку по ступеням обратно на помост", (p.feet - rise).abs() < 1e-3 && at[0] > 6.0, &format!("{at:?}, ступни {}", p.feet));
+                self.check("D подняла фишку по ступеням обратно на помост", (p.feet - rise).abs() < 1e-3 && p.token.is_some_and(|t| t[0] > 6.0), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.snap(ctx, "помост и лестница в 3D");
             }
             // Этап 5, правка в 3D: ящик посреди комнаты. Tab — правка, щелчок выбирает ящик (и на
