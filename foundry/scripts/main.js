@@ -114,7 +114,9 @@ async function toScene(files, update) {
     if (name.endsWith(".json") && !secret) { scene = JSON.parse(new TextDecoder().decode(f.bytes)); continue; }
     const type = secret ? "application/json" : name.endsWith(".webp") ? "image/webp" : name.endsWith(".jpg") ? "image/jpeg" : "application/octet-stream";
     const body = type === "image/webp" ? await lossy(f.bytes) : f.bytes;
-    await FP.upload("data", dir, new File([body], name, { type }), {}, { notify: false });
+    // Отказ ядро не бросает: false, undefined (слишком большой) или {} (сеть). Без картинки сцена вышла бы битой.
+    const r = await FP.upload("data", dir, new File([body], name, { type }), {}, { notify: false });
+    if (!r?.path) throw new Error(`${f.path}: Foundry не принял файл`);
   }
   if (!scene) return;
   return applyScene(scene, update ? lastScene() : null);
@@ -126,6 +128,7 @@ async function toScene(files, update) {
 // импорте той же выгрузки сцена находится сама.
 async function applyScene(scene, old, { source } = {}) {
   delete scene._id;
+  noScripts(scene);
   inspectGate(scene);
   liveGate(scene);
   scene.flags ??= {};
@@ -149,6 +152,20 @@ async function applyScene(scene, old, { source } = {}) {
     await doc.update({ thumb: t.thumb });
   } catch (err) { console.warn(`${MODULE_ID} | миниатюра`, err); }
   return doc;
+}
+
+// Картограф не выгружает поведений-скриптов. Такое поведение в файле — подложенное: оно
+// выполнило бы чужой JS у того, кто войдёт в область, и у Мастера тоже. Выбрасываем.
+const SCRIPT_BEHAVIORS = ["executeScript"];
+function noScripts(scene) {
+  let n = 0;
+  for (const r of scene.regions ?? []) {
+    if (!Array.isArray(r?.behaviors)) continue;
+    const kept = r.behaviors.filter((b) => !SCRIPT_BEHAVIORS.includes(b?.type));
+    n += r.behaviors.length - kept.length;
+    r.behaviors = kept;
+  }
+  if (n) console.warn(`${MODULE_ID} | выброшено поведений-скриптов из выгрузки: ${n}`);
 }
 
 // Без включённого 🔥 Cinema Foundry не создаёт сцену с поведением осмотра вовсе («is not a
@@ -267,7 +284,12 @@ async function refresh(old, scene) {
   const moved = relocate(old, scene);
   const relit = (scene.flags?.[MODULE_ID]?.light ?? "") !== (old.flags?.[MODULE_ID]?.light ?? "");
   for (const k of KEEP_FIELDS) if (k in mine && !(k === "environment" && relit)) scene[k] = mine[k];
+  // Свои флаги сцены — целиком из выгрузки (иначе остались бы `credits` убранных ассетов); от
+  // старой сцены — только путь выгрузки и начало карты, если выгрузка его не знает (см. relocate).
+  const was = mine.flags?.[MODULE_ID] ?? {};
+  const own = { ...(was.source ? { source: was.source } : {}), ...(was.origin ? { origin: was.origin } : {}), ...(scene.flags?.[MODULE_ID] ?? {}) };
   scene.flags = foundry.utils.mergeObject(mine.flags ?? {}, scene.flags ?? {}, { inplace: false });
+  scene.flags[MODULE_ID] = own;
   const doc = await Scene.implementation.fromImport(scene);
   const data = game.scenes.fromCompendium(doc, { clearSort: false });
   for (const k of Scene.implementation.metadata.preserveOnImport) delete data[k];
@@ -370,7 +392,8 @@ function rebase(scene, dir) {
 // Окно: обновить сцену или сделать новую. Сама предлагается сцена, сделанная из
 // этой же выгрузки, — потом сцена с тем же именем. null — отмена.
 async function chooseScene(scene, path) {
-  const same = game.scenes.find((s) => s.flags?.[MODULE_ID]?.source === path) ?? game.scenes.find((s) => s.name === scene.name);
+  // По имени — только среди сцен Картографа: ручную сцену с тем же именем обновление затёрло бы.
+  const same = game.scenes.find((s) => s.flags?.[MODULE_ID]?.source === path) ?? game.scenes.find((s) => s.name === scene.name && s.flags?.[MODULE_ID]);
   const esc = foundry.utils.escapeHTML ?? ((s) => s);
   const opts = game.scenes.contents.slice().sort((a, b) => a.name.localeCompare(b.name, "ru"))
     .map((s) => `<option value="${s.id}"${s === same ? " selected" : ""}>${esc(s.name)}${s.folder ? ` — ${esc(s.folder.name)}` : ""}</option>`).join("");
@@ -1027,9 +1050,9 @@ async function upload(p, bytes) {
     madeDirs.add(d);
   }
   const type = name.endsWith(".json") ? "application/json" : name.endsWith(".png") ? "image/png" : "application/octet-stream";
-  // Отказ Foundry не бросает, а возвращает false.
+  // Отказ Foundry не бросает, а возвращает false, undefined или {} (сеть) — принятый файл всегда с `path`.
   const r = await FP.upload("data", parts.join("/"), new File([bytes], name, { type }), {}, { notify: false });
-  if (!r || r.status === "error") throw new Error(r?.message ?? "Foundry не принял файл");
+  if (!r?.path) throw new Error(r?.message ?? "Foundry не принял файл");
 }
 
 function dataPut(p, bytes) {
@@ -1538,9 +1561,11 @@ Hooks.on("canvasReady", rebuildSwitches);
 for (const h of ["createAmbientLight", "updateAmbientLight", "deleteAmbientLight"]) Hooks.on(h, () => setTimeout(rebuildSwitches, 0));
 Hooks.on("sightRefresh", refreshSwitches);
 Hooks.once("ready", () => {
-  game.socket.on(SOCKET, (msg) => {
-    // Переключает один Мастер — активный, чтобы не дважды.
-    if (msg?.action === "light" && game.user === game.users.activeGM) toggleLight(msg.scene, msg.light);
+  game.socket.on(SOCKET, (msg, userId) => {
+    // Переключает один Мастер — активный, чтобы не дважды. Просить может тот, у кого эта сцена открыта.
+    if (msg?.action !== "light" || game.user !== game.users.activeGM) return;
+    if (game.users.get(userId)?.viewedScene !== msg.scene) return;
+    toggleLight(msg.scene, msg.light);
   });
 });
 
