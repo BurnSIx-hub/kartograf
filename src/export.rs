@@ -1165,7 +1165,7 @@ pub struct RoofTile {
     /// (доли холста от середины), если их удалось найти.
     pub web: Option<Option<[f32; 4]>>,
     /// Сундук: картинки открытого с добычей и пустого; модуль сделает его
-    /// контейнером Item Piles.
+    /// контейнером Gridventory.
     pub chest: Option<(String, String)>,
     /// Живой предмет «Wild Canvas»: пометка (ключ, значение) — колонка, машины.
     pub living: Option<(&'static str, String)>,

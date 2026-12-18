@@ -434,56 +434,74 @@ async function lossy(bytes) {
 }
 
 // Сундук с сокровищем приходит тайлом с пометкой `chest` (картинки открытого и
-// пустого). С Item Piles он становится контейнером, как в Map Forge: щелчок
-// открывает, внутрь Мастер кладёт добычу. Без Item Piles остаётся картинкой.
+// пустого). С Gridventory он становится контейнером: щелчок открывает, внутрь
+// Мастер кладёт добычу. Без Gridventory остаётся картинкой.
 // Сундук, уже стоящий на том же месте (сцену обновили), не трогается — с добычей.
 const CHEST_SFX_OPEN = `modules/${MODULE_ID}/sounds/chest-open.mp3`;
 const CHEST_SFX_CLOSE = `modules/${MODULE_ID}/sounds/chest-close.mp3`;
 
 async function chests(scene) {
-  const marked = scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest);
+  // Метка тайла из выгрузки — картинки `{ open, empty }`; метка токена — его этаж `{ level }`, у прежних сборок `true`.
+  // Снизу вверх: прежние сборки ставили все сундуки на нижний этаж, и безэтажный токен достаётся нижнему тайлу.
+  const marked = scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest && typeof t.flags[MODULE_ID].chest === "object").sort((a, b) => a.elevation - b.elevation);
   if (!marked.length) return;
-  const api = game.modules.get("item-piles")?.active ? game.itempiles?.API : null;
-  if (!api?.createItemPile) {
-    ui.notifications.info(tr("NeedItemPiles"));
+  const gv = game.modules.get("gridventory");
+  const api = gv?.active ? gv.api : null;
+  if (!api?.createLootPile) {
+    ui.notifications.info(tr("NeedGridventory"));
     return;
   }
   const grid = scene.grid.size;
-  const done = [];
-  const folder = await chestFolder();
+  const done = [], taken = new Set();
+  let failed = 0;
   for (const t of marked) {
     const { open, empty } = t.flags[MODULE_ID].chest;
     const x = Math.round(t.x - t.width / 2), y = Math.round(t.y - t.height / 2);
     // Сундук после обновления сцены мог сдвинуться вслед за картой с округлением — допуск в четверть клетки.
-    const there = scene.tokens.some((k) => k.flags?.[MODULE_ID]?.chest && Math.abs(k.x - x) < grid / 4 && Math.abs(k.y - y) < grid / 4);
-    if (!there) {
-      const made = await api.createItemPile({
+    // Этаж: уровень тайла, а нет его — тот, на полу которого лежит высота тайла.
+    const elevation = Number(t.elevation) || 0;
+    const level = [...(t.levels ?? [])][0] ?? levelAt(scene, elevation)?.id ?? null;
+    // Сундуки прежних сборок не помнят этаж (в метке `true`) — их узнаём по месту; новые — по месту и этажу.
+    // Один токен — за один тайл: сундуки друг над другом на разных этажах иначе сочлись бы одним.
+    const here = scene.tokens.filter((k) => k.flags?.[MODULE_ID]?.chest && !taken.has(k.id) && Math.abs(k.x - x) < grid / 4 && Math.abs(k.y - y) < grid / 4);
+    const floor = (k) => k.flags[MODULE_ID].chest.level;
+    const there = here.find((k) => floor(k) && floor(k) === level) ?? here.find((k) => !floor(k) || !level);
+    if (there) taken.add(there.id);
+    else {
+      // Токен без своего актёра: Gridventory держит содержимое в данных токена.
+      const made = await api.createLootPile({
         sceneId: scene.id,
         position: { x, y },
-        createActor: true,
-        actorOverrides: { name: tr("Chest") },
+        name: tr("Chest"),
+        // Этаж — только здесь: поле `level` самого createLootPile Gridventory 14.2 не передаёт дальше.
         tokenOverrides: {
+          ...(level ? { level } : {}),
+          elevation,
           name: tr("Chest"),
           displayName: CONST.TOKEN_DISPLAY_MODES.OWNER,
           width: t.width / grid, height: t.height / grid,
           rotation: t.rotation ?? 0,
-          texture: { src: t.texture.src },
-          flags: { [MODULE_ID]: { chest: true } }
+          texture: { src: t.texture.src, scaleX: t.texture.scaleX ?? 1, scaleY: t.texture.scaleY ?? 1, tint: t._source.texture?.tint ?? null },
+          flags: { [MODULE_ID]: { chest: { level } } }
         },
-        itemPileFlags: {
-          type: "container", closed: true,
-          closedImage: t.texture.src, openedImage: open, emptyImage: empty, lockedImage: t.texture.src,
-          openSound: CHEST_SFX_OPEN, closeSound: CHEST_SFX_CLOSE
+        storage: {
+          type: "container", closed: true, pickupable: false, deleteWhenEmpty: false,
+          visuals: { closedImg: t.texture.src, openImg: open, emptyImg: empty, lockedImg: t.texture.src, defaultImg: t.texture.src },
+          sounds: { open: CHEST_SFX_OPEN, close: CHEST_SFX_CLOSE }
         }
-      });
-      // Item Piles заводит на каждый сундук своего актёра. Опцию `folders` не берём:
-      // она ищет папку по имени без типа и попала бы в папку сцен «Картограф».
-      const actor = made?.actorUuid ? await fromUuid(made.actorUuid) : null;
-      if (actor) await actor.update({ folder: folder.id, [`flags.${MODULE_ID}.chest`]: true });
+      }).catch((error) => ({ ok: false, error }));
+      // Не вышло — тайл остаётся, как был: сундук не пропадёт с карты.
+      if (!made || made.ok === false) {
+        console.warn(`${MODULE_ID} | сундук не создан`, made);
+        failed++;
+        continue;
+      }
+      if (made.data?.tokenId) taken.add(made.data.tokenId);
     }
     done.push(t.id);
   }
-  await scene.deleteEmbeddedDocuments("Tile", done);
+  if (done.length) await scene.deleteEmbeddedDocuments("Tile", done);
+  if (failed) ui.notifications.warn(tr("ChestFailed", { n: failed }));
 }
 
 async function chestFolder() {
@@ -495,15 +513,58 @@ async function chestFolder() {
 // из модуля — так находятся и сундуки удалённых сцен.
 async function tidyChestActors() {
   if (game.user !== game.users.activeGM) return;
-  const ours = (a) => a.flags?.[MODULE_ID]?.chest || a.flags?.["item-piles"]?.data?.openSound === CHEST_SFX_OPEN;
+  const ours = (a) => a.flags?.[MODULE_ID]?.chest || a.flags?.["item-piles"]?.data?.openSound === CHEST_SFX_OPEN || a.flags?.gridventory?.storage?.sounds?.open === CHEST_SFX_OPEN;
   const ids = new Set(game.actors.filter(ours).map((a) => a.id));
   for (const s of game.scenes) for (const k of s.tokens) if (k.flags?.[MODULE_ID]?.chest && k.actorId) ids.add(k.actorId);
-  const loose = [...ids].map((id) => game.actors.get(id)).filter((a) => a && !a.folder);
+  // Общий служебный актёр Gridventory («Gridventory Loot») — не сундук Картографа, хоть токены-сундуки и ссылаются на него.
+  const system = (a) => a.flags?.gridventory?.systemRole || a.flags?.gridventory?.hiddenSystemActor;
+  const loose = [...ids].map((id) => game.actors.get(id)).filter((a) => a && !a.folder && !system(a));
   if (!loose.length) return;
   const folder = await chestFolder();
   await Actor.implementation.updateDocuments(loose.map((a) => ({ _id: a.id, folder: folder.id, [`flags.${MODULE_ID}.chest`]: true })));
 }
 Hooks.once("ready", () => tidyChestActors().catch((err) => console.error(`${MODULE_ID} | папка сундуков`, err)));
+
+// Сундуки времён Item Piles переводит сам Gridventory при первом входе Мастера, и контейнер
+// выходит переносным: игрок унёс бы сундук с карты целиком. Наши закрепляются двумя путями:
+// в самой записи перевода (порядок `ready` у модулей не важен) и один раз при входе — те, что
+// перевели раньше, чем обновили Картограф. Переносимость, которую Мастер включил потом, остаётся.
+// Наш сундук — с данными Item Piles и нашей меткой или нашим звуком открытия; новые сундуки и
+// контейнеры, что игрок унёс и поставил, данных Item Piles не несут.
+const legacyChest = (...flags) => flags.some((f) => f?.["item-piles"]?.data)
+  && flags.some((f) => f?.[MODULE_ID]?.chest || f?.["item-piles"]?.data?.openSound === CHEST_SFX_OPEN);
+const chestFlags = (doc) => (doc.documentName === "Token" ? [doc.flags, doc.actorLink ? null : doc.delta?._source?.flags, doc.actor?.flags] : [doc.flags]);
+
+// Только пока перевод не закончен: после него то же изменение — уже выбор Мастера.
+const migrating = () => game.settings.settings.has("gridventory.worldMigrationVersion") && !(game.settings.get("gridventory", "worldMigrationVersion") >= 1);
+
+function pinMigrated(doc, changes) {
+  if (!migrating()) return;
+  const next = foundry.utils.getProperty(changes, "flags.gridventory.storage");
+  if (next?.type !== "container" || next.pickupable === false || doc.flags?.gridventory?.storage) return;
+  if (legacyChest(...chestFlags(doc))) next.pickupable = false;
+}
+Hooks.on("preUpdateActor", pinMigrated);
+Hooks.on("preUpdateToken", pinMigrated);
+
+async function pinChests() {
+  if (game.user !== game.users.activeGM || !game.modules.get("gridventory")?.active || game.settings.get(MODULE_ID, "chestsPinned")) return;
+  const loose = (flags) => flags?.gridventory?.storage?.type === "container" && flags.gridventory.storage.pickupable !== false;
+  const pin = "flags.gridventory.storage.pickupable";
+  const actors = game.actors.filter((a) => legacyChest(a.flags) && loose(a.flags)).map((a) => ({ _id: a.id, [pin]: false }));
+  if (actors.length) await Actor.implementation.updateDocuments(actors);
+  for (const scene of game.scenes) {
+    const updates = [];
+    for (const k of scene.tokens) {
+      if (!legacyChest(...chestFlags(k))) continue;
+      const own = { ...(loose(k.flags) ? { [pin]: false } : {}), ...(!k.actorLink && loose(k.delta?._source?.flags) ? { [`delta.${pin}`]: false } : {}) };
+      if (Object.keys(own).length) updates.push({ _id: k.id, ...own });
+    }
+    if (updates.length) await scene.updateEmbeddedDocuments("Token", updates);
+  }
+  await game.settings.set(MODULE_ID, "chestsPinned", true);
+}
+Hooks.once("ready", () => pinChests().catch((err) => console.error(`${MODULE_ID} | старые сундуки`, err)));
 
 // Паутина — тайл с пометкой `web`: нить между двумя стенами угла. Как бельё
 // у «Wild Canvas»: концы (по длинной стороне тайла) стоят — они прицеплены к
@@ -1546,6 +1607,8 @@ Hooks.once("init", () => {
   window.kartografAlive = alive;
   window.kartografRelease = release;
   game.settings.register(MODULE_ID, "lastScene", { scope: "world", config: false, type: String, default: "" });
+  // Сундуки Item Piles, переведённые Gridventory раньше, уже закреплены (pinChests).
+  game.settings.register(MODULE_ID, "chestsPinned", { scope: "world", config: false, type: Boolean, default: false });
   window.kartografLastScene = () => lastScene()?.name ?? null;
   window.kartografToScene = (files, update) => {
     toScene(files, update).catch((err) => { console.error(`${MODULE_ID} | на сцену`, err); ui.notifications.error(tr("SceneFailed")); });

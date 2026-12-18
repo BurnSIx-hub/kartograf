@@ -267,7 +267,7 @@ const OBJECTS: &[Slot] = &[
     ("cy_manhole", &[&["manhole", "cover"]], &[]),
     ("cy_bookcase", &[&["bookcase", "alloy"]], &[]),
     // Сундук с сокровищем FA: у него есть открытый с монетами и пустой — в Foundry
-    // он открывается (Item Piles).
+    // он открывается (Gridventory).
     ("treasure_chest", &[&["treasure", "chest"]], &["coins", "empty", "false", "bottom", "open"]),
     ("chest_open", &[&["chest", "open"], &["сундук", "открытый"]], &["empty"]),
     ("chest_empty", &[&["chest", "empty"], &["сундук", "пустой"]], &[]),
