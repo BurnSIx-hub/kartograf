@@ -112,7 +112,7 @@ impl App {
             height: m.height as f64,
             objs,
             houses,
-            doors: m.portals.iter().enumerate().map(|(i, d)| check::Door { index: i, a: raw(d.a), b: raw(d.b), window: d.kind == PortalKind::Window, opening: d.kind == PortalKind::Opening }).collect(),
+            doors: m.portals.iter().enumerate().map(|(i, d)| check::Door { index: i, a: raw(d.a), b: raw(d.b), window: d.kind == PortalKind::Window, opening: d.kind == PortalKind::Opening, secret: d.kind == PortalKind::Secret }).collect(),
             labels: m.labels.iter().map(|l| check::Text { text: l.text.clone(), size: f(l.size), x: f(l.pos[0]), y: f(l.pos[1]) }).collect(),
             walls: m.walls.iter().map(|w| check::Line { points: w.points.iter().map(|&q| raw(q)).collect(), closed: w.closed }).collect(),
             room_walls,

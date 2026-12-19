@@ -244,7 +244,8 @@ fn platform_mesh(sheet: &mut Sheet, pl: &Platform, room: &dyn Fn([f32; 2]) -> bo
 
     // 5. Ребро площадки: светлая кромка и тёмная линия по самому краю.
     let lip = (0.04f32).min(h * 0.6);
-    sheet.band(&p, &at(-lip), &free, tone(WHITE, 1.0, 0.85), tone(WHITE, 1.0, 0.7));
+    let edge = pl.lip.unwrap_or(WHITE);
+    sheet.band(&p, &at(-lip), &free, tone(edge, 1.0, 0.85), tone(edge, 1.0, 0.7));
     sheet.line(&p, &at(hair * 0.75), &free, tone(INK, 1.0, 0.75));
 
     // 6. Лестницы: ступени от края наружу, кверху шире; верхняя — на ступень ниже площадки.

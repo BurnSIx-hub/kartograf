@@ -123,6 +123,8 @@ const FLOORS: &[Slot] = &[
     // у храма мрамор и узорная плитка, у руин треснувшая и мшистая.
     // Киберпанк: металлические плиты; сетка — под живой неон.
     ("cy_floor", &[&["floor", "alloy", "grid"], &["floor", "alloy", "panels"], &["floor", "alloy", "dark"]], &[]),
+    // Пол залов склепа: узорная плитка того же камня.
+    ("crypt_hall", &[&["stone", "patterned", "tiles", "slate"], &["stone", "patterned", "tiles", "volcanic"]], &["snowy", "dirt", "cracked", "rotated"]),
     ("crypt_floor", &[&["large", "flagstone", "slate"], &["large", "flagstone", "volcanic"], &["flat", "stone", "floor", "slate"], &["flat", "stone", "floor", "volcanic"], &["stone", "square", "tiles", "slate"]], &["snowy", "dirt", "cracked", "rotated"]),
     ("prison_floor", &[&["rock", "tiles", "slate"], &["rock", "tiles", "volcanic"], &["cobblestone", "square", "slate"], &["cobblestone", "slate"], &["cobblestone", "volcanic"]], &["snowy", "mossy", "rotated", "dirt"]),
     ("temple_floor", &[&["marble", "tiles"], &["stone", "patterned", "tiles", "sandstone"], &["stone", "hexagonal", "tiles", "sandstone"], &["stone", "patterned", "tiles", "slate"]], &["cracked"]),
@@ -307,6 +309,33 @@ const OBJECTS: &[Slot] = &[
     ("weapon_rack_bows", &[&["bow", "rack"], &["bows", "rack"], &["луками"]], &[]),
     ("weapon_rack_mixed", &[&["weapon", "rack"], &["weapons", "rack"]], &[]),
     ("altar", &[&["altar"], &["алтарь"]], &[]),
+    // Склеп (`crypt.rs`): каждая вещь — в одном состоянии, а не какая попадётся.
+    ("sarcophagus_whole", &[&["sarcophagus", "lid", "1x2"]], &["base", "dwarven", "double", "broken", "side", "cracked"]),
+    ("sarcophagus_cracked", &[&["sarcophagus", "lid", "cracked", "1x2"]], &["double", "broken", "side"]),
+    ("sarcophagus_open", &[&["sarcophagus", "stone", "1x2"]], &["double", "dwarven", "steps"]),
+    ("sarcophagus_lid", &[&["sarcophagus", "lid", "side", "1x2"]], &["double"]),
+    ("coffin_closed", &[&["coffin", "wood", "top"]], &[]),
+    // D и E — с обивкой в клетку и горошек.
+    ("coffin_open", &[&["coffin", "wood"]], &["cloth", "d", "e"]),
+    ("mummy", &[&["body", "mummified", "arranged"]], &[]),
+    ("shroud", &[&["shroud"]], &["bloody"]),
+    ("urn", &[&["urn", "stone", "closed"], &["urn", "clay", "closed"]], &[]),
+    ("candle", &[&["candle", "yellow"], &["candle", "white"]], &["large", "medium", "small", "tiny", "fallen", "broken", "wax"]),
+    ("brazier_lit", &[&["brazier", "lit"]], &[]),
+    ("shelf_bare", &[&["shelf", "wood", "2x1"]], &["filled", "corner"]),
+    ("crate_plain", &[&["crate", "wood", "1x1"]], &["breads", "decor", "fruits", "misc", "tools", "vegetables", "broken", "open"]),
+    // Осыпь камня без досок, не шире двух клеток: у стены, а не через комнату.
+    ("rubble_heap", &[&["rubble", "pile", "stone", "1x1"], &["rubble", "pile", "stone", "2x1"], &["rubble", "pile", "stone", "1x2"]], &["straight", "wood"]),
+    ("skull", &[&["cranium"]], &["broken"]),
+    ("altar_runner", &[&["altar", "runner"]], &["stone"]),
+    ("magic_circle", &[&["magiccircle", "salt"], &["magiccircle", "bloody"]], &["pool", "worn"]),
+    // A1–A25 — «1x1» лишь по имени: две-три монеты в 20–130 точек, на клетку их растянуло бы
+    // в мыло крупнее сундука. С A26 куча нарисована на всю клетку.
+    ("coins", &[&["coin", "pile", "gold", "1x1"], &["treasure", "pile", "gold", "1x1"]], &["edge", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21", "a22", "a23", "a24", "a25"]),
+    ("treasure", &[&["treasure", "pile", "gold", "2x2"]], &[]),
+    ("bedroll", &[&["bedroll", "cloth", "1x2"]], &["blanket", "red", "orange", "yellow", "pink", "purple", "white", "blue"]),
+    ("pickaxe", &[&["pickaxe", "wood"]], &[]),
+    ("shovel", &[&["shovel", "wood", "1x2"]], &[]),
     // Церковь.
     ("altar_cloth", &[&["altar", "stone", "runner"]], &[]),
     ("pew", &[&["pew"], &["скамья", "церковная"]], &[]),
@@ -485,6 +514,8 @@ const PORTALS: &[Slot] = &[
     ("door_metal", &[&["door", "metal"], &["door", "steel"], &["дверь", "железная"]], &["frame", "double"]),
     // Решётка камеры: у FA это тонкая серая дверь `Door_Metal_Gray_A`.
     ("door_bars", &[&["door", "metal", "gray", "a"]], &["frame", "double"]),
+    // Опускная решётка на весь проём в две клетки.
+    ("portcullis", &[&["portcullis", "metal"]], &[]),
     // Железные косяки FA — для киберпанка.
     ("frame_door_metal", &[&["door", "frame", "metal"]], &["double"]),
     ("frame_double_metal", &[&["door", "frame", "double", "metal"]], &[]),
@@ -708,6 +739,8 @@ pub struct Pick {
 pub type Measure = Box<dyn Fn(&str) -> Option<[u32; 2]>>;
 /// Чем мерить непрозрачность текстуры, 0..1.
 pub type Opacity = Box<dyn Fn(&str) -> Option<f32>>;
+/// Форма рисунка: видимая рамка долями холста от середины и маска её клеток.
+pub type ShapeOf = Box<dyn Fn(&str) -> Option<([f32; 4], Vec<u16>)>>;
 
 pub struct Palette {
     /// Слот → ключи и имена подходящих ассетов, по алфавиту ключей.
@@ -719,6 +752,9 @@ pub struct Palette {
     boxes: RefCell<HashMap<String, Option<[f32; 4]>>>,
     /// Концы нити по картинке (паутина), доли холста от середины.
     ends: Option<Box<dyn Fn(&str) -> Option<[f32; 4]>>>,
+    strands: RefCell<HashMap<String, Option<[f32; 4]>>>,
+    /// Форма рисунка для проверки карты: видимая рамка и маска (`library::visible_shape`).
+    shapes: Option<ShapeOf>,
     /// Чем мерить непрозрачность текстуры пола; нет — не мерить.
     opacity: Option<Opacity>,
     alphas: RefCell<HashMap<String, Option<f32>>>,
@@ -746,7 +782,7 @@ fn table_of(kind: Kind) -> &'static [Slot] {
 impl Palette {
     /// Всё встроенное.
     pub fn builtin() -> Self {
-        Self { slots: BTreeMap::new(), measure: Box::new(|_| None), sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default(), frames: Vec::new() }
+        Self { slots: BTreeMap::new(), measure: Box::new(|_| None), sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, strands: RefCell::default(), shapes: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default(), frames: Vec::new() }
     }
 
     /// Замены из библиотеки: только не встроенные ассеты. Слот крыши без своих
@@ -791,7 +827,7 @@ impl Palette {
             v.dedup();
         }
         frames.sort();
-        Self { slots, measure, sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default(), frames }
+        Self { slots, measure, sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, strands: RefCell::default(), shapes: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default(), frames }
     }
 
     /// Ключи одного слота из библиотеки — то же, что `from_library(..).keys(slot)`, без
@@ -874,9 +910,20 @@ impl Palette {
         self
     }
 
-    /// Концы нити своего ассета, доли холста от середины.
+    /// Концы нити своего ассета, доли холста от середины (кэш: склеп примеряет паутину
+    /// в каждой пробной постройке, а картинку раскрывать долго).
     pub fn ends(&self, key: &str) -> Option<[f32; 4]> {
-        self.ends.as_ref().and_then(|f| f(key))
+        *self.strands.borrow_mut().entry(key.to_owned()).or_insert_with(|| self.ends.as_ref().and_then(|f| f(key)))
+    }
+
+    pub fn with_shapes(mut self, f: ShapeOf) -> Self {
+        self.shapes = Some(f);
+        self
+    }
+
+    /// Форма рисунка — как у окна «Проверка»; без замера — одна рамка.
+    pub fn shape(&self, key: &str) -> Option<([f32; 4], Vec<u16>)> {
+        self.shapes.as_ref().and_then(|f| f(key)).or_else(|| self.seen(key).map(|b| (b, vec![u16::MAX; crate::library::MASK as usize])))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -976,6 +1023,30 @@ mod tests {
 
     fn asset(path: &str, kind: Kind) -> Asset {
         Asset::new(format!("pack:fa.dungeondraft_pack|textures/x/{path}"), &format!("FA/{path}"), kind)
+    }
+
+    #[test]
+    fn strand_ends_are_measured_once() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        let p = Palette::builtin().with_ends(Box::new(move |_| {
+            seen.set(seen.get() + 1);
+            Some([-0.5, 0.0, 0.5, 0.0])
+        }));
+        for _ in 0..50 {
+            assert_eq!(p.ends("web"), Some([-0.5, 0.0, 0.5, 0.0]));
+        }
+        assert_eq!(calls.get(), 1, "картинка раскрывается один раз");
+    }
+
+    #[test]
+    fn coins_are_whole_heaps_not_two_stretched_coins() {
+        let a = |n: &str| Asset::new(format!("pack:fa.dungeondraft_pack|textures/x/{n}.webp"), &format!("FA/{n}.webp"), Kind::Object);
+        let assets: Vec<Asset> = ["Coin_Pile_Gold_A1_1x1", "Coin_Pile_Gold_A11_1x1", "Coin_Pile_Gold_A25_1x1", "Coin_Pile_Gold_A26_1x1", "Coin_Pile_Gold_A39_1x1", "Treasure_Pile_Gold_A3_1x1"].map(a).to_vec();
+        let p = Palette::from_library(&assets, Box::new(fake_measure));
+        let keys = p.keys("coins");
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys.iter().all(|k| k.contains("_A26_") || k.contains("_A39_")), "{keys:?}");
     }
 
     #[test]

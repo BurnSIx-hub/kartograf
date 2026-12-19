@@ -90,9 +90,10 @@ impl App {
             })
             .cloned()
             .collect();
-        let (sources, seen, dense, strung) = (self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone());
+        let (sources, seen, dense, strung, shaped) = (self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone());
         Palette::from_library(&assets, Box::new(move |key| library::dimensions(&sources, key))).with_visible(Box::new(move |key| library::visible_box(&seen, key)))
             .with_ends(Box::new(move |key| library::strand_ends(&strung, key)))
+            .with_shapes(Box::new(move |key| library::visible_shape(&shaped, key)))
             .with_opacity(Box::new(move |key| library::opacity(&dense, key)))
     }
 

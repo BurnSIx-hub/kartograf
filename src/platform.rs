@@ -66,6 +66,9 @@ pub struct Platform {
     /// Огоньки и их цвет: полоски по кромке, на ступенях, на столбиках перил.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lights: Option<[u8; 3]>,
+    /// Цвет кромки по ребру площадки; нет — белая. У каменных ступеней кромка каменная.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lip: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grates: Vec<Grate>,
     /// Открытые края — номера рёбер чистого контура (`tidy`), ребро `k` идёт от точки `k`
@@ -94,7 +97,7 @@ pub fn cyan() -> [u8; 3] {
 
 impl Platform {
     pub fn new(points: Vec<[f32; 2]>, height: f32) -> Self {
-        Self { points, height, color: light(), strength: tenth(), side: steel(), stairs: Vec::new(), rail: false, lights: None, grates: Vec::new(), open: Vec::new() }
+        Self { points, height, color: light(), strength: tenth(), side: steel(), stairs: Vec::new(), rail: false, lights: None, lip: None, grates: Vec::new(), open: Vec::new() }
     }
 
     /// Края со стенкой: из свободных (`free`, не вдоль стен комнат) убраны открытые.

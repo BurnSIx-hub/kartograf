@@ -2086,8 +2086,16 @@ fn level_docs(layout: &Layout, px: u32, leaves: &std::collections::HashMap<Strin
                     // её длины — тогда створка той же толщины, что в Картографе.
                     let len = ((b0[0] - a0[0]).powi(2) + (b0[1] - a0[1]).powi(2)).sqrt() / if double { 2.0 } else { 1.0 };
                     let tgs = (leaf.width as f32 / len.max(0.1)).round().max(1.0);
-                    w["animation"] = json!({"type": "swing", "texture": leaf.src, "double": double, "duration": 750, "direction": 1, "flip": false, "strength": 1.0});
+                    // Опускная решётка уходит вверх, остальные поворачиваются на петлях.
+                    let (way, ms) = if portcullis(po.leaf.as_deref()) { ("ascend", 1500) } else { ("swing", 750) };
+                    w["animation"] = json!({"type": way, "texture": leaf.src, "double": double, "duration": ms, "direction": 1, "flip": false, "strength": 1.0});
                     w["flags"] = json!({"core": {"textureGridSize": tgs}});
+                }
+                // Сквозь прутья видно, слышно и светит; держат они только шаг.
+                if portcullis(po.leaf.as_deref()) {
+                    w["sight"] = json!(0);
+                    w["light"] = json!(0);
+                    w["sound"] = json!(0);
                 }
             }
             // Потайная дверь Foundry: игроки видят стену, пока ведущий не откроет.
@@ -2117,6 +2125,11 @@ fn level_docs(layout: &Layout, px: u32, leaves: &std::collections::HashMap<Strin
             "flags": {OWN_MODULE: {"toggle": true}}
         }));
     }
+}
+
+/// Створка — опускная решётка (`Portcullis_…` FA).
+fn portcullis(leaf: Option<&str>) -> bool {
+    leaf.is_some_and(|k| k.rsplit(['/', '|']).next().unwrap_or(k).to_lowercase().contains("portcullis"))
 }
 
 /// Звук двери Foundry (`CONFIG.Wall.doorSounds`) по картинке створки: решётка
@@ -3336,6 +3349,27 @@ mod tests {
         let uv = dd2vtt(&m, 100, "", &lay);
         assert_eq!(uv["portals"].as_array().unwrap().len(), 3);
         assert_eq!(uv["resolution"]["pixels_per_grid"], 100);
+    }
+
+    #[test]
+    fn portcullis_lets_you_look_through_and_rises() {
+        let mut m = Map::new(10, 6);
+        m.paint_rect(Layer::Rooms, (1, 1), (8, 3), Some(0));
+        let pack = "pack:fa.dungeondraft_pack|textures/x/";
+        for (x, leaf) in [(2.0, "Portcullis_Metal_Gray_A_2x1.webp"), (6.0, "Door_Metal_Gray_B_1x1.webp")] {
+            m.portals.push(Portal { a: [x, 1.0], b: [x + 2.0, 1.0], kind: PortalKind::Door, asset: Some(format!("{pack}{leaf}")), frame: None });
+        }
+        let lay = layout(&m, &m.room_edges());
+        let leaves = m.portals.iter().filter_map(|p| p.asset.clone()).map(|k| (k, LeafFile { src: "k/leaf.webp".into(), width: 512 })).collect();
+        let scene = foundry_scene(&m, "Решётка", "t.jpg", 100, &lay, &leaves);
+        let doors: Vec<&Value> = scene["walls"].as_array().unwrap().iter().filter(|w| w["door"] == 1).collect();
+        assert_eq!(doors.len(), 2);
+        let (grate, plain) = (doors[0], doors[1]);
+        assert_eq!(grate["c"], json!([200, 100, 400, 100]));
+        assert_eq!((&grate["sight"], &grate["light"], &grate["sound"]), (&json!(0), &json!(0), &json!(0)));
+        assert!(grate.get("move").is_none(), "пройти сквозь закрытую нельзя");
+        assert_eq!((&grate["animation"]["type"], &grate["doorSound"]), (&json!("ascend"), &json!("metal")));
+        assert!(plain.get("sight").is_none() && plain["animation"]["type"] == "swing", "железная дверь — глухая: {plain}");
     }
 
     #[test]

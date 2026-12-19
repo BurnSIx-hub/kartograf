@@ -51,6 +51,8 @@ pub struct Door {
     pub window: bool,
     /// Проём без створки.
     pub opening: bool,
+    /// Тайный ход: его прячет стена на его месте.
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,7 +195,7 @@ const OUTDOOR: &[&str] = &[
 /// Decal_ — плашка пола (разметка, помост, ступени зала): это сам пол, на нём лежат и стоят.
 const SKIP: &[&str] = &[
     "Steam", "Track_", "Shadow_", "Rug", "Pipe_Brass", "Manhole", "Floor_", "Landing_Pad", "Puddle", "Map_", "Lantern", "Toolbox", "Cattail", "Lilypad", "Reeds_",
-    "Skull_Decor", "Decal_", "Gauge", "Propeller_Metal", "Box_Luggage_Lid_Leather_Brown_Metal_Brass_A11", "Valve",
+    "Skull_Decor", "Decal_", "Тень спуска", "Gauge", "Propeller_Metal", "Box_Luggage_Lid_Leather_Brown_Metal_Brass_A11", "Valve",
 ];
 /// Части одного устройства: лафет и ствол, мачта и кофель-планка, куски одного ограждения,
 /// груз в вагонетке, колесо и ось, вал мехов, кучи руды, шлака, угля, штабель слитков, брусья
@@ -202,6 +204,9 @@ const PARTS: &[(&str, &str)] = &[
     ("Cannon_Base", "Cannon_Metal"),
     ("Mast_Wood", "Rigging_Mast"),
     ("Railing_", "Railing_"),
+    ("Stairs_", "Stairs_Railing"),
+    ("Altar_", "Body_Mummified"),
+    ("Алтарь", "Body_Mummified"),
     ("MineCart", "Ore_Minecart_Fill"),
     ("Water_Wheel", "Water_Wheel"),
     ("Bellows", "_Beam_"),
@@ -229,7 +234,7 @@ const P_FLAT: &[&str] = &[
     "Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Decal_", "Shadow_", "Puddle", "Stairs",
     "Ladder", "Hatch", "Trapdoor", "Tree", "Дерево", "Bush", "Reeds_", "Cattail", "Lilypad", "Fern", "Grass", "Pipe_Brass", "Chandelier", "Net_01", "Rope",
     "Chain_Metal", "Cable", "Sunken", "Paper", "Clothes_Line", "Hammock", "Tarp", "Awning", "Banner", "Flag", "Rigging", "Windsock", "Sail_", "Cliff_Entrance",
-    "Cobweb", "Spider_Web",
+    "Cobweb", "Spider_Web", "Bedroll",
 ];
 /// Поставлено затем, чтобы загородить (кроме завала): ограда, ворота. В проходе — как стена.
 const P_BARRIER: &[&str] = &["Railing_", "Fence", "Gate", "Barricade", "Palisade", "Portcullis"];
@@ -627,7 +632,27 @@ fn overlaps(c: &mut Ctx) {
     }
 }
 
-// 5. Двери: свободный проход
+/// Идёт ли вдоль двери стена — сама или гранью толстой стены (до 0,75 клетки в сторону, как
+/// у `wall_seg`). Стены поперёк (бока коридора) не в счёт.
+fn walled(inp: &Input, d: &Door, mid: P) -> bool {
+    let along = |a: P, b: P| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (ex, ey) = (d.b[0] - d.a[0], d.b[1] - d.a[1]);
+        let (l, e) = (dx.hypot(dy), ex.hypot(ey));
+        if l < 1e-6 || e < 1e-6 || (dx * ey - dy * ex).abs() / (l * e) > 0.2 {
+            return false;
+        }
+        let t = ((mid[0] - a[0]) * dx + (mid[1] - a[1]) * dy) / (l * l);
+        (-0.01..=1.01).contains(&t) && seg_dist(mid, a, b) <= 0.75
+    };
+    inp.room_walls.iter().any(|&(a, b)| along(a, b))
+        || inp.walls.iter().any(|w| {
+            let n = w.points.len();
+            (0..if w.closed { n } else { n.saturating_sub(1) }).any(|i| along(w.points[i], w.points[(i + 1) % n]))
+        })
+}
+
+// 5. Двери: свободный проход; тайный ход — в стене
 fn doors(c: &mut Ctx) {
     let objs = &c.inp.objs;
     // Предмет мешает двери, если середина его ближе `reach` к створу: сетка — по серединам,
@@ -640,6 +665,10 @@ fn doors(c: &mut Ctx) {
             continue;
         }
         let mid = [(d.a[0] + d.b[0]) / 2.0, (d.a[1] + d.b[1]) / 2.0];
+        if d.secret && !walled(c.inp, d, mid) {
+            let text = format!("тайный ход #{} ({:.1}, {:.1}) не в стене: игроки увидят открытый проём", d.index, mid[0], mid[1]);
+            c.issues.push(Issue { kind: Kind::Door, text, at: mid, objects: Vec::new() });
+        }
         let window = [d.a[0].min(d.b[0]) - reach_max, d.a[1].min(d.b[1]) - reach_max, d.a[0].max(d.b[0]) + reach_max, d.a[1].max(d.b[1]) + reach_max];
         for (k, o) in near(&grid, window).into_iter().map(|k| (k, &objs[k])) {
             // Проём без створки, заваленный обломками, — завал: проход закрыт намеренно.
@@ -1493,6 +1522,18 @@ mod tests {
     }
 
     #[test]
+    fn stairs_with_their_shade_and_a_body_on_the_slab_are_fine() {
+        let pile = |a: &str, b: &str| Input { width: 12.0, height: 12.0, objs: vec![obj(0, a, 5.0, 5.0, 2.0, 2.0, 0), obj(1, b, 5.0, 5.0, 1.8, 1.8, 0)], ..Default::default() };
+        for (a, b) in [("Stairs_Stone_Slate_A_Path", "Тень спуска"), ("Stairs_Stone_Slate_A_Path", "Stairs_Railing_Stone_Slate_A_Path"), ("Altar_Stone_Slate_F_2x1", "Body_Mummified_Arranged_A2_1x2")] {
+            assert!(!kinds(&pile(a, b)).contains(&Kind::Overlap), "{a} и {b}: {:?}", run(&pile(a, b)));
+        }
+        let wrong = pile("Altar_Stone_Slate_F_2x1", "Barrel_Wood_A_1x1");
+        assert!(kinds(&wrong).contains(&Kind::Overlap), "бочка на алтаре — наложение");
+        let wrong = pile("Barrel_Wood_A_1x1", "Body_Mummified_Arranged_A2_1x2");
+        assert!(kinds(&wrong).contains(&Kind::Overlap), "тело на бочке — наложение");
+    }
+
+    #[test]
     fn crystals_of_one_cluster_grow_into_each_other() {
         let inp = Input { width: 12.0, height: 12.0, objs: vec![obj(0, "Crystal_Black_Large_A1_1x2", 5.0, 5.0, 1.2, 2.4, 0), obj(1, "Crystal_Black_Large_A5_1x2", 5.2, 5.1, 1.2, 2.4, 0)], ..Default::default() };
         assert!(!kinds(&inp).contains(&Kind::Overlap), "друза — не наложение");
@@ -1575,6 +1616,24 @@ mod tests {
         inp.objs.push(obj(3, "Shadow_Colorable_Circle_Full", 10.5, 5.2, 2.0, 2.0, 500));
         let out: Vec<Issue> = run(&inp).into_iter().filter(|i| i.kind == Kind::Door).collect();
         assert_eq!(out.len(), 1, "тень у окна не в счёт: {out:?}");
+    }
+
+    #[test]
+    fn secret_passage_needs_a_wall() {
+        // Устье коридора 2 клетки шириной: бока есть, поперёк — ничего.
+        let mut inp = Input { width: 20.0, height: 20.0, ..Default::default() };
+        inp.room_walls = vec![([5.0, 2.0], [5.0, 8.0]), ([7.0, 2.0], [7.0, 8.0])];
+        inp.doors = vec![Door { index: 4, a: [5.2, 5.0], b: [6.8, 5.0], secret: true, ..Default::default() }];
+        let seen = |inp: &Input| run(inp).into_iter().filter(|i| i.kind == Kind::Door).map(|i| i.text).collect::<Vec<_>>();
+        assert!(seen(&inp).iter().any(|t| t.contains("тайный ход #4")), "{:?}", seen(&inp));
+        inp.walls = vec![Line { points: vec![[5.0, 5.0], [7.0, 5.0]], closed: false }];
+        assert!(seen(&inp).is_empty(), "{:?}", seen(&inp));
+        // Грань толстой стены — тоже стена; обычной двери это не касается.
+        inp.walls = vec![Line { points: vec![[4.0, 5.5], [8.0, 5.5]], closed: false }];
+        assert!(seen(&inp).is_empty(), "{:?}", seen(&inp));
+        inp.walls.clear();
+        inp.doors[0].secret = false;
+        assert!(seen(&inp).is_empty(), "{:?}", seen(&inp));
     }
 
     #[test]

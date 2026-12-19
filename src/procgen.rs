@@ -8,7 +8,7 @@
 
 use crate::generate::{self, Corridor, Kind, Rng, Room};
 use crate::library;
-use crate::map::{Label, Layer, Live, Map, Material, Paint, Path, Portal, PortalKind, Prop, Roof, RoofShape, Segment, Shadows, Wall, WallStyle};
+use crate::map::{self, Label, Layer, Live, Map, Material, Paint, Path, Portal, PortalKind, Prop, Roof, RoofShape, Segment, Shadows, Wall, WallStyle};
 use crate::mask::{self, Brush, Mask, Shape};
 use crate::palette::{Palette, Pick};
 use crate::plan::{self, Assets, CaveKind, Hills, LinkKind, Mood, Plan, River, Role, Season, Size, SizeName, OUTSIDE};
@@ -1170,6 +1170,11 @@ fn clear(m: &mut Map) {
     m.paths.clear();
     m.labels.clear();
     m.roofs.clear();
+    m.outline_roofs.clear();
+    m.platforms.clear();
+    m.inspects.clear();
+    m.flows.clear();
+    m.rails.clear();
     m.shade = None;
     m.relief = None;
     m.shadows = Shadows { on: true, angle: 45.0, dist: 0.7, blur: 0.3, opacity: 0.6, fade: 0.7, ..Shadows::default() };
@@ -2895,8 +2900,42 @@ pub fn build(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result
         Kind::Walls => walls::town_wall(m, p, &mut rng, &mut warnings),
         Kind::Jarl => jarl::jarl(m, p, &mut rng, &mut warnings),
     };
+    wall_up_secrets(m);
     mood(m, p);
     Ok(Report { count, warnings })
+}
+
+/// Тайный ход прячет стена, а у подземелья её в устье коридора нет: комнаты и коридоры —
+/// одна заливка. Где проём тайной двери ничем не закрыт, встаёт стена во весь просвет,
+/// от линии сетки до линии, а у круглой комнаты — до самого края: он от сетки чуть отстоит.
+/// Готовую стену не дублирует, повторный вызов ничего не меняет.
+fn wall_up_secrets(m: &mut Map) {
+    if !m.portals.iter().any(|p| p.kind == PortalKind::Secret) {
+        return;
+    }
+    let mut segs = m.room_edges();
+    segs.extend(m.walls.iter().filter(|w| !w.low && !w.is_decor()).flat_map(|w| w.segments()));
+    let walled = |p: &Portal| {
+        [0.1, 0.5, 0.9].iter().all(|t| {
+            let q = [p.a[0] + (p.b[0] - p.a[0]) * t, p.a[1] + (p.b[1] - p.a[1]) * t];
+            segs.iter().any(|s| map::segment_distance(q, s.0, s.1) < 0.05)
+        })
+    };
+    let bare: Vec<Segment> = m.portals.iter().filter(|p| p.kind == PortalKind::Secret && !walled(p)).map(|p| (p.a, p.b)).collect();
+    for (a, b) in bare {
+        // Только вдоль проёма: поперёк стена осталась бы не на двери.
+        let snap = |p: [f32; 2]| [0, 1].map(|k| if (a[k] - b[k]).abs() > 0.01 { p[k].round() } else { p[k] });
+        let (a, b) = (snap(a), snap(b));
+        // Конец тянется до стены и чуть заходит в неё: выгрузка спрямляет контур, и стык впритык
+        // приоткрылся бы. Стена бывает и на волос раньше сетки. Рядом ничего нет — конец на сетке.
+        let reach = |end: [f32; 2], from: [f32; 2]| {
+            let l = (end[0] - from[0]).hypot(end[1] - from[1]).max(1e-3);
+            let d = [(end[0] - from[0]) / l, (end[1] - from[1]) / l];
+            let at = |k: i32| [end[0] + d[0] * k as f32 * 0.01, end[1] + d[1] * k as f32 * 0.01];
+            (-5..=30).find(|k| segs.iter().any(|s| map::segment_distance(at(*k), s.0, s.1) < 0.006)).map_or(end, |k| at((k + 3).max(0)))
+        };
+        m.walls.push(Wall { points: vec![reach(a, b), reach(b, a)], closed: false, bends: Vec::new(), low: false, style: Some(m.wall_style.clone()) });
+    }
 }
 
 /// Карта из выгрузки OpenStreetMap (`osm.rs`) и докачанных к ней контуров, с
@@ -2914,7 +2953,6 @@ pub fn import_osm(xml: &str, extra: &[String], cover: Option<&osm::Cover>, opt: 
 mod tests {
     use super::*;
     use crate::generate::Options;
-    use crate::map;
     use crate::plan::{Link, RoomSpec};
     use std::collections::VecDeque;
 

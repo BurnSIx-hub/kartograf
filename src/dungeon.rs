@@ -23,6 +23,9 @@
 use super::*;
 use crate::plan::DungeonKind;
 
+#[path = "crypt.rs"]
+mod crypt;
+
 /// Форма комнаты: прямоугольник, круглая, восьмиугольная (срезанные углы).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shape {
@@ -670,7 +673,8 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
     }
 
     // Что где: вход, главный зал и за ним спуск, тайник в тупике в стороне.
-    let parts = assign(p, rooms, kind, rng);
+    // У склепа роли, добыча и проходы — из своего замысла (`crypt.rs`).
+    let parts = if kind == DungeonKind::Crypt { vec![Part::Store; rooms.len()] } else { assign(p, rooms, kind, rng) };
     // Вода — в купели и затопленном зале, до стен: стены по краю пола.
     for (i, c) in rooms.iter().enumerate() {
         if matches!(parts[i], Part::Pool | Part::Flooded) {
@@ -694,6 +698,10 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
     });
     if let Some((a, b)) = lay.back_door {
         m.portals.push(if kind == DungeonKind::Ruins { opening(a, b) } else { portal(a, b, PortalKind::Secret, false) });
+    }
+    if kind == DungeonKind::Crypt {
+        crypt::crypt(m, p, &lay, &kit, tone, warn);
+        return rooms.len();
     }
     // Тайник прячется за тайной дверью — через раз.
     let hidden = parts.iter().position(|p| *p == Part::Treasure).filter(|_| rng.chance(0.5));
@@ -837,38 +845,17 @@ fn bfs(rooms: &[Chamber], halls: &[Hall]) -> Vec<usize> {
 /// Назначение комнат. Роли из плана главнее.
 fn assign(p: &Plan, rooms: &[Chamber], kind: DungeonKind, rng: &mut Rng) -> Vec<Part> {
     let n = rooms.len();
-    let area = |c: &Chamber| c.r.w * c.r.h;
-    let depth = |mut i: usize| {
-        let mut d = 0;
-        while let Some(pp) = rooms[i].parent {
-            d += 1;
-            i = pp;
-        }
-        d
-    };
     let mut parts = vec![Part::Store; n];
     parts[0] = Part::Entrance;
     if n == 1 {
         return parts;
     }
-    let climax = rooms.iter().position(|c| c.big).unwrap_or_else(|| (1..n).max_by_key(|&i| area(&rooms[i]) + 6 * depth(i)).unwrap_or(1));
-    parts[climax] = Part::Climax;
     let leaf = |i: usize| !rooms.iter().any(|c| c.parent == Some(i));
-    // Главный путь: от входа к главному залу.
-    let mut path = vec![climax];
-    while let Some(pp) = rooms[*path.last().unwrap()].parent {
-        path.push(pp);
-    }
-    // Спуск — тупик, лучше прямоугольный (в круглом пролёт не встаёт поперёк
-    // стены) и за главным залом, затем поглубже; лестница в самом главном зале —
-    // только если тупиков нет вовсе.
-    let exit = (1..n).filter(|&i| leaf(i) && i != climax).max_by_key(|&i| (rooms[i].shape == Shape::Rect, rooms[i].parent == Some(climax), depth(i)));
-    if let Some(e) = exit {
-        parts[e] = Part::Exit;
-    }
-    // Тайник — самый глубокий тупик в стороне от главного пути.
-    if let Some(t) = (1..n).filter(|&i| leaf(i) && !path.contains(&i) && Some(i) != exit).max_by_key(|&i| depth(i)) {
-        parts[t] = Part::Treasure;
+    let marks = landmarks(p, rooms);
+    for (at, part) in [(marks.climax, Part::Climax), (marks.exit, Part::Exit), (marks.treasure, Part::Treasure)] {
+        if let Some(i) = at {
+            parts[i] = part;
+        }
     }
     let pool = pool(kind);
     let mut k = rng.int(0, pool.len() as i32 - 1) as usize;
@@ -901,6 +888,47 @@ fn assign(p: &Plan, rooms: &[Chamber], kind: DungeonKind, rng: &mut Rng) -> Vec<
     }
     // Лестница нужна всегда: нет спуска — она в главном зале (см. `dress`).
     parts
+}
+
+/// Опорные комнаты раскладки: главный зал, спуск и тайник.
+struct Marks {
+    climax: Option<usize>,
+    exit: Option<usize>,
+    treasure: Option<usize>,
+}
+
+/// Где главный зал, спуск и тайник. Комната, чью роль назвал план, под них не идёт, а
+/// спуск и тайник, названные планом, своих не добавляют: второй лестницы не будет.
+fn landmarks(p: &Plan, rooms: &[Chamber]) -> Marks {
+    let n = rooms.len();
+    let area = |c: &Chamber| c.r.w * c.r.h;
+    let depth = |mut i: usize| {
+        let mut d = 0;
+        while let Some(pp) = rooms[i].parent {
+            d += 1;
+            i = pp;
+        }
+        d
+    };
+    if n < 2 {
+        return Marks { climax: None, exit: None, treasure: None };
+    }
+    let named = |i: usize| p.rooms.get(i).is_some_and(|s| s.role != Role::Auto);
+    let asked = |role: Role| p.rooms.iter().take(n).any(|s| s.role == role);
+    let climax = rooms.iter().position(|c| c.big).unwrap_or_else(|| (1..n).max_by_key(|&i| area(&rooms[i]) + 6 * depth(i)).unwrap_or(1));
+    let leaf = |i: usize| !rooms.iter().any(|c| c.parent == Some(i));
+    // Главный путь: от входа к главному залу.
+    let mut path = vec![climax];
+    while let Some(pp) = rooms[*path.last().unwrap()].parent {
+        path.push(pp);
+    }
+    // Спуск — тупик, лучше прямоугольный (в круглом пролёт не встаёт поперёк
+    // стены) и за главным залом, затем поглубже; лестница в самом главном зале —
+    // только если тупиков нет вовсе.
+    let exit = (1..n).filter(|&i| !asked(Role::Exit) && leaf(i) && i != climax && !named(i)).max_by_key(|&i| (rooms[i].shape == Shape::Rect, rooms[i].parent == Some(climax), depth(i)));
+    // Тайник — самый глубокий тупик в стороне от главного пути.
+    let treasure = (1..n).filter(|&i| !asked(Role::Treasure) && leaf(i) && !path.contains(&i) && Some(i) != exit && !named(i)).max_by_key(|&i| depth(i));
+    Marks { climax: Some(climax).filter(|&i| !named(i)), exit, treasure }
 }
 
 /// Около двери внутри комнаты свободно.
@@ -2397,6 +2425,44 @@ mod tests {
                 assert!(m.props.iter().any(|p| p.asset.ends_with("stairs")), "{kind:?} {seed}: нет спуска");
                 assert!(m.labels.iter().any(|l| l.text.starts_with("1. Вход")), "{kind:?}: нет подписи входа");
             }
+        }
+    }
+
+    #[test]
+    fn secret_doors_stand_in_a_wall() {
+        // Комнаты и коридоры — одна заливка: без своей стены тайная дверь висела в открытом проёме.
+        for kind in DungeonKind::ALL {
+            let mut secrets = 0;
+            for seed in ["а", "б", "в", "г", "д", "е"] {
+                let (m, _) = make(kind, seed, [50, 40], 12);
+                let mut segs = m.room_edges();
+                segs.extend(m.walls.iter().flat_map(|w| w.segments()));
+                for p in m.portals.iter().filter(|p| p.kind == PortalKind::Secret) {
+                    secrets += 1;
+                    let drawn = map::cut_portals_wide(&segs, &m.portals, 0.1);
+                    for q in [p.a, p.center(), p.b] {
+                        assert!(drawn.iter().any(|s| map::segment_distance(q, s.0, s.1) < 0.05), "{kind:?} {seed}: тайная дверь {:?}–{:?} без стены", p.a, p.b);
+                    }
+                    // Концы её стены — в стенах комнаты: у круглой сбоку не остаётся щели, и после
+                    // выгрузки тоже: она спрямляет контур.
+                    let sent: Vec<Segment> = crate::export::layout(&m, &m.room_edges()).walls.iter().flat_map(|l| l.windows(2).map(|s| (s[0], s[1])).collect::<Vec<_>>()).collect();
+                    let edges = m.room_edges();
+                    for w in m.walls.iter().filter(|w| w.segments().any(|s| map::segment_distance(p.center(), s.0, s.1) < 0.01)) {
+                        let last = w.points.len() - 1;
+                        for (q, r) in [(w.points[0], w.points[1]), (w.points[last], w.points[last - 1])] {
+                            // Последние 0,07 клетки у конца: где-то на них стена комнаты и пересекается.
+                            let l = (q[0] - r[0]).hypot(q[1] - r[1]);
+                            let gap = (0..=7).map(|k| k as f32 * 0.01 / l).map(|t| [q[0] + (r[0] - q[0]) * t, q[1] + (r[1] - q[1]) * t]).flat_map(|q| edges.iter().map(move |s| map::segment_distance(q, s.0, s.1))).fold(f32::MAX, f32::min);
+                            assert!(gap < 0.01, "{kind:?} {seed}: стена тайной двери {:?}–{:?} не достаёт {gap}", p.a, p.b);
+                            let own = |s: &Segment| [s.0, s.1].iter().all(|e| map::segment_distance(*e, w.points[0], w.points[last]) < 1e-3);
+                            let near = if (p.a[0] - q[0]).hypot(p.a[1] - q[1]) < (p.b[0] - q[0]).hypot(p.b[1] - q[1]) { p.a } else { p.b };
+                            let gap = (0..=200).map(|k| k as f32 / 200.0).map(|t| [q[0] + (near[0] - q[0]) * t, q[1] + (near[1] - q[1]) * t]).flat_map(|q| sent.iter().filter(|s| !own(s)).map(move |s| map::segment_distance(q, s.0, s.1))).fold(f32::MAX, f32::min);
+                            assert!(gap < 0.004, "{kind:?} {seed}: в Foundry у тайной двери {:?}–{:?} щель {gap}", p.a, p.b);
+                        }
+                    }
+                }
+            }
+            assert!(secrets > 0 || kind == DungeonKind::Ruins, "{kind:?}: ни одной тайной двери — проверять нечего");
         }
     }
 
