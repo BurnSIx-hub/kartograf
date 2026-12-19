@@ -80,18 +80,8 @@ impl App {
         if !library_mode && !cyber {
             return Palette::builtin();
         }
-        let assets: Vec<library::Asset> = self
-            .library
-            .assets
-            .iter()
-            .filter(|a| match library::set_of(&a.key) {
-                Some("cyberpunk") => cyber,
-                _ => library_mode,
-            })
-            .cloned()
-            .collect();
         let (sources, seen, dense, strung, shaped) = (self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone(), self.textures.sources.clone());
-        Palette::from_library(&assets, Box::new(move |key| library::dimensions(&sources, key))).with_visible(Box::new(move |key| library::visible_box(&seen, key)))
+        Palette::from_sorted(self.library.sorted(library_mode, cyber), Box::new(move |key| library::dimensions(&sources, key))).with_visible(Box::new(move |key| library::visible_box(&seen, key)))
             .with_ends(Box::new(move |key| library::strand_ends(&strung, key)))
             .with_shapes(Box::new(move |key| library::visible_shape(&shaped, key)))
             .with_opacity(Box::new(move |key| library::opacity(&dense, key)))

@@ -16,7 +16,8 @@
 use crate::generate::Rng;
 use crate::library::{self, Asset, Kind, PX_PER_CELL};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// Слот, слова-альтернативы (каждая — все слова должны быть) и слова-исключения.
 type Slot = (&'static str, &'static [&'static [&'static str]], &'static [&'static str]);
@@ -742,9 +743,19 @@ pub type Opacity = Box<dyn Fn(&str) -> Option<f32>>;
 /// Форма рисунка: видимая рамка долями холста от середины и маска её клеток.
 pub type ShapeOf = Box<dyn Fn(&str) -> Option<([f32; 4], Vec<u16>)>>;
 
-pub struct Palette {
+/// Библиотека, разобранная по слотам. От постройки не зависит — только от списка
+/// ассетов, поэтому одна на все постройки, пока библиотека не сменилась
+/// (`Library::sorted`). Случайность и замеры — в самой [`Palette`], они на одну постройку.
+#[derive(Default, Debug, PartialEq)]
+pub struct Sorted {
     /// Слот → ключи и имена подходящих ассетов, по алфавиту ключей.
     slots: BTreeMap<&'static str, Vec<(String, String)>>,
+    /// Рамы окон FA (`Window_Frame_*`): ставятся поверх подоконника.
+    frames: Vec<(String, String)>,
+}
+
+pub struct Palette {
+    sorted: Rc<Sorted>,
     measure: Measure,
     sizes: RefCell<HashMap<String, [f32; 2]>>,
     /// Чем найти видимую часть картинки (доли от середины); нет — весь холст.
@@ -765,8 +776,6 @@ pub struct Palette {
     /// аббатство Болтона — белым.
     rngs: RefCell<BTreeMap<String, Rng>>,
     base: RefCell<String>,
-    /// Рамы окон FA (`Window_Frame_*`): ставятся поверх подоконника.
-    frames: Vec<(String, String)>,
 }
 
 fn table_of(kind: Kind) -> &'static [Slot] {
@@ -779,35 +788,69 @@ fn table_of(kind: Kind) -> &'static [Slot] {
     }
 }
 
-impl Palette {
-    /// Всё встроенное.
-    pub fn builtin() -> Self {
-        Self { slots: BTreeMap::new(), measure: Box::new(|_| None), sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, strands: RefCell::default(), shapes: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default(), frames: Vec::new() }
-    }
+/// Первое слово имени файла, не считая оформления (`Fancy_Chair` → chair).
+fn head_of(file: &[String]) -> &str {
+    file.iter().find(|w| !MODIFIERS.contains(&w.as_str())).map_or("", |w| w.as_str())
+}
 
+/// Годится ли ассет слоту своей таблицы; `file` и `head` — слова его имени. Первым
+/// делом — слова слота: они отсеивают почти всё. Пока `PARTS` искались у каждого ассета
+/// для каждого слота, паки FA (300 000 ассетов) разбирались 17 секунд на каждую постройку.
+fn suits((slot, alternatives, none): &Slot, a: &Asset, file: &[String], head: &str) -> bool {
+    let in_file = |w: &str| file.iter().any(|f| f == w);
+    if !alternatives.iter().any(|alt| alt[0] == head && alt[1..].iter().all(|w| in_file(w))) {
+        return false;
+    }
+    let part = a.kind == Kind::Object && PARTS.iter().any(|w| in_file(w)) && !alternatives.iter().any(|alt| alt.iter().any(|w| PARTS.contains(w)));
+    let flight = ["stairs_down", "stair_rail"].contains(slot);
+    if part || NEVER.iter().any(|w| in_file(w) && !(flight && *w == "path")) {
+        return false;
+    }
+    let words = a.words();
+    !none.iter().any(|w| in_file(w) || words.contains(w)) && fits_size(slot, &a.name)
+}
+
+/// Из найденного под слот — только с предпочитаемым словом ([`PREFER`]), если такие есть.
+fn keep_preferred(slot: &str, found: &mut Vec<(String, String)>) {
+    for (_, word) in PREFER.iter().filter(|p| p.0 == slot) {
+        let has = |(_, name): &(String, String)| file_words(name).iter().any(|w| w == word);
+        if found.iter().any(has) {
+            found.retain(has);
+        }
+    }
+}
+
+impl Sorted {
     /// Замены из библиотеки: только не встроенные ассеты. Слот крыши без своих
     /// совпадений берёт любую крышу из библиотеки.
-    pub fn from_library(assets: &[Asset], measure: Measure) -> Self {
+    pub fn new<'a>(assets: impl IntoIterator<Item = &'a Asset>) -> Self {
         let mut slots: BTreeMap<&'static str, Vec<(String, String)>> = BTreeMap::new();
         let mut roofs = Vec::new();
         let mut frames = Vec::new();
-        for a in assets.iter().filter(|a| !a.is_builtin()) {
-            let words = a.words();
-            let file = file_words(&a.name);
-            if a.kind == Kind::Door && file.iter().any(|w| w == "window") && file.iter().any(|w| w == "frame") {
-                frames.push((a.key.clone(), a.name.clone()));
-            }
-            let head = file.iter().find(|w| !MODIFIERS.contains(&w.as_str())).map_or("", |w| w.as_str());
-            let in_file = |w: &str| file.iter().any(|f| f == w);
-            for (slot, alternatives, none) in table_of(a.kind) {
-                let named = alternatives.iter().any(|alt| alt[0] == head && alt[1..].iter().all(|w| in_file(w)));
-                let part = a.kind == Kind::Object && PARTS.iter().any(|w| in_file(w)) && !alternatives.iter().any(|alt| alt.iter().any(|w| PARTS.contains(w)));
-                if named && !part && !NEVER.iter().any(|w| in_file(w) && !(["stairs_down", "stair_rail"].contains(slot) && *w == "path")) && !none.iter().any(|w| in_file(w) || words.contains(w)) && fits_size(slot, &a.name) {
-                    slots.entry(slot).or_default().push((a.key.clone(), a.name.clone()));
+        // Слоты по первому слову: в паках FA 300 000 ассетов, и перебирать для каждого
+        // все 262 слота объектов — ещё полсекунды.
+        let mut by_head: HashMap<(Kind, &str), Vec<&Slot>> = HashMap::new();
+        for kind in [Kind::Floor, Kind::Object, Kind::Wall, Kind::Door, Kind::Roof] {
+            for slot in table_of(kind) {
+                let heads: BTreeSet<&str> = slot.1.iter().map(|alt| alt[0]).collect();
+                for head in heads {
+                    by_head.entry((kind, head)).or_default().push(slot);
                 }
             }
-            if a.kind == Kind::Roof && !NEVER.iter().any(|w| file.iter().any(|f| f == w)) {
-                roofs.push((a.key.clone(), a.name.clone()));
+        }
+        for a in assets.into_iter().filter(|a| !a.is_builtin()) {
+            let file = file_words(&a.name);
+            let head = head_of(&file);
+            let in_file = |w: &str| file.iter().any(|f| f == w);
+            let named = || (a.key.clone(), a.name.clone());
+            if a.kind == Kind::Door && in_file("window") && in_file("frame") {
+                frames.push(named());
+            }
+            for slot in by_head.get(&(a.kind, head)).into_iter().flatten().filter(|slot| suits(slot, a, &file, head)) {
+                slots.entry(slot.0).or_default().push(named());
+            }
+            if a.kind == Kind::Roof && !NEVER.iter().any(|w| in_file(w)) {
+                roofs.push(named());
             }
         }
         if !roofs.is_empty() {
@@ -815,48 +858,36 @@ impl Palette {
                 slots.entry(slot).or_insert_with(|| roofs.clone());
             }
         }
-        for (slot, word) in PREFER {
-            if let Some(v) = slots.get_mut(slot)
-                && v.iter().any(|(_, name)| file_words(name).iter().any(|w| w == word))
-            {
-                v.retain(|(_, name)| file_words(name).iter().any(|w| w == word));
-            }
-        }
-        for v in slots.values_mut() {
+        for (slot, v) in &mut slots {
+            keep_preferred(slot, v);
             v.sort();
             v.dedup();
         }
         frames.sort();
-        Self { slots, measure, sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, strands: RefCell::default(), shapes: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default(), frames }
+        Self { slots, frames }
     }
 
-    /// Ключи одного слота из библиотеки — то же, что `from_library(..).keys(slot)`, без
-    /// разбора всех слотов: пни под кронами берёт каждая выгрузка, а разбор всей
-    /// библиотеки из 20 000 ассетов — около 13 секунд.
-    pub fn library_keys(assets: &[Asset], slot: &str) -> Vec<String> {
-        let mut found: Vec<(String, String)> = Vec::new();
-        for a in assets.iter().filter(|a| !a.is_builtin()) {
-            let Some((_, alternatives, none)) = table_of(a.kind).iter().find(|s| s.0 == slot) else { continue };
-            let file = file_words(&a.name);
-            let head = file.iter().find(|w| !MODIFIERS.contains(&w.as_str())).map_or("", |w| w.as_str());
-            let in_file = |w: &str| file.iter().any(|f| f == w);
-            if !alternatives.iter().any(|alt| alt[0] == head && alt[1..].iter().all(|w| in_file(w))) {
-                continue;
-            }
-            let part = a.kind == Kind::Object && PARTS.iter().any(|w| in_file(w)) && !alternatives.iter().any(|alt| alt.iter().any(|w| PARTS.contains(w)));
-            let words = a.words();
-            if !part && !NEVER.iter().any(|w| in_file(w) && !(["stairs_down", "stair_rail"].contains(&slot) && *w == "path")) && !none.iter().any(|w| in_file(w) || words.contains(w)) && fits_size(slot, &a.name) {
-                found.push((a.key.clone(), a.name.clone()));
-            }
-        }
-        for (s, word) in PREFER {
-            if *s == slot && found.iter().any(|(_, name)| file_words(name).iter().any(|w| w == word)) {
-                found.retain(|(_, name)| file_words(name).iter().any(|w| w == word));
-            }
-        }
-        found.sort();
-        found.dedup();
-        found.into_iter().map(|(k, _)| k).collect()
+    /// Все свои ассеты слота, по алфавиту ключей; пусто — своих нет.
+    pub fn keys(&self, slot: &str) -> Vec<String> {
+        self.slots.get(slot).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default()
+    }
+}
+
+impl Palette {
+    /// Всё встроенное.
+    pub fn builtin() -> Self {
+        Self::from_sorted(Rc::default(), Box::new(|_| None))
+    }
+
+    /// Замены из библиотеки, уже разобранной по слотам.
+    pub fn from_sorted(sorted: Rc<Sorted>, measure: Measure) -> Self {
+        Self { sorted, measure, sizes: RefCell::default(), visible: None, boxes: RefCell::default(), ends: None, strands: RefCell::default(), shapes: None, opacity: None, alphas: RefCell::default(), rngs: RefCell::default(), base: RefCell::default() }
+    }
+
+    /// Замены из списка ассетов: разобрать и собрать.
+    #[cfg(test)]
+    pub fn from_library(assets: &[Asset], measure: Measure) -> Self {
+        Self::from_sorted(Rc::new(Sorted::new(assets)), measure)
     }
 
     /// Рама под подоконник FA: того же размера (`1x1`, `2x1`, «large»), ближе всех
@@ -870,7 +901,8 @@ impl Palette {
         }
         let size = words.last()?;
         let large = words.iter().any(|w| w == "large");
-        self.frames
+        self.sorted
+            .frames
             .iter()
             .filter_map(|(key, n)| {
                 let f = file_words(n);
@@ -927,7 +959,7 @@ impl Palette {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.sorted.slots.is_empty()
     }
 
     /// Случайность выбора вариантов: то же зерно — те же варианты.
@@ -962,7 +994,7 @@ impl Palette {
     pub fn pick_toned(&self, slot: &str, tone: &str) -> Pick {
         let near = NEAR.iter().find(|n| n.0 == slot).map(|n| n.1);
         let indoor = INDOOR_FLOORS.contains(&slot);
-        let own = |s: &str| self.slots.get(s).filter(|v| !v.is_empty());
+        let own = |s: &str| self.sorted.slots.get(s).filter(|v| !v.is_empty());
         let far = near.and_then(|n| NEAR.iter().find(|f| f.0 == n)).map(|f| f.1);
         let Some(all) = own(slot).or_else(|| near.and_then(own)).or_else(|| far.and_then(own)) else { return Self::builtin_pick(slot) };
         let tone = tone.to_lowercase();
@@ -1008,12 +1040,12 @@ impl Palette {
 
     /// Все свои ассеты слота, по алфавиту ключей; пусто — своих нет.
     pub fn keys(&self, slot: &str) -> Vec<String> {
-        self.slots.get(slot).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default()
+        self.sorted.keys(slot)
     }
 
     /// Ключ — один из ассетов слота (свой или встроенный).
     pub fn fits(&self, slot: &str, key: &str) -> bool {
-        key == format!("{}{slot}", library::BUILTIN) || self.slots.get(slot).is_some_and(|v| v.iter().any(|(k, _)| k == key))
+        key == format!("{}{slot}", library::BUILTIN) || self.sorted.slots.get(slot).is_some_and(|v| v.iter().any(|(k, _)| k == key))
     }
 }
 
@@ -1047,27 +1079,6 @@ mod tests {
         let keys = p.keys("coins");
         assert_eq!(keys.len(), 2, "{keys:?}");
         assert!(keys.iter().all(|k| k.contains("_A26_") || k.contains("_A39_")), "{keys:?}");
-    }
-
-    #[test]
-    fn one_slot_from_the_library_is_the_same_as_from_the_whole_palette() {
-        let assets: Vec<Asset> = [
-            ("Stump_Oak_A1_1x1.webp", Kind::Object),
-            ("Tree_Stump_Moss_B2_2x2.webp", Kind::Object),
-            ("Stump_Shadow_A_1x1.webp", Kind::Object),
-            ("Tree_Green_A1_6x6.webp", Kind::Object),
-            ("Bed_Arranged_Wood_A1_2x2.webp", Kind::Object),
-            ("Bed_Wood_A2_2x2.webp", Kind::Object),
-            ("Stump_Floor_A.webp", Kind::Floor),
-        ]
-        .iter()
-        .map(|(p, k)| asset(p, *k))
-        .collect();
-        let whole = Palette::from_library(&assets, Box::new(|_| None));
-        for slot in ["stump", "bed", "tree"] {
-            assert_eq!(Palette::library_keys(&assets, slot), whole.keys(slot), "слот {slot}");
-        }
-        assert!(!Palette::library_keys(&assets, "stump").is_empty());
     }
 
     /// Самопроверка своего набора: в какие слоты попадает каждый файл папки, кто в двух
@@ -1153,7 +1164,7 @@ mod tests {
         p.seed("проба");
         for table in [FLOORS, OBJECTS, WALLS, PORTALS, ROOFS] {
             for (slot, _, _) in table {
-                let n = p.slots.get(slot).map_or(0, Vec::len);
+                let n = p.sorted.slots.get(slot).map_or(0, Vec::len);
                 if n == 0 && !p.pick(slot).own {
                     println!("{slot:24}     -  ВСТРОЕННЫЙ");
                     continue;

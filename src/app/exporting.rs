@@ -16,7 +16,7 @@ impl App {
         self.switch_level(0);
         // Пни под кронами из библиотеки — только если крон в выгрузке есть.
         let crowns = self.settings.export_canopies && (0..self.levels.len()).any(|k| if k == self.level { &self.map } else { &self.levels[k] }.props.iter().any(|p| p.is_canopy()));
-        let stumps = if self.settings.gen_library && crowns { Palette::library_keys(&self.library.assets, "stump") } else { Vec::new() };
+        let stumps = if self.settings.gen_library && crowns { self.library.sorted(true, false).keys("stump") } else { Vec::new() };
         let prepare = began.elapsed().as_secs_f32();
         self.export = Some(Export {
             dir,

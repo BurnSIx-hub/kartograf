@@ -1592,12 +1592,14 @@ pub struct Library {
     /// Предметы из свободных наборов 3D-моделей CC0 — своя папка в данных программы, отдельно
     /// от WoW: их можно отдавать, модели WoW — нет.
     cc0: Vec<Asset>,
+    /// Разобранное по слотам генератора ([`Library::sorted`]), пока список ассетов не сменился.
+    sorted: std::cell::RefCell<HashMap<(bool, bool), std::rc::Rc<crate::palette::Sorted>>>,
 }
 
 impl Default for Library {
     fn default() -> Self {
         let (tx, rx) = channel();
-        let mut library = Self { assets: Vec::new(), packs: Vec::new(), pending: 0, tx, rx, folder: Vec::new(), from_packs: Vec::new(), baked: Vec::new(), wow: Vec::new(), cc0: Vec::new() };
+        let mut library = Self { assets: Vec::new(), packs: Vec::new(), pending: 0, tx, rx, folder: Vec::new(), from_packs: Vec::new(), baked: Vec::new(), wow: Vec::new(), cc0: Vec::new(), sorted: Default::default() };
         library.rebuild();
         library
     }
@@ -1720,6 +1722,23 @@ impl Library {
         let sets = set_assets(own_dir());
         let builtin = textures.chain(objects).chain(walls).chain(portals).chain(roofs).chain(sets);
         self.assets = builtin.chain(self.baked.iter().cloned()).chain(self.wow.iter().cloned()).chain(self.cc0.iter().cloned()).chain(self.folder.iter().cloned()).chain(self.from_packs.iter().cloned()).collect();
+        self.sorted.get_mut().clear();
+    }
+
+    /// Библиотека по слотам генератора: свои ассеты и паки (`own`), набор киберпанка
+    /// (`cyber`). Разбирается один раз на список ассетов, а не на каждую постройку:
+    /// любая его смена идёт через `rebuild`, он же и забывает разобранное.
+    pub fn sorted(&self, own: bool, cyber: bool) -> std::rc::Rc<crate::palette::Sorted> {
+        self.sorted
+            .borrow_mut()
+            .entry((own, cyber))
+            .or_insert_with(|| {
+                std::rc::Rc::new(crate::palette::Sorted::new(self.assets.iter().filter(|a| match set_of(&a.key) {
+                    Some("cyberpunk") => cyber,
+                    _ => own,
+                })))
+            })
+            .clone()
     }
 
     /// Есть ли на полке набор `set` (`cyberpunk`) — он бывает только в своей папке.
@@ -2032,6 +2051,49 @@ mod tests {
         assert!(Strip::ALL.iter().all(|s| !s.fits("pack:fa.dungeondraft_pack|textures/walls/Walls_Stone/Wall_Stone_A.webp")));
         assert_eq!(kind_of("Мои/Объекты/бочка.png", false), Some(Kind::Object));
         assert_eq!(kind_of("плитка.png", false), Some(Kind::Floor));
+    }
+
+    /// Разбор по слотам держится между постройками и забывается, как только сменился
+    /// список ассетов: новый файл в своей папке, другая папка, подключённый пак.
+    #[test]
+    fn sorted_slots_are_kept_until_the_library_changes() {
+        use std::rc::Rc;
+        let dir = std::env::temp_dir().join(format!("kartograf_sorted_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = dir.join("мои/objects");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("Chair_Wooden_A_1x1.png"), b"").unwrap();
+        let mut lib = super::Library::default();
+        let empty = lib.sorted(true, false);
+        assert!(empty.keys("chair").is_empty());
+
+        lib.set_folder(&dir.join("мои"));
+        let one = lib.sorted(true, false);
+        assert_eq!(one.keys("chair").len(), 1, "стул своей папки не попал в слот");
+        assert!(Rc::ptr_eq(&one, &lib.sorted(true, false)), "та же библиотека разобрана второй раз");
+        assert!(lib.sorted(false, true).keys("chair").is_empty(), "киберпанку чужой стул не положен");
+        assert!(Rc::ptr_eq(&one, &lib.sorted(true, false)), "разбор для киберпанка вытеснил обычный");
+
+        // `reload_assets` и кнопка папки — тот же `set_folder`.
+        std::fs::write(own.join("Chair_Wooden_B_1x1.png"), b"").unwrap();
+        lib.set_folder(&dir.join("мои"));
+        assert_eq!(lib.sorted(true, false).keys("chair").len(), 2, "новый файл папки не виден генератору");
+
+        let pack = dir.join("fa.dungeondraft_pack");
+        crate::pck::write_test_pack(&pack, "fa", &[("textures/objects/Furniture/Chair_Stone_A_1x1.webp", vec![0]), ("textures/portals/Windows/Window_Frame_Stone_A_1x1.webp", vec![0])]);
+        let textures = super::Textures::new(&eframe::egui::Context::default());
+        lib.add_pack(pack);
+        while lib.loading() {
+            lib.poll(&textures);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(lib.sorted(true, false).keys("chair").len(), 3, "ассеты пака не видны генератору");
+
+        std::fs::create_dir_all(dir.join("пусто")).unwrap();
+        lib.set_folder(&dir.join("пусто"));
+        assert_eq!(lib.sorted(true, false).keys("chair").len(), 1, "от прежней папки остались ассеты");
+        assert_eq!(one.keys("chair").len(), 1, "разбор, взятый постройкой, меняться под ней не должен");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
