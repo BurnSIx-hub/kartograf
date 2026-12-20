@@ -129,6 +129,10 @@ const FLOORS: &[Slot] = &[
     ("crypt_floor", &[&["large", "flagstone", "slate"], &["large", "flagstone", "volcanic"], &["flat", "stone", "floor", "slate"], &["flat", "stone", "floor", "volcanic"], &["stone", "square", "tiles", "slate"]], &["snowy", "dirt", "cracked", "rotated"]),
     ("prison_floor", &[&["rock", "tiles", "slate"], &["rock", "tiles", "volcanic"], &["cobblestone", "square", "slate"], &["cobblestone", "slate"], &["cobblestone", "volcanic"]], &["snowy", "mossy", "rotated", "dirt"]),
     ("temple_floor", &[&["marble", "tiles"], &["stone", "patterned", "tiles", "sandstone"], &["stone", "hexagonal", "tiles", "sandstone"], &["stone", "patterned", "tiles", "slate"]], &["cracked"]),
+    // Храм: ровный песчаник всюду, узорная плитка — в залах; полотно ковровой дорожки.
+    ("temple_stone", &[&["stone", "tiles", "sandstone"], &["stone", "square", "tiles", "sandstone"], &["rectangular", "tiles", "sandstone"], &["flat", "stone", "floor", "sandstone"]], &["cracked", "patterned", "hexagonal", "snowy", "dirt", "rotated", "mossy", "diagonal", "drow"]),
+    ("temple_hall", &[&["stone", "patterned", "tiles", "sandstone"]], &["cracked", "snowy", "dirt", "rotated", "mossy", "drow"]),
+    ("temple_carpet", &[&["carpet", "designd", "redgold"], &["carpet", "designa", "bluesilver"], &["carpet", "designd", "bluesilver"], &["carpet", "designa", "purple"]], &[]),
     ("ruin_floor", &[&["stone", "tiles", "cracked", "slate"], &["stone", "tiles", "cracked", "earthy"], &["rock", "tiles", "mossy"]], &["snowy"]),
     ("dungeon_flagstones_moss", &[&["flagstone", "moss"], &["dungeon", "moss"], &["мох", "плиты"]], &[]),
     ("cobblestone", &[&["cobblestone"], &["cobble"], &["cobbles"], &["брусчатка"]], &["wall", "snowy"]),
@@ -149,7 +153,7 @@ const FLOORS: &[Slot] = &[
 ];
 
 /// Полы комнат: сквозь них не должно быть видно двора (см. [`Palette::solid`]).
-const INDOOR_FLOORS: &[&str] = &["wood_planks", "flagstones", "stone_tiles", "dungeon_flagstones", "dungeon_flagstones_moss", "cobblestone", "brick_floor", "sandstone", "marble", "crypt_floor", "prison_floor", "temple_floor", "ruin_floor"];
+const INDOOR_FLOORS: &[&str] = &["wood_planks", "flagstones", "stone_tiles", "dungeon_flagstones", "dungeon_flagstones_moss", "cobblestone", "brick_floor", "sandstone", "marble", "crypt_floor", "prison_floor", "temple_floor", "temple_stone", "temple_hall", "ruin_floor"];
 
 const OBJECTS: &[Slot] = &[
     ("chair", &[&["chair"], &["стул"]], &["arm", "armchair"]),
@@ -367,6 +371,44 @@ const OBJECTS: &[Slot] = &[
     ("sack_plain", &[&["sack", "brown", "a1"], &["sack", "brown", "b1"], &["sack", "brown", "c1"], &["sack", "brown", "d1"]], &["leaking", "open", "fallen", "spilled", "torn"]),
     ("rug_large", &[&["rug", "rectangle", "large", "red", "4x3"]], &[]),
     ("shield_broken", &[&["broken", "shield", "dark", "1x1"]], &["bloody"]),
+    // Храм: статуи, утварь службы и жильё жрецов. Дерево — орех, ткани — в цвет храма (тоном).
+    ("deity", &[&["statue", "standing", "man"]], &[]),
+    ("deity_wings", &[&["statue", "bird", "wings", "spread"]], &[]),
+    ("statue_bowl", &[&["statue", "hooded", "figure", "bowl"]], &[]),
+    ("statue_prayer", &[&["statue", "hooded", "figure", "praying"], &["statue", "hooded", "figure", "hands"], &["statue", "hooded", "figure", "lantern"]], &[]),
+    ("statue_sage", &[&["statue", "standing", "mage"]], &[]),
+    ("statue_guard", &[&["statue", "standing", "knight"], &["statue", "sitting", "lion"]], &[]),
+    ("temple_pillar", &[&["pillar", "stone", "c1"], &["pillar", "stone", "e1"]], &["blue", "green", "purple", "red", "white", "yellow", "black"]),
+    ("rug_circle", &[&["rug", "circle", "medium", "a1", "blue"], &["rug", "circle", "large", "a1", "blue"], &["rug", "circle", "medium", "a1", "red"], &["rug", "circle", "large", "a1", "red"], &["rug", "circle", "designc", "a1", "purple"]], &[]),
+    ("statue_shard", &[&["statue", "bust", "stone", "fallen"], &["statue", "bust", "stone", "broken"]], &[]),
+    // A2 — с краном.
+    ("basin_full", &[&["basin", "stone", "earthy", "full"], &["basin", "stone", "slate", "full"]], &["a2"]),
+    // Среди прочих резных кругов — пентаграммы: в храме им не место.
+    ("floor_seal", &[&["magiccircle", "engraved", "b"], &["magiccircle", "engraved", "e"], &["magiccircle", "engraved", "h"]], &[]),
+    ("brazier_small", &[&["brazier", "small", "lit"]], &[]),
+    ("banner_whole", &[&["flag", "banner", "fabric", "large", "a1"]], &["top", "ripped", "rail", "pole", "angled"]),
+    ("candle_heap", &[&["candles", "yellow", "arranged", "1x1"], &["candles", "white", "arranged", "1x1"]], &[]),
+    ("prayer_rug", &[&["rug", "rectangle", "small", "designc", "navy"], &["rug", "rectangle", "small", "designd", "purple"], &["rug", "rectangle", "small", "designa", "red"]], &[]),
+    ("rug_hall", &[&["rug", "rectangle", "large", "a1"], &["rug", "rectangle", "large", "purple"]], &["c1", "d1"]),
+    ("relic", &[&["urn", "metal", "gold", "closed"]], &[]),
+    ("wardrobe_walnut", &[&["wardrobe", "walnut", "2x1"]], &["open"]),
+    ("dresser_walnut", &[&["dresser", "walnut", "2x1"]], &["open"]),
+    ("nightstand_walnut", &[&["nightstand", "walnut"]], &["fallen", "open"]),
+    ("bookcase_walnut", &[&["bookcase", "wood", "walnut", "2x1"], &["bookshelf", "wood", "walnut", "2x1"]], &["path", "connector", "corner"]),
+    ("scrolls_walnut", &[&["scroll", "shelf", "walnut", "filled", "2x1"], &["bookcase", "walnut", "scrolls", "2x1"]], &[]),
+    ("shelf_walnut", &[&["shelf", "wood", "walnut", "filled", "2x1"]], &[]),
+    ("table_walnut", &[&["table", "rectangle", "wood", "walnut", "2x1"]], &["broken", "fallen", "filled"]),
+    ("table_walnut_long", &[&["table", "rectangle", "wood", "walnut", "3x2"]], &["broken", "fallen", "filled"]),
+    ("bench_walnut", &[&["bench", "wood", "walnut", "2x1"]], &["fabric", "upholstered", "wall", "leather"]),
+    ("bench_walnut_long", &[&["bench", "wood", "walnut", "3x1"]], &["fabric", "upholstered", "wall", "leather"]),
+    ("stool_walnut", &[&["stool", "wood", "walnut"]], &["fabric", "metal", "bar"]),
+    ("chair_walnut", &[&["chair", "wood", "walnut", "1x1"]], &["fabric", "upholstered", "torture", "childs", "fallen", "fancy", "leather"]),
+    ("bed_blanket", &[&["bed", "blanket", "1x2"]], &["bloody", "worn"]),
+    ("barrel_walnut", &[&["barrel", "walnut", "c"], &["barrel", "walnut", "f"], &["barrel", "walnut", "water"], &["barrel", "walnut", "oil"]], &["xxx", "rum", "tnt", "stand", "broken"]),
+    ("crate_walnut", &[&["crate", "wood", "walnut", "decor", "1x1"], &["crate", "wood", "walnut", "breads", "1x1"], &["crate", "wood", "walnut", "fruits", "1x1"]], &[]),
+    ("sack_white", &[&["sack", "white"]], &["leaking", "open", "fallen", "spilled", "torn"]),
+    // Завал обвала: крупные груды камня.
+    ("rubble_big", &[&["rubble", "pile", "stone", "2x2"], &["rubble", "pile", "stone", "3x2"], &["rubble", "pile", "stone", "3x3"]], &["straight", "wood", "corner"]),
     ("shelf_bare", &[&["shelf", "wood", "2x1"]], &["filled", "corner"]),
     ("crate_plain", &[&["crate", "wood", "1x1"]], &["breads", "decor", "fruits", "misc", "tools", "vegetables", "broken", "open"]),
     // Осыпь камня без досок, не шире двух клеток: у стены, а не через комнату.
@@ -711,6 +753,8 @@ const NEAR: &[(&str, &str)] = &[
     ("crypt_floor", "dungeon_flagstones"),
     ("prison_floor", "flagstones"),
     ("temple_floor", "marble"),
+    ("temple_stone", "sandstone"),
+    ("temple_hall", "temple_stone"),
     ("ruin_floor", "dungeon_flagstones_moss"),
     ("pillar_stone", "pillar"),
     ("statue_figure", "statue"),
@@ -1128,6 +1172,13 @@ mod tests {
         let keys = p.keys("coins");
         assert_eq!(keys.len(), 2, "{keys:?}");
         assert!(keys.iter().all(|k| k.contains("_A26_") || k.contains("_A39_")), "{keys:?}");
+    }
+
+    #[test]
+    fn temple_barrels_hold_no_rum() {
+        let assets = ["Barrel_Wood_Walnut_C_RUM_1x1.webp", "Barrel_Wood_Walnut_C_1x1.webp"].map(|n| asset(n, Kind::Object)).to_vec();
+        let keys = Palette::from_library(&assets, Box::new(fake_measure)).keys("barrel_walnut");
+        assert!(keys.len() == 1 && !keys[0].contains("RUM"), "{keys:?}");
     }
 
     /// Самопроверка своего набора: в какие слоты попадает каждый файл папки, кто в двух

@@ -9,11 +9,12 @@
 //! 3. **Сцены** ([`play`]): комната строится на площадке ([`Stage`]) со своими осями. Хранятся
 //!    слоты («алтарь», «свечи»), а не картинки: без паков встаёт запасное или ничего.
 //! 4. **Проверка** ([`audit`]): каждая комната строится несколькими способами, лучшие
-//!    собираются в карту, карта идёт через ту же проверку, что и в окне «Проверка»; комната
-//!    с замечанием берёт следующий вариант.
+//!    собираются в карту, карта идёт через ту же проверку, что и в окне «Проверка», и вдобавок
+//!    фишка должна дойти до каждой двери, лестницы и сундука ([`shut`]); комната с замечанием
+//!    берёт следующий вариант, не помогло — убирается мелочь, а остаток говорится вслух.
 //!
 //! Своё у вида — таблицы, вещи, сцены и правила проходов ([`Theme`]): склеп — `crypt.rs`,
-//! темница — `prison.rs`.
+//! темница — `prison.rs`, храм — `temple.rs`.
 
 use super::*;
 use crate::check;
@@ -123,6 +124,17 @@ pub(super) enum Scene {
     Barracks,
     Escape,
     Riot,
+    // Храм.
+    Niche,
+    Font,
+    Scriptorium,
+    Refectory,
+    Dormitory,
+    Vestry,
+    Oracle,
+    Pilgrims,
+    Theft,
+    Collapse,
     /// Роль из плана, для которой у вида своей сцены нет.
     Plan(Role),
 }
@@ -406,8 +418,8 @@ pub(super) struct Stage<'a, G> {
     pub(super) chest: bool,
     /// Куда ещё нужен путь от двери: клетки схода с лестницы.
     pub(super) goal: Vec<(i32, i32)>,
-    /// С каких номеров карты начинается эта комната: вещи, стены, помосты, проёмы.
-    pub(super) from: [usize; 4],
+    /// С каких номеров карты начинается эта комната: вещи, стены, помосты, проёмы, дорожки.
+    pub(super) from: [usize; 5],
 }
 
 /// Углы видимой части от середины холста и их рамка.
@@ -440,6 +452,11 @@ pub(super) fn box_of(q: &Prop) -> [f32; 4] {
     [q.pos[0] + b[0], q.pos[1] + b[1], q.pos[0] + b[2], q.pos[1] + b[3]]
 }
 
+/// Нарисованное у стоящей вещи — мера проверки: у встроенных картинок рамка заметно шире.
+pub(super) fn inked(q: &Prop) -> [f32; 4] {
+    check::seen_box(&drawn(0, q)).map(|v| v as f32)
+}
+
 /// Сторона комнаты, на которой дверь.
 pub(super) fn side_of(c: &Chamber, seg: Segment) -> i32 {
     let r = c.r;
@@ -450,7 +467,7 @@ pub(super) fn side_of(c: &Chamber, seg: Segment) -> i32 {
 impl<'a, G: Things> Stage<'a, G> {
     pub(super) fn new(m: &'a mut Map, g: &'a G, c: &'a Chamber, doors: Vec<Segment>, back: i32, rng: Rng) -> Self {
         let (sp, kept) = Self::blank(m, c, &doors);
-        let from = [m.props.len(), m.walls.len(), m.platforms.len(), m.portals.len()];
+        let from = [m.props.len(), m.walls.len(), m.platforms.len(), m.portals.len(), m.paths.len()];
         Stage { m, sp, rng, g, c, doors, back, kept, solids: Vec::new(), flats: Vec::new(), missed: 0.0, chest: false, goal: Vec::new(), from }
     }
 
@@ -486,11 +503,12 @@ impl<'a, G: Things> Stage<'a, G> {
 
     /// Та же комната с чистого листа: всё поставленное сценой убрано, случай идёт дальше.
     pub(super) fn anew(&mut self) {
-        let [props, walls, platforms, portals] = self.from;
+        let [props, walls, platforms, portals, paths] = self.from;
         self.m.props.truncate(props);
         self.m.walls.truncate(walls);
         self.m.platforms.truncate(platforms);
         self.m.portals.truncate(portals);
+        self.m.paths.truncate(paths);
         (self.sp, self.kept) = Self::blank(self.m, self.c, &self.doors);
         self.solids.clear();
         self.flats.clear();
@@ -779,6 +797,18 @@ impl<'a, G: Things> Stage<'a, G> {
     }
 }
 
+fn middle(b: &[f32; 4]) -> [f32; 2] {
+    [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]
+}
+
+/// `a` — рамка вещи `b` в `solids`: у повёрнутой она меньше нарисованной, но середина общая. По
+/// площади отличается то, на чём вещь стоит посередине, — коврик под статуей.
+fn same(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    let (p, q) = (middle(a), middle(b));
+    let area = |o: &[f32; 4]| (o[2] - o[0]) * (o[3] - o[1]);
+    (p[0] - q[0]).abs() < 0.02 && (p[1] - q[1]).abs() < 0.02 && area(a) > area(b) * 0.45
+}
+
 // ----- общие куски сцен -----
 
 /// Одна свеча у `u, v`.
@@ -858,6 +888,7 @@ pub(super) fn descent<G: Things>(s: &mut Stage<G>, kit: &Kit, path: bool) -> Opt
     let stairs = s.m.props[n..].iter().map(drawn).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
     let b = stairs?;
     let free = !s.solids.iter().any(|q| cross(*q, b, 0.03));
+    let n = if free { n - sweep(s, n, b) } else { n };
     s.from_cells(n);
     // Сход не загораживать: две клетки перед лестницей, куда она открыта в комнату.
     let r = c.r;
@@ -878,6 +909,29 @@ pub(super) fn descent<G: Things>(s: &mut Stage<G>, kit: &Kit, path: bool) -> Opt
     s.kept.extend(foot);
     let reached = s.ways();
     Some((b, free && (reached || !path)))
+}
+
+/// Лестница (вещи с номера `n`) встаёт последней: коврик, знамя или свеча под нею торчали бы
+/// из-под ступеней и убираются. Сколько убрано. Крылья божества остаются, но так хуже.
+fn sweep<G: Things>(s: &mut Stage<G>, n: usize, b: [f32; 4]) -> usize {
+    let mut under = Vec::new();
+    for j in s.from[0]..n {
+        let o = box_of(&s.m.props[j]);
+        let (wide, high) = (o[2].min(b[2]) - o[0].max(b[0]), o[3].min(b[3]) - o[1].max(b[1]));
+        let area = (o[2] - o[0]) * (o[3] - o[1]);
+        if wide <= 0.03 || high <= 0.03 || wide * high < area * 0.08 || s.solids.iter().any(|q| same(q, &o)) {
+            continue;
+        }
+        if s.m.props[j].asset.to_lowercase().contains("wings") {
+            s.missed += 1.0;
+        } else {
+            under.push(j);
+        }
+    }
+    for &j in under.iter().rev() {
+        s.m.props.remove(j);
+    }
+    under.len()
 }
 
 /// Места у стен: сперва углы, потом вдоль.
@@ -908,8 +962,13 @@ pub(super) fn chest<G: Things>(s: &mut Stage<G>, open: bool, scale: f32) -> bool
 
 /// Вещь у стены, к которой от двери проходит фишка; путь этот остаётся свободным.
 pub(super) fn hug_open<G: Things>(s: &mut Stage<G>, p: &Pick, slot: &str, side: i32, t: f32, scale: f32) -> bool {
+    reachable(s, |s| s.hug(p, slot, side, t, scale, How::Solid))
+}
+
+/// Ставит `put` вещь — она остаётся, только если к ней от двери проходит фишка.
+pub(super) fn reachable<G: Things>(s: &mut Stage<G>, put: impl Fn(&mut Stage<G>) -> bool) -> bool {
     s.attempt(|s| {
-        let Some(&b) = s.hug(p, slot, side, t, scale, How::Solid).then(|| s.solids.last()).flatten() else { return false };
+        let Some(&b) = put(s).then(|| s.solids.last()).flatten() else { return false };
         let near = |a: f32, b: f32| (a - 0.5).floor() as i32..(b + 0.5).ceil() as i32;
         let front = near(b[0], b[2]).flat_map(|x| near(b[1], b[3]).map(move |y| (x, y))).filter(|&(x, y)| s.c.has(x, y)).collect();
         let goal = std::mem::replace(&mut s.goal, front);
@@ -939,6 +998,99 @@ pub(super) fn fill<T: Theme>(s: &mut Stage<T::Gear>) {
     }
 }
 
+// ----- места и мебель -----
+
+/// Точка по осям сцены: в `t` вдоль стены `side`, в `v` от неё.
+pub(super) fn on<G: Things>(s: &Stage<G>, side: i32, t: f32, v: f32) -> [f32; 2] {
+    match side {
+        0 => [t, v],
+        1 => [s.along() - v, t],
+        2 => [t, s.deep() - v],
+        _ => [v, t],
+    }
+}
+
+/// Длина стены `side` и глубина комнаты от неё, в клетках.
+pub(super) fn reach<G: Things>(s: &Stage<G>, side: i32) -> (i32, i32) {
+    let (w, h) = (s.along() as i32, s.deep() as i32);
+    if side % 2 == 0 { (w, h) } else { (h, w) }
+}
+
+/// Клетка карты у стены `side`.
+pub(super) fn tile<G: Things>(s: &Stage<G>, side: i32, t: i32, v: i32) -> (i32, i32) {
+    let uv = on(s, side, t as f32 + 0.5, v as f32 + 0.5);
+    let p = s.at(uv[0], uv[1]);
+    (p[0].floor() as i32, p[1].floor() as i32)
+}
+
+/// Половина видимой ширины и высоты вещи.
+pub(super) fn half(p: &Pick, slot: &str, scale: f32) -> [f32; 2] {
+    let (_, b) = outline(p, slot, p.turn, scale);
+    [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0]
+}
+
+/// Последняя вещь стоит у самой стены: в срезанном углу за ней остался бы закуток.
+pub(super) fn flush<G: Things>(s: &Stage<G>, side: i32) -> bool {
+    s.solids.last().is_some_and(|b| {
+        let (p, q) = (s.uv([b[0], b[1]]), s.uv([b[2], b[3]]));
+        let gap = match side {
+            0 => p[1].min(q[1]),
+            1 => s.along() - p[0].max(q[0]),
+            2 => s.deep() - p[1].max(q[1]),
+            _ => p[0].min(q[0]),
+        };
+        gap <= WALL_GAP + 0.3
+    })
+}
+
+/// От последней вещи до рамки `b` не ближе `by`.
+pub(super) fn apart<G: Things>(s: &Stage<G>, b: [f32; 4], by: f32) -> bool {
+    s.solids.last().is_some_and(|q| (b[0] - q[2]).max(q[0] - b[2]).max(0.0).hypot((b[1] - q[3]).max(q[1] - b[3]).max(0.0)) >= by)
+}
+
+/// Масштаб стола: свой — по картинке, встроенный мельче и растёт, как прочая мебель.
+pub(super) fn plank(p: &Pick) -> f32 {
+    if p.own { 1.0 } else { FURNITURE }
+}
+
+/// Огонь `fire`: у свободной стены, подальше от другого огня, не в тупике за камерами. `most` —
+/// сколько жаровен в комнате всего, вместе с уже стоящими.
+pub(super) fn fires<G: Things>(s: &mut Stage<G>, fire: &Pick, taken: &[i32], most: usize) {
+    let r = s.c.r;
+    let (lo, hi) = ([r.x as f32, r.y as f32], [(r.x + r.w) as f32, (r.y + r.h) as f32]);
+    let mut lit: Vec<[f32; 2]> = s.m.props.iter().filter(|p| p.asset == fire.key).map(|p| p.pos).filter(|q| (0..2).all(|k| q[k] > lo[k] && q[k] < hi[k])).collect();
+    // Сбоку и перед жаровней есть место: в щели шириной в клетку она закрыла бы её всю.
+    let airy = |s: &Stage<G>, side: i32, t: f32| {
+        let empty = |t: f32, v: i32| {
+            let (x, y) = tile(s, side, t.floor() as i32, v);
+            let mid = [x as f32 + 0.5, y as f32 + 0.5];
+            s.c.whole(x, y) && !s.solids.iter().any(|b| mid[0] > b[0] && mid[0] < b[2] && mid[1] > b[1] && mid[1] < b[3])
+        };
+        empty(t, 1) && (empty(t - 1.0, 0) || empty(t + 1.0, 0))
+    };
+    let free: Vec<i32> = [2, 0, 1, 3].into_iter().filter(|side| !taken.contains(side)).collect();
+    for (sides, strict) in [(&free[..], true), (&[2, 1, 3, 0][..], false)] {
+        for &side in sides {
+            let len = reach(s, side).0 as f32;
+            for t in [len / 2.0, 0.75, len - 0.75, len / 2.0 - 1.5, len / 2.0 + 1.5, len * 0.25, len * 0.75] {
+                // Второй заход — только за первым огнём: тёмных комнат не бывает.
+                if lit.len() >= if strict { most } else { 1 } {
+                    break;
+                }
+                let uv = on(s, side, t, 0.5);
+                let q = s.at(uv[0], uv[1]);
+                // В тесном проходе встаёт жаровня поменьше.
+                if lit.iter().all(|p| (p[0] - q[0]).hypot(p[1] - q[1]) > 3.5) && (!strict || airy(s, side, t)) && [0.95, 0.8, 0.7].into_iter().any(|k| s.hug(fire, "brazier", side, t, k, How::Solid)) {
+                    lit.push(q);
+                }
+            }
+        }
+    }
+    if lit.is_empty() && s.c.shape != Shape::Rect {
+        let _ = [0.95, 0.75].into_iter().any(|size| (0..16).any(|k| s.rim(fire, "brazier", k as f32 * 22.5 + 11.0, 0.0, size, How::Solid).is_some()));
+    }
+}
+
 // ----- комната целиком -----
 
 /// Что построено в комнате одним из способов.
@@ -949,9 +1101,13 @@ pub(super) struct Built {
     pub(super) platforms: Vec<crate::platform::Platform>,
     /// Двери внутри комнаты: у камер темницы.
     pub(super) portals: Vec<Portal>,
+    /// Ковровые дорожки и борта купели.
+    pub(super) paths: Vec<Path>,
     pub(super) warn: Vec<String>,
     /// Добыча, какая вышла: сундук не встал — меньше задуманной.
     pub(super) loot: i32,
+    /// Где стоят вещи, названные планом: починка их не трогает.
+    asked: Vec<[f32; 2]>,
     pub(super) score: f32,
 }
 
@@ -970,6 +1126,11 @@ pub(super) struct Job<'a> {
     pub(super) stairs: bool,
     /// Лаз в стене: сцена строится от неё.
     pub(super) hole: Option<Segment>,
+}
+
+/// Все двери комнаты, с воротами у входа.
+fn all_doors(job: &Job) -> Vec<Segment> {
+    job.doors.iter().copied().chain(job.gate).collect()
 }
 
 /// Дальняя стена для способа `k`: сперва напротив входа, без дверей посередине; галереям —
@@ -1000,7 +1161,7 @@ pub(super) fn backs<T: Theme>(job: &Job) -> Vec<i32> {
 
 /// Сцена комнаты способом `k`.
 pub(super) fn play<T: Theme>(m: &mut Map, p: &Plan, g: &T::Gear, kit: &Kit, job: &Job, k: usize) -> Built {
-    let [np, nw, nf, nd] = [m.props.len(), m.walls.len(), m.platforms.len(), m.portals.len()];
+    let [np, nw, nf, nd, nr] = [m.props.len(), m.walls.len(), m.platforms.len(), m.portals.len(), m.paths.len()];
     let order = backs::<T>(job);
     // Запасные помощники берут картинки сами: у каждой попытки свой поток.
     let key = format!("{}/{}/room/{}/{k}", p.seed, T::KEY, job.i);
@@ -1011,8 +1172,7 @@ pub(super) fn play<T: Theme>(m: &mut Map, p: &Plan, g: &T::Gear, kit: &Kit, job:
     });
     let rng = Rng::new(&key);
     let mut warn = Vec::new();
-    let mut doors = job.doors.clone();
-    doors.extend(job.gate);
+    let doors = all_doors(job);
     let c = job.c;
     let back = job.hole.map_or(order[k / 2 % 2], |h| side_of(c, h));
     let mut s = Stage::new(m, g, c, doors, back, rng);
@@ -1036,7 +1196,14 @@ pub(super) fn play<T: Theme>(m: &mut Map, p: &Plan, g: &T::Gear, kit: &Kit, job:
         furnish(s.m, &mut s.sp, &mut s.rng, c.r, role);
     }
     if p.mood == Mood::Abandoned {
+        let old = s.m.props.len();
         furnish(s.m, &mut s.sp, &mut s.rng, c.r, Role::Ruin);
+        // Глыба шире своей клетки: на ступенях и поперёк простенка ей не лежать.
+        let steps = s.m.props[np..old].iter().filter(|q| q.asset == kit.stairs.key).map(inked);
+        let stubs = s.m.walls[nw..].iter().flat_map(|w| w.segments()).map(|(a, b)| [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
+        let busy: Vec<[f32; 4]> = steps.chain(stubs).collect();
+        let heaps = s.m.props.split_off(old);
+        s.m.props.extend(heaps.into_iter().filter(|q| !busy.iter().any(|b| cross(*b, inked(q), -0.03))));
     }
     if let Some(spec) = p.rooms.get(job.i) {
         wanted(s.m, &mut s.sp, &mut s.rng, c.r, &spec.objects, &format!("комната «{}»", spec.id), &mut warn);
@@ -1044,6 +1211,9 @@ pub(super) fn play<T: Theme>(m: &mut Map, p: &Plan, g: &T::Gear, kit: &Kit, job:
     if job.i == 0 {
         wanted(s.m, &mut s.sp, &mut s.rng, c.r, &p.objects, "подземелье", &mut warn);
     }
+    // Заказанное могло стоять и само, по замыслу, — тогда бережётся оно.
+    let orders = p.rooms.get(job.i).map_or(&[][..], |r| &r.objects).iter().chain(if job.i == 0 { &p.objects[..] } else { &[] });
+    let asked = orders.filter_map(|name| plan::object_id(name)).filter_map(|id| s.m.props[np..].iter().rev().find(|q| fits(id, &q.asset))).map(|q| q.pos).collect();
     s.from_cells(n);
     let webs = T::webs(job.scene);
     if webs > 0 && !missing("cobweb") && c.shape == super::Shape::Rect {
@@ -1059,7 +1229,7 @@ pub(super) fn play<T: Theme>(m: &mut Map, p: &Plan, g: &T::Gear, kit: &Kit, job:
         s.m.props.extend(webs.into_iter().filter(inside));
     }
     let score = s.missed * 3.0 + (0.1 - s.cover()).max(0.0) * 60.0 + warn.len() as f32 * 4.0;
-    Built { props: m.props.split_off(np), walls: m.walls.split_off(nw), platforms: m.platforms.split_off(nf), portals: m.portals.split_off(nd), warn, loot, score }
+    Built { asked, props: m.props.split_off(np), walls: m.walls.split_off(nw), platforms: m.platforms.split_off(nf), portals: m.portals.split_off(nd), paths: m.paths.split_off(nr), warn, loot, score }
 }
 
 // ----- проверка -----
@@ -1069,10 +1239,14 @@ pub(super) fn suit(score: f32) -> f32 {
     0.5f32.powf((score - 0.5).max(0.0))
 }
 
-/// Мелочь, без которой сцена остаётся собой.
-fn loose(p: &Prop) -> bool {
+/// Чем сцена жертвует ради прохода: 0 — мелочь, без которой она остаётся собой, 1 — шкаф или
+/// колонна, их убирают вторыми. Остальное не трогают.
+fn loose(p: &Prop) -> Option<u8> {
     let name = p.asset.rsplit(['/', '|', ':']).next().unwrap_or_default().to_lowercase();
-    ["rubble", "boulder", "debris", "barrel", "crate", "sack", "brazier", "bucket", "stool", "hay", "bench", "weapon", "statue", "fallen", "mattress", "cage"].iter().any(|w| name.contains(w))
+    if ["shelf", "bookcase", "dresser", "wardrobe", "pillar"].iter().any(|w| name.contains(w)) {
+        return Some(1);
+    }
+    ["rubble", "boulder", "rock_", "debris", "barrel", "crate", "sack", "brazier", "bucket", "stool", "hay", "bench", "pew", "weapon", "statue", "fallen", "mattress", "cage"].iter().any(|w| name.contains(w)).then_some(0)
 }
 
 /// Предмет глазами окна «Проверка»: по нарисованному, а не по рамке картинки, и с тем же
@@ -1132,21 +1306,64 @@ const AROUND: f64 = 11.0;
 /// То же для одной комнаты: в счёт только то, что рядом. Вся карта на каждую пробу — секунды на
 /// большом подземелье; последнее слово всё равно за полной проверкой.
 fn audit_near(m: &Map, room_walls: &[([f64; 2], [f64; 2])], r: Room) -> Vec<check::Issue> {
-    let (x0, y0) = ((r.x as f64 - AROUND).max(0.0), (r.y as f64 - AROUND).max(0.0));
-    let (x1, y1) = (((r.x + r.w) as f64 + AROUND).min(m.width as f64), ((r.y + r.h) as f64 + AROUND).min(m.height as f64));
-    let beside = |a: [f64; 2], b: [f64; 2]| a[0].min(b[0]) < x1 && a[0].max(b[0]) > x0 && a[1].min(b[1]) < y1 && a[1].max(b[1]) > y0;
-    let mut part = view(m, room_walls.iter().copied().filter(|&(a, b)| beside(a, b)), &|q| q[0] > x0 && q[0] < x1 && q[1] > y0 && q[1] < y1);
+    let (part, [x0, y0]) = beside(m, room_walls, r, AROUND);
+    let mut found = check::run(&part);
+    found.iter_mut().for_each(|i| i.at = [i.at[0] + x0, i.at[1] + y0]);
+    found
+}
+
+/// Кусок карты вокруг комнаты, не дальше `by` клеток от неё, и где его левый верхний угол.
+fn beside(m: &Map, room_walls: &[([f64; 2], [f64; 2])], r: Room, by: f64) -> (check::Input, [f64; 2]) {
+    let (x0, y0) = ((r.x as f64 - by).max(0.0), (r.y as f64 - by).max(0.0));
+    let (x1, y1) = (((r.x + r.w) as f64 + by).min(m.width as f64), ((r.y + r.h) as f64 + by).min(m.height as f64));
+    let near = |a: [f64; 2], b: [f64; 2]| a[0].min(b[0]) < x1 && a[0].max(b[0]) > x0 && a[1].min(b[1]) < y1 && a[1].max(b[1]) > y0;
+    let mut part = view(m, room_walls.iter().copied().filter(|&(a, b)| near(a, b)), &|q| q[0] > x0 && q[0] < x1 && q[1] > y0 && q[1] < y1);
     let shift = |q: &mut [f64; 2]| *q = [q[0] - x0, q[1] - y0];
     (part.width, part.height) = (x1 - x0, y1 - y0);
-    part.walls.retain(|w| w.points.windows(2).any(|s| beside(s[0], s[1])));
-    part.doors.retain(|d| beside(d.a, d.b));
+    part.walls.retain(|w| w.points.windows(2).any(|s| near(s[0], s[1])));
+    part.doors.retain(|d| near(d.a, d.b));
     part.objs.iter_mut().for_each(|o| (o.x, o.y) = (o.x - x0, o.y - y0));
     part.walls.iter_mut().flat_map(|w| &mut w.points).for_each(shift);
     part.room_walls.iter_mut().for_each(|(a, b)| [a, b].into_iter().for_each(shift));
     part.doors.iter_mut().for_each(|d| [&mut d.a, &mut d.b].into_iter().for_each(shift));
-    let mut found = check::run(&part);
-    found.iter_mut().for_each(|i| i.at = [i.at[0] + x0, i.at[1] + y0]);
-    found
+    (part, [x0, y0])
+}
+
+/// Сундук по имени файла: `chest`, `Treasure_Chest_…`, но не нагрудник `Armor_Chest_…`.
+pub(super) fn is_chest(asset: &str) -> bool {
+    let file = asset.rsplit(['/', '|', ':']).next().unwrap_or_default().to_lowercase();
+    file.contains("chest") && !file.contains("armor")
+}
+
+/// Двери, лестница и сундуки комнаты, до которых фишка от первой двери не доходит. Пути на клетках
+/// ([`Stage::ways`]) не видят ни осыпи, ни мелочи, поставленной после них, а проверка
+/// «Проход перегорожен» не знает, что сундук должны открыть.
+pub(super) fn shut(m: &Map, room_walls: &[([f64; 2], [f64; 2])], c: &Chamber, doors: &[Segment], stairs: &str) -> Vec<[f64; 2]> {
+    let (part, [x0, y0]) = beside(m, room_walls, c.r, 1.0);
+    // Полоса у створа: клетка вглубь, без косяков.
+    let sill = |d: &Segment| {
+        let (a, b) = ([d.0[0].min(d.1[0]), d.0[1].min(d.1[1])], [d.0[0].max(d.1[0]), d.0[1].max(d.1[1])]);
+        let s = match side_of(c, *d) {
+            0 => [a[0] + 0.3, a[1], b[0] - 0.3, a[1] + 1.0],
+            2 => [a[0] + 0.3, a[1] - 1.0, b[0] - 0.3, a[1]],
+            1 => [a[0] - 1.0, a[1] + 0.3, a[0], b[1] - 0.3],
+            _ => [a[0], a[1] + 0.3, a[0] + 1.0, b[1] - 0.3],
+        };
+        [s[0] as f64 - x0, s[1] as f64 - y0, s[2] as f64 - x0, s[3] as f64 - y0]
+    };
+    let sills: Vec<[f64; 4]> = doors.iter().map(sill).collect();
+    let Some(&first) = sills.first() else { return Vec::new() };
+    let r = c.r;
+    let room = [r.x as f64 - x0, r.y as f64 - y0, (r.x + r.w) as f64 - x0, (r.y + r.h) as f64 - y0];
+    let inside = |o: &&check::Obj| o.x >= room[0] && o.y >= room[1] && o.x <= room[2] && o.y <= room[3];
+    let own: Vec<&check::Obj> = part.objs.iter().filter(inside).collect();
+    // Вытянутый «сундук» — гроб из встроенных картинок, его не открывают.
+    let chest = |o: &check::Obj| is_chest(&m.props[o.index].asset) && m.props[o.index].size != [0.8, 1.8];
+    let chests = own.iter().filter(|o| chest(o)).map(|o| check::seen_box(o));
+    // Пролёт сложен из кусков: цель — весь.
+    let flight = own.iter().filter(|o| m.props[o.index].asset == stairs).map(|o| check::seen_box(o)).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+    let goals: Vec<([f64; 4], f64)> = sills.into_iter().map(|b| (b, 0.0)).chain(chests.chain(flight).map(|b| (b, 0.65))).collect();
+    check::cut_off(&part, room, first, &goals).into_iter().map(|i| goals[i].0).map(|b| [(b[0] + b[2]) / 2.0 + x0, (b[1] + b[3]) / 2.0 + y0]).collect()
 }
 
 /// Сколько способов пробует каждая комната; починка перебирает их все.
@@ -1181,9 +1398,10 @@ pub(super) fn tag(m: &mut Map, c: &Chamber, text: String, note: String) {
         .collect();
     let mid = [(room[0] + room[2]) / 2.0, (room[1] + room[3]) / 2.0];
     let mut best: Option<(f32, Label, Label)> = None;
-    for size in [0.5f32, 0.42, 0.35, 0.28] {
-        // Совсем мелко — только если иначе подпись ляжет на предмет.
-        if size < 0.3 && best.as_ref().is_some_and(|b| b.0 < 40.0) {
+    let mut spills = false;
+    for size in [0.5f32, 0.42, 0.35, 0.28, 0.22] {
+        // Совсем мелко — только если иначе подпись ляжет на предмет или вылезет за стену.
+        if size < 0.3 && !spills && best.as_ref().is_some_and(|b| b.0 < 40.0) {
             break;
         }
         let mut name = Label::new(text.clone(), mid);
@@ -1203,11 +1421,12 @@ pub(super) fn tag(m: &mut Map, c: &Chamber, text: String, note: String) {
                 let out = (room[0] + 0.15 - b[0]).max(0.0) + (b[2] - room[2] + 0.15).max(0.0) + (room[1] + 0.15 - b[1]).max(0.0) + (b[3] - room[3] + 0.15).max(0.0);
                 // Мельче — только если крупной места нет.
                 let hits = angles.iter().filter(|a| a[0] > b[0] && a[0] < b[2] && a[1] > b[1] && a[1] < b[3]).count() + bars.iter().filter(|w| cross(**w, b, 0.0)).count();
-                let cost = hits as f32 * 40.0 + over * 30.0 + out * 14.0 + (q[0] - mid[0]).hypot(q[1] - mid[1]) * 0.2 + (0.5 - size) * 20.0;
+                let cost = hits as f32 * 40.0 + over * 30.0 + out * 40.0 + (q[0] - mid[0]).hypot(q[1] - mid[1]) * 0.2 + (0.5 - size) * 20.0;
                 if best.as_ref().is_none_or(|b| cost < b.0 - 1e-4) {
                     name.pos = [q[0], q[1] - sh];
                     small.pos = [q[0], q[1] + nh];
                     best = Some((cost, name.clone(), small.clone()));
+                    spills = out > 0.1;
                 }
             }
         }
@@ -1310,17 +1529,19 @@ pub(super) fn build<T: Theme>(m: &mut Map, p: &Plan, lay: &Layout, kit: &Kit, to
             })
             .collect();
         let edges: Vec<([f64; 2], [f64; 2])> = m.room_edges().iter().map(|(a, b)| ([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64])).collect();
-        let base = (m.props.len(), m.walls.len(), m.platforms.len(), m.portals.len());
+        let base = (m.props.len(), m.walls.len(), m.platforms.len(), m.portals.len(), m.paths.len());
         let assemble = |m: &mut Map, pick: &[usize]| {
             m.props.truncate(base.0);
             m.walls.truncate(base.1);
             m.platforms.truncate(base.2);
             m.portals.truncate(base.3);
+            m.paths.truncate(base.4);
             for (v, &k) in built.iter().zip(pick) {
                 m.props.extend(v[k].props.iter().cloned());
                 m.walls.extend(v[k].walls.iter().cloned());
                 m.platforms.extend(v[k].platforms.iter().cloned());
                 m.portals.extend(v[k].portals.iter().cloned());
+                m.paths.extend(v[k].paths.iter().cloned());
             }
         };
         let home = |at: [f64; 2]| rooms.iter().position(|c| at[0] >= c.r.x as f64 - 0.5 && at[1] >= c.r.y as f64 - 0.5 && at[0] <= (c.r.x + c.r.w) as f64 + 0.5 && at[1] <= (c.r.y + c.r.h) as f64 + 0.5);
@@ -1331,11 +1552,20 @@ pub(super) fn build<T: Theme>(m: &mut Map, p: &Plan, lay: &Layout, kit: &Kit, to
             }
             v
         };
-        let of = |m: &Map, i: usize| -> Vec<check::Issue> { audit_near(m, &edges, rooms[i].r).into_iter().filter(|q| home(q.at) == Some(i)).collect() };
+        // Дверь, лестница или сундук, к которым не подойти, — тоже замечание, хоть окно «Проверка» и смотрит
+        // только на проходы.
+        let closed = |m: &Map, i: usize| shut(m, &edges, &rooms[i], &all_doors(&jobs[i]), &kit.stairs.key);
+        let of = |m: &Map, i: usize| -> Vec<[f64; 2]> {
+            let seen = audit_near(m, &edges, rooms[i].r).into_iter().map(|q| q.at).filter(|at| home(*at) == Some(i));
+            seen.chain(closed(m, i)).collect()
+        };
         // Комнаты друг от друга не зависят: способ с наименьшим числом замечаний у каждой свой.
         let mut pick = vec![0usize; n];
         assemble(m, &pick);
         let mut bad = count(&audit(m, &edges));
+        for (i, bad) in bad.iter_mut().enumerate() {
+            *bad += closed(m, i).len();
+        }
         let sick: Vec<usize> = (0..n).filter(|&i| bad[i] > 0).collect();
         for &i in &sick {
             for k in 1..TRIES {
@@ -1359,38 +1589,53 @@ pub(super) fn build<T: Theme>(m: &mut Map, p: &Plan, lay: &Layout, kit: &Kit, to
         }
         // Ни один способ не прошёл — убирается мелочь, которая загородила дорогу: от места
         // замечания наружу, пока не станет лучше, а лишнее из убранного возвращается.
-        for i in (0..n).filter(|&i| bad[i] > 0).collect::<Vec<_>>() {
-            let Some(at) = of(m, i).first().map(|q| q.at) else { continue };
+        let ease = |m: &mut Map, i: usize, at: [f64; 2], was: usize| {
+            let asked = &built[i][pick[i]].asked;
             let all = m.props.clone();
-            let far = |j: usize| (all[j].pos[0] as f64 - at[0]).hypot(all[j].pos[1] as f64 - at[1]);
-            let mut spare: Vec<usize> = (base.0..all.len()).filter(|&j| loose(&all[j]) && home(all[j].pos.map(f64::from)) == Some(i)).collect();
+            let far = |j: usize| (all[j].pos[0] as f64 - at[0]).hypot(all[j].pos[1] as f64 - at[1]) + loose(&all[j]).unwrap_or(0) as f64 * 2.0;
+            let mut spare: Vec<usize> = (base.0..all.len()).filter(|&j| loose(&all[j]).is_some() && !asked.contains(&all[j].pos) && home(all[j].pos.map(f64::from)) == Some(i)).collect();
             spare.sort_by(|&a, &b| far(a).total_cmp(&far(b)));
             spare.truncate(8);
-            let left = |m: &mut Map, gone: &[usize]| {
-                m.props = all.iter().enumerate().filter(|(j, _)| !gone.contains(j)).map(|(_, q)| q.clone()).collect();
+            let left = |m: &mut Map, out: &[usize]| {
+                m.props = all.iter().enumerate().filter(|(j, _)| !out.contains(j)).map(|(_, q)| q.clone()).collect();
                 of(m, i).len()
             };
-            let Some(k) = (1..=spare.len()).find(|&k| left(m, &spare[..k]) < bad[i]) else {
+            let Some(k) = (1..=spare.len()).find(|&k| left(m, &spare[..k]) < was) else {
                 m.props = all;
-                continue;
+                return false;
             };
-            let mut gone = spare[..k].to_vec();
-            bad[i] = left(m, &gone);
+            let mut out = spare[..k].to_vec();
+            let least = left(m, &out);
             for j in spare[..k - 1].iter().copied() {
-                let fewer: Vec<usize> = gone.iter().copied().filter(|&q| q != j).collect();
-                if left(m, &fewer) <= bad[i] {
-                    gone = fewer;
+                let fewer: Vec<usize> = out.iter().copied().filter(|&q| q != j).collect();
+                if left(m, &fewer) <= least {
+                    out = fewer;
                 }
             }
-            left(m, &gone);
+            left(m, &out);
+            true
+        };
+        for i in (0..n).filter(|&i| bad[i] > 0).collect::<Vec<_>>() {
+            // Замечаний бывает несколько, и первое — не всегда то, которое поддаётся.
+            for _ in 0..4 {
+                let spots = of(m, i);
+                if !spots.iter().take(4).any(|&at| ease(m, i, at, spots.len())) {
+                    break;
+                }
+            }
         }
         if !sick.is_empty() {
             bad = count(&audit(m, &edges));
         }
         // Не помогло и это — об этом говорится, а не молчится.
-        let tight: Vec<String> = order.iter().filter(|&&i| bad[i] > 0).map(|&i| number(i).to_string()).collect();
+        let list = |bad: &dyn Fn(usize) -> bool| order.iter().filter(|&&i| bad(i)).map(|&i| number(i).to_string()).collect::<Vec<_>>().join(", ");
+        let tight = list(&|i| bad[i] > 0);
         if !tight.is_empty() {
-            warn.push(format!("тесно в комнатах: {} (подробности — «Проверка»)", tight.join(", ")));
+            warn.push(format!("тесно в комнатах: {tight} (подробности — «Проверка»)"));
+        }
+        let locked = list(&|i| bad[i] == 0 && !closed(m, i).is_empty());
+        if !locked.is_empty() {
+            warn.push(format!("тесно в комнатах: {locked} (не подойти к двери, лестнице или сундуку)"));
         }
     }
     for &i in &order {

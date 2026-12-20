@@ -1223,11 +1223,12 @@ mod tests {
         // и только там.
         let (mut bad, mut quiet) = (0, 0);
         for k in 0..60 {
-            let mut p = plan(DungeonKind::Crypt, &format!("вслух {k}"), 12);
-            p.options.room_size = [4, 6];
+            let mut p = plan(DungeonKind::Crypt, &format!("вслух {k}"), 14);
+            (p.options.room_size, p.options.loops) = ([4, 6], if k < 30 { 0.3 } else { 1.0 });
             p.mood = Mood::Abandoned;
+            // Кухне 4×6 с дверями на обоих концах стол девать некуда.
             for (i, r) in p.rooms.iter_mut().enumerate().skip(1) {
-                r.role = if i % 2 == 0 { Role::Library } else { Role::Armoury };
+                r.role = if i % 2 == 0 { Role::Kitchen } else { Role::Bedroom };
             }
             let mut m = Map::new(50, 40);
             let r = crate::procgen::build(&mut m, &p, 0, Palette::builtin()).unwrap();

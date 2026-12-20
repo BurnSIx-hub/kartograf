@@ -140,24 +140,29 @@ impl Material {
         ["opaque", "murky", "мутн"].iter().any(|w| key.contains(w))
     }
 
-    /// Вода, в которой рыбы нет: криожидкость, охладитель, кислота, яд. Блики и пена
-    /// остаются, а рыб Wild Canvas не рисует («Без рыбы»).
+    /// Вода, в которой рыбы нет: криожидкость, охладитель, кислота, яд, купель храма. Блики
+    /// и пена остаются, а рыб Wild Canvas не рисует («Без рыбы»).
     pub fn fishless(&self) -> bool {
         let key = match &self.paint {
             Paint::Texture(k) => crate::library::label(k).to_lowercase() + " " + &self.name.to_lowercase(),
             Paint::Color(_) => self.name.to_lowercase(),
         };
-        ["cryo", "крио", "coolant", "охлад", "acid", "кислот", "toxic", "токсич"].iter().any(|w| key.contains(w))
+        ["cryo", "крио", "coolant", "охлад", "acid", "кислот", "toxic", "токсич", "купел"].iter().any(|w| key.contains(w))
     }
 
-    /// Стоячая вода в помещении — разлив на полу, лужа, криожидкость в коридоре станции:
+    /// Стоячая вода в помещении — разлив на полу, лужа, купель, криожидкость в коридоре станции:
     /// ни зыби, ни прибоя у стен. В Foundry — тихое зеркало: свет на дне еле ходит.
     pub fn still(&self) -> bool {
         let key = match &self.paint {
             Paint::Texture(k) => crate::library::label(k).to_lowercase() + " " + &self.name.to_lowercase(),
             Paint::Color(_) => self.name.to_lowercase(),
         };
-        ["still", "stagnant", "spill", "puddle", "стояч", "разлив", "лужа", "cryo", "крио", "coolant", "охлад"].iter().any(|w| key.contains(w))
+        ["still", "stagnant", "spill", "puddle", "стояч", "разлив", "лужа", "купел", "cryo", "крио", "coolant", "охлад"].iter().any(|w| key.contains(w))
+    }
+
+    /// Какой водой материал назван: глубокая, мутная, без рыбы, стоячая.
+    fn temper(&self) -> [bool; 4] {
+        [self.deep(), self.murky(), self.fishless(), self.still()]
     }
 
     /// По чему звучат шаги в «Wild Canvas»: буква поверхности или `None` — молчать.
@@ -2589,9 +2594,10 @@ impl Map {
         self.count(Layer::Floor)
     }
 
-    /// Номер материала в палитре карты; новый дописывается в конец.
+    /// Номер материала в палитре карты; новый дописывается в конец. Та же картинка под именем
+    /// другой воды («Купель» и «Мелководье») — другой материал: в Foundry они живут по-разному.
     pub fn material_index(&mut self, m: Material) -> Option<usize> {
-        if let Some(i) = self.materials.iter().position(|x| x.paint == m.paint && x.rot == m.rot) {
+        if let Some(i) = self.materials.iter().position(|x| x.paint == m.paint && x.rot == m.rot && x.temper() == m.temper()) {
             return Some(i);
         }
         if self.materials.len() >= 255 {
@@ -2615,13 +2621,13 @@ impl Map {
     }
 
     /// Тот же материал, что `m`, но оживающий как `live`: свой номер, если `live` другой
-    /// (`material_index` сводит материалы только по картинке и повороту).
+    /// (`material_index` сводит материалы по картинке, повороту и нраву воды).
     pub fn material_with_live(&mut self, m: usize, live: Live) -> Option<usize> {
         let base = self.materials.get(m)?.clone();
         if base.live == live {
             return Some(m);
         }
-        if let Some(i) = self.materials.iter().position(|x| x.paint == base.paint && x.rot == base.rot && x.live == live) {
+        if let Some(i) = self.materials.iter().position(|x| x.paint == base.paint && x.rot == base.rot && x.live == live && x.temper() == base.temper()) {
             return Some(i);
         }
         if self.materials.len() >= 255 {
@@ -3078,6 +3084,19 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_of_another_temper_gets_its_own_place() {
+        // Палитра переходит от карты к карте: река после храма не должна стать купелью.
+        let mut m = Map::new(4, 4);
+        let water = |name: &str| Material { name: name.into(), paint: Paint::Texture("пак:вода".into()), vary: false, live: Live::Water, rot: 0.0 };
+        let font = m.material_index(water("Купель")).unwrap();
+        let river = m.material_index(water("Вода")).unwrap();
+        assert_ne!(font, river);
+        assert!(m.materials[font].still() && m.materials[font].fishless());
+        assert!(!m.materials[river].still() && !m.materials[river].fishless());
+        assert_eq!((m.material_index(water("Купель")), m.material_index(water("Река"))), (Some(font), Some(river)), "обычная вода под другим именем — та же");
+    }
 
     /// Сотни построек подряд не оставляют новую карту без пола.
     #[test]

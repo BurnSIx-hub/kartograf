@@ -2736,6 +2736,9 @@ mod tests {
         // Лужа чистой воды стоит так же, но рыбы в ней по имени не запрещены.
         let pool = flags("Лужа");
         assert_eq!((pool["foam"].as_f64(), pool["ripple"].as_f64(), pool.get("fishKind")), (Some(0.0), Some(0.15), None));
+        // Купель храма — стоячая, молчит и без рыб.
+        let font = flags("Купель");
+        assert_eq!((font["foam"].as_f64(), font["fish"].as_f64(), font["fishKind"].as_i64(), font["sound"].as_str()), (Some(0.0), Some(0.0), Some(3), Some("off")));
     }
 
     #[test]

@@ -227,10 +227,13 @@ const PARTS: &[(&str, &str)] = &[
     ("Cage_Metal", "Hay_Pile"),
 ];
 /// Завал: обломки камня, балки, лом и брёвна штабелем лежат грудой — так и задумано.
-const HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_"];
-/// Кладут поверх другого: сеть на груз, цепь на ящик, подстилку в клетку, саван на доску, покров на алтарь;
+const HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_", "Pillar_Broken", "Обломки"];
+/// Завал, который сам себе стена: о проходе, перекрытом им, не говорится. Сломанная колонна и
+/// встроенные обломки — вещи помельче, и мимо них должно быть где пройти.
+const P_HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_"];
+/// Кладут поверх другого: сеть на груз, цепь на ящик, подстилку в клетку, саван на доску, покров на алтарь, крылья на статую (у FA они отдельной деталью);
 /// паутина затягивает коконы и камни.
-const ON_TOP: &[&str] = &["Net_01", "Chain_Metal", "Bedroll", "Shroud", "Bandage", "Candle", "Tang_Metal_Molten", "Altar_Runner", "Cobweb", "Spider_Web"];
+const ON_TOP: &[&str] = &["Net_01", "Chain_Metal", "Bedroll", "Shroud", "Bandage", "Candle", "Tang_Metal_Molten", "Altar_Runner", "Cobweb", "Spider_Web", "_Wings_"];
 /// У двери не мешает: плоское на полу, брошенный инструмент, настенная лампа, нарисованная тень (тьма хода, тень под навесом).
 const DOOR_FLAT: &[&str] = &["Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Shadow_", "Blood_Splatter", "Pickaxe", "Shovel"];
 /// Крона над стеной — не предмет поперёк неё; труба входит в дом сквозь стену.
@@ -523,7 +526,7 @@ fn roofs_and_flight(c: &mut Ctx) {
         if o.layer >= 900 && !c.has(k, FLYING) && !c.has(k, &["Crane_"]) {
             c.say(Kind::Roof, format!("{} над крышами, а это не летающее", c.label(k)), at, me.clone());
         }
-        if c.has(k, FLYING) && !c.has(k, &["Bird_House", "Birdcage"]) && o.layer < 900 {
+        if c.has(k, FLYING) && !c.has(k, &["Bird_House", "Birdcage", "Statue_"]) && o.layer < 900 {
             c.say(Kind::Roof, format!("{} летающее, а слой {}", c.label(k), o.layer), at, me.clone());
         }
         if o.layer >= 900 && corners(o, 0.8).iter().any(|&q| c.roof_at(q, 0.0)) {
@@ -579,6 +582,12 @@ fn pipes(c: &mut Ctx) {
     }
 }
 
+/// Знамя висит на стене, а осыпь лежит под ним на полу.
+fn hung(c: &Ctx, a: usize, b: usize) -> bool {
+    let over = |x: usize, y: usize| c.has(x, &["Banner"]) && c.has(y, HEAP);
+    over(a, b) || over(b, a)
+}
+
 /// Куски одного бруса внахлёст (комингс люка, балка): оба — брусья, один поворот, на одной оси.
 fn beam_run(c: &Ctx, a: usize, b: usize) -> bool {
     if !(c.has(a, &["_Beam_"]) && c.has(b, &["_Beam_"])) {
@@ -615,7 +624,7 @@ fn overlaps(c: &mut Ctx) {
             if PARTS.iter().any(|&(x, y)| c.has(a, &[x]) && c.has(b, &[y]) || c.has(a, &[y]) && c.has(b, &[x])) {
                 continue;
             }
-            if c.has(a, ON_TOP) || c.has(b, ON_TOP) || c.has(a, HEAP) && c.has(b, HEAP) || beam_run(c, a, b) {
+            if c.has(a, ON_TOP) || c.has(b, ON_TOP) || c.has(a, HEAP) && c.has(b, HEAP) || hung(c, a, b) || beam_run(c, a, b) {
                 continue;
             }
             // Мелочь на столе (книги, свечи, черепа, ступка, чашки) — так и задумано.
@@ -1247,12 +1256,12 @@ fn p_rect(o: &Obj) -> (f64, f64, f64, f64, f64, f64) {
     (o.x, o.y, o.w * 0.4, o.h * 0.4, ca, sa)
 }
 
-fn passage(c: &mut Ctx) {
-    let inp = c.inp;
+/// Сетка прохода, пока без предметов: стены, перила и открытые двери.
+fn ground(inp: &Input) -> Option<Pass> {
     let (w, h) = (inp.width, inp.height);
     let (pw, ph) = (((w + 2.0 * PAD) / PS).round() as usize, ((h + 2.0 * PAD) / PS).round() as usize);
     if pw == 0 || ph == 0 {
-        return;
+        return None;
     }
     let n = pw * ph;
     let mut p = Pass {
@@ -1288,6 +1297,50 @@ fn passage(c: &mut Ctx) {
             p.mark(q, DOOR);
         }
     }
+    Some(p)
+}
+
+/// До чего в пределах `room` фишка от места `from` не доходит: номера целей. Цель —
+/// прямоугольник и сколько до него может не хватить. Меры те же, что у прохода, но завал
+/// здесь — такая же преграда, как и мебель.
+pub fn cut_off(inp: &Input, room: [f64; 4], from: [f64; 4], goals: &[([f64; 4], f64)]) -> Vec<usize> {
+    let Some(mut p) = ground(inp) else { return Vec::new() };
+    let c = Ctx::new(inp, Vec::new());
+    for k in (0..inp.objs.len()).filter(|&k| solid_obj(&c, k)) {
+        for q in obj_cells(&p, c.o(k)) {
+            p.mark(q, BLK);
+        }
+    }
+    let off = |b: &[f64; 4], q: usize| {
+        let (x, y) = (((q % p.pw) as f64 + 0.5) * PS - PAD, ((q / p.pw) as f64 + 0.5) * PS - PAD);
+        (b[0] - x).max(x - b[2]).max(0.0).hypot((b[1] - y).max(y - b[3]).max(0.0))
+    };
+    let free: Vec<bool> = (0..p.pw * p.ph).map(|q| !p.is(q, BLK) && off(&room, q) <= 0.0).collect();
+    let mut seen: Vec<bool> = (0..free.len()).map(|q| free[q] && off(&from, q) <= 0.0).collect();
+    let mut todo: Vec<usize> = (0..free.len()).filter(|&q| seen[q]).collect();
+    while let Some(q) = todo.pop() {
+        for k in p.near(q) {
+            if free[k] && !seen[k] {
+                seen[k] = true;
+                todo.push(k);
+            }
+        }
+    }
+    let far = |(b, by): &([f64; 4], f64)| !(0..seen.len()).any(|q| seen[q] && off(b, q) <= *by);
+    (0..goals.len()).filter(|&i| far(&goals[i])).collect()
+}
+
+/// Прямоугольник видимой части предмета на карте.
+pub fn seen_box(o: &Obj) -> [f64; 4] {
+    let (x, y, hw, hh, ca, sa) = p_rect(o);
+    let (w, h) = (hw * ca.abs() + hh * sa.abs(), hw * sa.abs() + hh * ca.abs());
+    [x - w, y - h, x + w, y + h]
+}
+
+fn passage(c: &mut Ctx) {
+    let inp = c.inp;
+    let Some(mut p) = ground(inp) else { return };
+    let n = p.pw * p.ph;
     let mut order = Vec::new(); // предметы прохода в порядке карты
     let mut by_index: HashMap<usize, usize> = HashMap::new();
     for k in 0..inp.objs.len() {
@@ -1297,7 +1350,7 @@ fn passage(c: &mut Ctx) {
             continue;
         }
         let cells = obj_cells(&p, o);
-        if c.has(k, HEAP) || c.has(k, P_BARRIER) {
+        if c.has(k, P_HEAP) || c.has(k, P_BARRIER) {
             for &q in &cells {
                 p.mark(q, WALL | BLK);
             }
@@ -1526,6 +1579,40 @@ mod tests {
         };
         assert!(run(&inp(4.9)).iter().any(|i| i.kind == Kind::Pass), "яма от стены до стены — не преграда");
         assert!(run(&inp(2.0)).is_empty(), "вокруг малой ямы проходят: {:?}", run(&inp(2.0)));
+    }
+
+    #[test]
+    fn a_banner_hangs_over_the_heap_below_it() {
+        let inp = |under: &str| Input {
+            width: 20.0,
+            height: 16.0,
+            objs: vec![obj(0, "Banner_Red_A1_2x1", 7.0, 8.0, 2.0, 1.0, 400), obj(1, under, 7.0, 8.1, 2.0, 1.0, 400)],
+            ..Default::default()
+        };
+        let over = |under: &str| run(&inp(under)).iter().any(|i| i.kind == Kind::Overlap);
+        assert!(!over("Rubble_Stone_A1_2x1"), "осыпь под знаменем — не наложение");
+        assert!(over("Crate_Wood_A1_2x1"), "ящик на месте знамени — наложение");
+    }
+
+    #[test]
+    fn a_fallen_pillar_blocks_the_way_and_a_heap_is_a_wall() {
+        // Коридор в две клетки, поперёк него — сломанная колонна или завал.
+        let inp = |name: &str| Input {
+            width: 20.0,
+            height: 16.0,
+            objs: vec![obj(0, name, 7.0, 8.0, 2.4, 1.6, 400)],
+            room_walls: vec![([6.0, 1.0], [8.0, 1.0]), ([8.0, 1.0], [8.0, 15.0]), ([8.0, 15.0], [6.0, 15.0]), ([6.0, 15.0], [6.0, 1.0])],
+            ..Default::default()
+        };
+        for name in ["Pillar_Broken_A1_2x2", "Обломки"] {
+            assert!(run(&inp(name)).iter().any(|i| i.kind == Kind::Pass), "{name}: мимо не пройти, а проверка молчит");
+        }
+        assert!(!run(&inp("Rubble_Stone_A1_2x2")).iter().any(|i| i.kind == Kind::Pass), "завал во весь коридор — стена, так и задумано");
+        // А дойти до цели за ним всё равно нельзя.
+        let (from, goal) = ([6.3, 1.5, 7.7, 2.5], ([6.3, 13.0, 7.7, 14.0], 0.0));
+        let room = [6.0, 1.0, 8.0, 15.0];
+        assert_eq!(cut_off(&inp("Rubble_Stone_A1_2x2"), room, from, &[goal, (from, 0.0)]), [0]);
+        assert!(cut_off(&Input { objs: Vec::new(), ..inp("") }, room, from, &[goal]).is_empty(), "пустой коридор закрыт");
     }
 
     #[test]

@@ -263,27 +263,9 @@ impl Gear {
 
 type Stage<'a> = super::staging::Stage<'a, Gear>;
 
-/// Точка по осям сцены: в `t` вдоль стены `side`, в `v` от неё.
-fn on(s: &Stage, side: i32, t: f32, v: f32) -> [f32; 2] {
-    match side {
-        0 => [t, v],
-        1 => [s.along() - v, t],
-        2 => [t, s.deep() - v],
-        _ => [v, t],
-    }
-}
-
-/// Длина стены `side` и глубина комнаты от неё, в клетках.
-fn reach(s: &Stage, side: i32) -> (i32, i32) {
-    let (w, h) = (s.along() as i32, s.deep() as i32);
-    if side % 2 == 0 { (w, h) } else { (h, w) }
-}
-
-/// Клетка карты у стены `side`.
-fn tile(s: &Stage, side: i32, t: i32, v: i32) -> (i32, i32) {
-    let uv = on(s, side, t as f32 + 0.5, v as f32 + 0.5);
-    let p = s.at(uv[0], uv[1]);
-    (p[0].floor() as i32, p[1].floor() as i32)
+/// Жаровни у стен, не больше `most`.
+fn torches(s: &mut Stage, taken: &[i32], most: usize) {
+    super::staging::fires(s, &s.g.brazier, taken, most);
 }
 
 /// Куски стены, у которых встаёт камера глубиной `deep`: ни двери, ни скругления, ни вещей,
@@ -441,12 +423,6 @@ enum Inmate {
     Dead,
 }
 
-/// Половина видимой ширины и высоты вещи.
-fn half(p: &Pick, slot: &str, scale: f32) -> [f32; 2] {
-    let (_, b) = outline(p, slot, p.turn, scale);
-    [(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0]
-}
-
 /// Постель спиной к стене у дальнего от двери края камеры.
 fn bedding(s: &mut Stage, c: &Cell, straw: bool) -> bool {
     let g = s.g;
@@ -572,64 +548,6 @@ fn lay_rows(s: &mut Stage, ways: &[&'static [i32]], hole: Option<i32>) -> Option
     best.map(|b| b.1)
 }
 
-/// Огонь: у свободной стены, подальше от другого огня, не в тупике за камерами. `most` —
-/// сколько жаровен в комнате всего, вместе с уже стоящими.
-fn torches(s: &mut Stage, taken: &[i32], most: usize) {
-    let g = s.g;
-    let r = s.c.r;
-    let (lo, hi) = ([r.x as f32, r.y as f32], [(r.x + r.w) as f32, (r.y + r.h) as f32]);
-    let mut lit: Vec<[f32; 2]> = s.m.props.iter().filter(|p| p.asset == g.brazier.key).map(|p| p.pos).filter(|q| (0..2).all(|k| q[k] > lo[k] && q[k] < hi[k])).collect();
-    // Сбоку и перед жаровней есть место: в щели шириной в клетку она закрыла бы её всю.
-    let airy = |s: &Stage, side: i32, t: f32| {
-        let empty = |t: f32, v: i32| {
-            let (x, y) = tile(s, side, t.floor() as i32, v);
-            let mid = [x as f32 + 0.5, y as f32 + 0.5];
-            s.c.whole(x, y) && !s.solids.iter().any(|b| mid[0] > b[0] && mid[0] < b[2] && mid[1] > b[1] && mid[1] < b[3])
-        };
-        empty(t, 1) && (empty(t - 1.0, 0) || empty(t + 1.0, 0))
-    };
-    let free: Vec<i32> = [2, 0, 1, 3].into_iter().filter(|side| !taken.contains(side)).collect();
-    for (sides, strict) in [(&free[..], true), (&[2, 1, 3, 0][..], false)] {
-        for &side in sides {
-            let len = reach(s, side).0 as f32;
-            for t in [len / 2.0, 0.75, len - 0.75, len / 2.0 - 1.5, len / 2.0 + 1.5, len * 0.25, len * 0.75] {
-                // Второй заход — только за первым огнём: тёмных комнат не бывает.
-                if lit.len() >= if strict { most } else { 1 } {
-                    break;
-                }
-                let uv = on(s, side, t, 0.5);
-                let q = s.at(uv[0], uv[1]);
-                // В тесном проходе встаёт жаровня поменьше.
-                if lit.iter().all(|p| (p[0] - q[0]).hypot(p[1] - q[1]) > 3.5) && (!strict || airy(s, side, t)) && [0.95, 0.8, 0.7].into_iter().any(|k| s.hug(&g.brazier, "brazier", side, t, k, How::Solid)) {
-                    lit.push(q);
-                }
-            }
-        }
-    }
-    if lit.is_empty() && s.c.shape != Shape::Rect {
-        let _ = [0.95, 0.75].into_iter().any(|size| (0..16).any(|k| s.rim(&g.brazier, "brazier", k as f32 * 22.5 + 11.0, 0.0, size, How::Solid).is_some()));
-    }
-}
-
-/// От последней вещи до рамки `b` не ближе `by`.
-fn apart(s: &Stage, b: [f32; 4], by: f32) -> bool {
-    s.solids.last().is_some_and(|q| (b[0] - q[2]).max(q[0] - b[2]).max(0.0).hypot((b[1] - q[3]).max(q[1] - b[3]).max(0.0)) >= by)
-}
-
-/// Последняя вещь стоит у самой стены: в срезанном углу за ней остался бы закуток.
-fn flush(s: &Stage, side: i32) -> bool {
-    s.solids.last().is_some_and(|b| {
-        let (p, q) = (s.uv([b[0], b[1]]), s.uv([b[2], b[3]]));
-        let gap = match side {
-            0 => p[1].min(q[1]),
-            1 => s.along() - p[0].max(q[0]),
-            2 => s.deep() - p[1].max(q[1]),
-            _ => p[0].min(q[0]),
-        };
-        gap <= WALL_GAP + 0.3
-    })
-}
-
 /// Стол тюремщика у стены `side`: ключи, кружка, табурет перед ним.
 fn post(s: &mut Stage, side: i32, t: f32) -> bool {
     let g = s.g;
@@ -657,11 +575,6 @@ fn post(s: &mut Stage, side: i32, t: f32) -> bool {
 /// Кружка и карты: картинка FA мельче клетки из имени и растянута на всю, поэтому меньше.
 const MUG: f32 = 0.5;
 const CARDS: f32 = 0.62;
-
-/// Масштаб стола: свой — по картинке, встроенный мельче и растёт, как прочая мебель.
-fn plank(p: &Pick) -> f32 {
-    if p.own { 1.0 } else { FURNITURE }
-}
 
 /// Блок камер. `hole` — лаз в дальней стене: его камера живёт иначе.
 fn cells(s: &mut Stage, hole: Option<Segment>, loot: i32) -> bool {

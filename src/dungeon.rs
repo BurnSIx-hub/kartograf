@@ -13,10 +13,10 @@
 //!   пути, порой за тайной дверью.
 //! - **Настоящая кладка**: склепы с саркофагами, оссуарии, катакомбные галереи с
 //!   гробами в нишах вдоль стен (loculi), часовни; темницы с рядами камер по сторонам
-//!   прохода, караульные, пыточные; храмы с колоннадой и алтарём напротив входа,
-//!   купель; руины с завалами и лужами. Большие залы держат колонны.
+//!   прохода, караульные, пыточные; храмы с божеством и алтарём на ступенях, купелью и
+//!   кельями; руины с завалами и лужами. Большие залы держат колонны.
 //! - **Вид** ([`DungeonKind`]) решает пол, стены и комнаты: пол только каменный, под
-//!   вид — плиты склепа, булыжник темницы, мрамор храма, мшистые плиты руин. Свой пол
+//!   вид — плиты склепа, булыжник темницы, песчаник храма, мшистые плиты руин. Свой пол
 //!   и стены из плана главнее.
 //! - Комнаты пронумерованы для ведущего, как на картах Dyson Logos: номер и что это.
 
@@ -29,6 +29,8 @@ mod crypt;
 mod staging;
 #[path = "prison.rs"]
 mod prison;
+#[path = "temple.rs"]
+mod temple;
 
 /// Форма комнаты: прямоугольник, круглая, восьмиугольная (срезанные углы).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,11 +117,6 @@ enum Part {
     Climax,
     Treasure,
     Exit,
-    // Храм.
-    Shrine,
-    Pool,
-    Library,
-    Chapel,
     // Руины.
     Ossuary,
     Collapsed,
@@ -147,7 +144,6 @@ impl Part {
         match self {
             Part::Entrance => "Вход",
             Part::Climax => match kind {
-                DungeonKind::Temple => "Святилище",
                 DungeonKind::Cyber => "Клуб",
                 _ => "Логово",
             },
@@ -156,10 +152,6 @@ impl Part {
             Part::Exit if kind == DungeonKind::Cyber => "Техлюк",
             Part::Exit => "Спуск",
             Part::Ossuary => "Оссуарий",
-            Part::Chapel => "Часовня",
-            Part::Shrine => "Молельня",
-            Part::Pool => "Купель",
-            Part::Library => "Книгохранилище",
             Part::Collapsed => "Обвал",
             Part::Lair => "Лёжка",
             Part::Flooded => "Затопленный зал",
@@ -186,7 +178,7 @@ pub(super) fn floor_slot(kind: DungeonKind) -> &'static str {
     match kind {
         DungeonKind::Crypt => "crypt_floor",
         DungeonKind::Prison => "prison_floor",
-        DungeonKind::Temple => "temple_floor",
+        DungeonKind::Temple => "temple_stone",
         DungeonKind::Ruins => "ruin_floor",
         DungeonKind::Cyber => "cy_floor",
     }
@@ -196,7 +188,8 @@ pub(super) fn wall_slot(kind: DungeonKind, rng: &mut Rng) -> &'static str {
     match kind {
         DungeonKind::Crypt => pick(rng, &["wall_stone_blocks", "wall_stone_blocks", "wall_brick"]),
         DungeonKind::Prison => pick(rng, &["wall_fieldstone", "wall_stone_blocks"]),
-        DungeonKind::Temple => pick(rng, &["wall_sandstone", "wall_stone_blocks"]),
+        // Камень у храма один, но случай тянется: за ним по тому же потоку — двери и тон.
+        DungeonKind::Temple => pick(rng, &["wall_sandstone", "wall_sandstone"]),
         DungeonKind::Ruins => pick(rng, &["wall_ruined_blocks", "wall_ruined"]),
         DungeonKind::Cyber => "cy_wall",
     }
@@ -204,9 +197,8 @@ pub(super) fn wall_slot(kind: DungeonKind, rng: &mut Rng) -> &'static str {
 
 fn pool(kind: DungeonKind) -> &'static [Part] {
     match kind {
-        // У склепа и темницы роли раздаёт замысел (`staging.rs`).
-        DungeonKind::Crypt | DungeonKind::Prison => &[Part::Store],
-        DungeonKind::Temple => &[Part::Shrine, Part::Pool, Part::Library, Part::Shrine, Part::Store, Part::Chapel],
+        // У склепа, темницы и храма роли раздаёт замысел (`staging.rs`).
+        DungeonKind::Crypt | DungeonKind::Prison | DungeonKind::Temple => &[Part::Store],
         DungeonKind::Ruins => &[Part::Collapsed, Part::Lair, Part::Flooded, Part::Store, Part::Collapsed, Part::Ossuary],
         DungeonKind::Cyber => &[Part::Bar, Part::Clinic, Part::Servers, Part::Lab, Part::Garage, Part::Office, Part::Market, Part::Store, Part::Hostel, Part::Flat, Part::Bathroom, Part::Gym],
     }
@@ -661,13 +653,13 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
     }
 
     // Что где: вход, главный зал и за ним спуск, тайник в тупике в стороне.
-    // У склепа и темницы роли, добыча и проходы — из своего замысла (`staging.rs`).
-    let staged = matches!(kind, DungeonKind::Crypt | DungeonKind::Prison);
+    // У склепа, темницы и храма роли, добыча и проходы — из своего замысла (`staging.rs`).
+    let staged = matches!(kind, DungeonKind::Crypt | DungeonKind::Prison | DungeonKind::Temple);
     let parts = if staged { vec![Part::Store; rooms.len()] } else { assign(p, rooms, kind, rng) };
-    // Вода — в купели и затопленном зале, до стен: стены по краю пола.
+    // Вода в затопленном зале — до стен: стены по краю пола.
     for (i, c) in rooms.iter().enumerate() {
-        if matches!(parts[i], Part::Pool | Part::Flooded) {
-            water(m, rng, c, parts[i] == Part::Pool);
+        if parts[i] == Part::Flooded {
+            water(m, rng, c);
         }
     }
     let edges = m.room_edges();
@@ -691,6 +683,7 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
     match kind {
         DungeonKind::Crypt => staging::build::<crypt::Crypt>(m, p, &lay, &kit, tone, warn),
         DungeonKind::Prison => staging::build::<prison::Prison>(m, p, &lay, &kit, tone, warn),
+        DungeonKind::Temple => staging::build::<temple::Temple>(m, p, &lay, &kit, tone, warn),
         _ => {}
     }
     if staged {
@@ -712,7 +705,6 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
                 if k == 1 { Some(PortalKind::Secret) } else { None }
             } else {
                 let doors = match kind {
-                    DungeonKind::Temple => 0.4,
                     DungeonKind::Cyber => 0.8,
                     _ => 0.15,
                 };
@@ -923,25 +915,20 @@ fn block_door(sp: &mut Spots, c: &Chamber, seg: Segment) {
     }
 }
 
-/// Вода: в купели — бассейн посередине, в затопленном зале — разливы пятнами.
-fn water(m: &mut Map, rng: &mut Rng, c: &Chamber, pool: bool) {
+/// Вода в затопленном зале — разливы пятнами.
+fn water(m: &mut Map, rng: &mut Rng, c: &Chamber) {
     let (mw, mh) = (m.rooms.w, m.rooms.h);
     let wet = mat(m, "water_shallow");
     let r = c.r;
-    // Вода — пятна, а не клетки: круги (у купели — овал посередине) с рваной
-    // шумом кромкой и мягким краем, по точкам маски.
+    // Пятна, а не клетки: круги с рваной шумом кромкой и мягким краем, по точкам маски.
     let (rw, rh) = (r.w as f32, r.h as f32);
-    let blobs: Vec<([f32; 2], [f32; 2])> = if pool {
-        vec![([r.x as f32 + rw / 2.0, r.y as f32 + rh / 2.0], [(rw / 3.0).max(1.2), (rh / 3.0).max(1.2)])]
-    } else {
-        (0..(r.w * r.h / 12).max(2))
-            .map(|_| {
-                let at = [r.x as f32 + 1.0 + (rng.random() as f32) * (rw - 2.0), r.y as f32 + 1.0 + (rng.random() as f32) * (rh - 2.0)];
-                let rad = 0.9 + (rng.random() as f32) * 1.6;
-                (at, [rad * (0.8 + (rng.random() as f32) * 0.4), rad * (0.8 + (rng.random() as f32) * 0.4)])
-            })
-            .collect()
-    };
+    let blobs: Vec<([f32; 2], [f32; 2])> = (0..(r.w * r.h / 12).max(2))
+        .map(|_| {
+            let at = [r.x as f32 + 1.0 + (rng.random() as f32) * (rw - 2.0), r.y as f32 + 1.0 + (rng.random() as f32) * (rh - 2.0)];
+            let rad = 0.9 + (rng.random() as f32) * 1.6;
+            (at, [rad * (0.8 + (rng.random() as f32) * 0.4), rad * (0.8 + (rng.random() as f32) * 0.4)])
+        })
+        .collect();
     let seed = rng.int(0, 1 << 20) as u32;
     let k = mask::RES as f32;
     let mut weights = Vec::new();
@@ -1003,10 +990,8 @@ struct Kit {
     altar: Pick,
     statue: Pick,
     brazier: Pick,
-    candles: Pick,
     bones: Pick,
     chest: Pick,
-    bench: Pick,
     throne: Pick,
     stairs: Pick,
     /// Косяки FA в тон: на одну клетку и на две.
@@ -1060,10 +1045,8 @@ impl Kit {
             altar: t("altar"),
             statue: t("statue_figure"),
             brazier: asset("brazier"),
-            candles: asset(or("candles", "brazier")),
             bones: asset(or("bones", "rubble")),
             chest: asset(or("treasure_chest", "chest")),
-            bench: asset("bench"),
             throne: asset(or("throne", "statue")),
         }
     }
@@ -1886,24 +1869,7 @@ fn door(m: &Map, a: [f32; 2], b: [f32; 2], pk: PortalKind, kit: &Kit) -> Portal 
     d
 }
 
-/// По обе стороны от занятого прямоугольника `at` вдоль стены напротив входа —
-/// по предмету (свечи у алтаря, жаровни у статуи).
-fn flank(m: &mut Map, sp: &mut Spots, c: &Chamber, at: Room, p: &Pick, slot: &str, scale: f32) {
-    let far = (c.entry + 2) % 4;
-    let spots = if far % 2 == 0 { [(at.x - 1, at.y + (at.h - 1) / 2), (at.x + at.w, at.y + (at.h - 1) / 2)] } else { [(at.x + (at.w - 1) / 2, at.y - 1), (at.x + (at.w - 1) / 2, at.y + at.h)] };
-    for (x, y) in spots {
-        if c.has(x, y) {
-            put_pick(m, sp, p, slot, x, y, 0.0, scale);
-        }
-    }
-}
-
-/// Стол или конторка у стены напротив входа и стул перед ним, лицом к столу.
-fn desk_and_chair(m: &mut Map, sp: &mut Spots, rng: &mut Rng, c: &Chamber, desk: &str) {
-    desk_and_seat(m, sp, rng, c, desk, "chair");
-}
-
-/// То же со своим сиденьем (`chair` — слот).
+/// Стол или конторка у стены напротив входа и перед ним сиденье (`seat` — слот), лицом к столу.
 fn desk_and_seat(m: &mut Map, sp: &mut Spots, rng: &mut Rng, c: &Chamber, desk: &str, seat: &str) {
     let far = (c.entry + 2) % 4;
     let p = asset(desk);
@@ -1971,9 +1937,7 @@ fn rows(m: &mut Map, sp: &mut Spots, c: &Chamber, p: &Pick, slot: &str, scale: f
 /// Главный предмет комнаты: ставится раньше прохода между дверями. Где встал.
 fn centrepiece(m: &mut Map, sp: &mut Spots, kit: &Kit, kind: DungeonKind, part: Part, c: &Chamber) -> Option<Room> {
     match (part, kind) {
-        (Part::Climax, DungeonKind::Temple) | (Part::Chapel, _) => far_mid(m, sp, c, &kit.altar, "altar", 1.0),
         (Part::Climax, DungeonKind::Ruins) => far_mid(m, sp, c, &kit.throne, "throne", 1.0),
-        (Part::Shrine | Part::Pool, _) => far_mid(m, sp, c, &kit.statue, "statue_figure", 1.0),
         (Part::Treasure, _) => far_mid(m, sp, c, &kit.chest, "chest", FURNITURE),
         _ => None,
     }
@@ -2013,18 +1977,8 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, kit: &Kit, kind: DungeonKin
             webs(m, sp, rng, 1);
         }
         Part::Climax => {
-            // Статуи — до колонн: иначе колонны занимают углы и пара не встаёт.
-            if kind == DungeonKind::Temple {
-                corners(m, sp, rng, &kit.statue, "statue_figure", 2, &[far]);
-            }
             colonnade(m, sp, c, kit, kind == DungeonKind::Ruins, rng);
             match kind {
-                DungeonKind::Temple => {
-                    // Святилище: алтарь у стены напротив входа, свечи по бокам, статуи в углах.
-                    if let Some(at) = at {
-                        flank(m, sp, c, at, &kit.candles, "candles", 1.0);
-                    }
-                }
                 DungeonKind::Ruins => {
                     // Логово: трон у дальней стены, кости вдоль стен, кострище посередине.
                     centre(m, sp, c, &asset("campfire"), "campfire", 0, 1.0);
@@ -2059,31 +2013,6 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, kit: &Kit, kind: DungeonKin
                 by_side_pick(m, sp, rng, r, &kit.bones, "bones", 0.9, false, &all);
             }
             webs(m, sp, rng, 3);
-        }
-        Part::Chapel => {
-            // Часовня: алтарь, свечи по бокам, скамьи рядами лицом к алтарю.
-            if let Some(at) = at {
-                flank(m, sp, c, at, &kit.candles, "candles", 1.0);
-            }
-            if c.shape == Shape::Rect {
-                rows(m, sp, c, &kit.bench, "bench", FURNITURE, 3, true);
-            }
-        }
-        Part::Shrine => {
-            colonnade(m, sp, c, kit, false, rng);
-            if let Some(at) = at {
-                flank(m, sp, c, at, &kit.brazier, "brazier", 1.0);
-            }
-        }
-        Part::Pool => {
-            corners(m, sp, rng, &kit.brazier, "brazier", 4, &all);
-        }
-        Part::Library => {
-            // Книгохранилище: шкафы по стенам, конторка у дальней стены.
-            desk_and_chair(m, sp, rng, c, "desk");
-            for _ in 0..(r.w + r.h) / 3 {
-                by_wall(m, sp, rng, r, "bookshelf", 1.0, false);
-            }
         }
         Part::Collapsed => {
             for _ in 0..(area / 8).clamp(3, 8) {
@@ -2249,6 +2178,19 @@ mod tests {
     use super::*;
     use crate::generate::Options;
 
+    #[test]
+    fn every_kind_takes_one_draw_for_its_walls() {
+        // За камнем по тому же потоку идут двери и тон: вид, который не бросает, сдвинул бы их.
+        let after = |kind: DungeonKind| {
+            let mut rng = Rng::new("стены");
+            wall_slot(kind, &mut rng);
+            rng.int(0, 1_000_000)
+        };
+        for kind in [DungeonKind::Prison, DungeonKind::Temple, DungeonKind::Ruins] {
+            assert_eq!(after(kind), after(DungeonKind::Crypt), "{kind:?}");
+        }
+    }
+
     fn make(kind: DungeonKind, seed: &str, size: [u32; 2], rooms: u32) -> (Map, Report) {
         let o = Options { kind: Kind::Dungeon, seed: seed.into(), rooms, dungeon: kind, ..Options::default() };
         let plan = Plan::random(&o, size);
@@ -2308,8 +2250,9 @@ mod tests {
         // Сиды, где стол, статуя или алтарь запирали сундук в углу, и ещё десяток подряд.
         let crypts = [85, 95, 120, 141, 144, 154, 191, 239].into_iter().chain(0..10).map(|k| (DungeonKind::Crypt, k));
         let prisons = [119, 204].into_iter().chain(0..24).map(|k| (DungeonKind::Prison, k));
+        let temples = (0..24).map(|k| (DungeonKind::Temple, k));
         let (mut chests, mut bad) = (0, Vec::new());
-        for (kind, k) in crypts.chain(prisons) {
+        for (kind, k) in crypts.chain(prisons).chain(temples) {
             let size = [[50, 40], [60, 60], [40, 30], [80, 50]][k as usize % 4];
             let o = Options { kind: Kind::Dungeon, seed: format!("ход {k}"), rooms: 4 + k % 14, loops: (k % 4) as f32 * 0.3, dungeon: kind, ..Options::default() };
             let mut p = Plan::random(&o, size);
