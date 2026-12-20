@@ -1009,7 +1009,7 @@ pub(super) fn grave(m: &mut Map, rng: &mut Rng, q: [f32; 2], library: bool, dirt
 /// нет — встроенная лестница вниз.
 fn crypt_stairs(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room) {
     let flight = !missing("stairs_down");
-    let p = if flight { asset("stairs_down") } else { Palette::builtin_pick("stairs") };
+    let p = if flight { asset("stairs_down") } else { way_down() };
     let slot = if flight { "stairs_down" } else { "stairs" };
     // Пролёт — две полосы рядом: место размечается по удвоенной ширине.
     let mut place = p.clone();

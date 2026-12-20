@@ -115,8 +115,9 @@ impl Scene {
                 blockers.push(Blocker { a: s[0], b: s[1], pass: 0.0 });
             }
         }
-        for PortalOut { seg, kind, .. } in &layout.portals {
-            let pass = if *kind == PortalKind::Window { WINDOW_PASS } else { 0.0 };
+        for PortalOut { seg, kind, bars, .. } in &layout.portals {
+            // Сквозь прутья светит: решётчатых стен среди преград нет вовсе.
+            let pass = if *bars { 1.0 } else if *kind == PortalKind::Window { WINDOW_PASS } else { 0.0 };
             blockers.push(Blocker { a: seg.0, b: seg.1, pass });
         }
         let sources = layout.lights.iter().map(|l| Source::of(l, &roofs)).collect();
@@ -329,7 +330,7 @@ mod tests {
     }
 
     fn layout(walls: Vec<Vec<[f32; 2]>>, portals: Vec<PortalOut>, lights: Vec<crate::export::Light>) -> Layout {
-        Layout { tents: Vec::new(), walls, low: Vec::new(), cliffs: Vec::new(), portals, lights, zones: Vec::new(), passages: Vec::new(), stairs: Vec::new(), inspects: Vec::new() }
+        Layout { tents: Vec::new(), walls, low: Vec::new(), bars: Vec::new(), cliffs: Vec::new(), portals, lights, zones: Vec::new(), passages: Vec::new(), stairs: Vec::new(), inspects: Vec::new() }
     }
 
     fn room_scene(window: bool) -> Scene {
@@ -337,7 +338,7 @@ mod tests {
         let mut walls = vec![vec![[2.0, 2.0], [6.0, 2.0], [6.0, 3.5]], vec![[6.0, 4.5], [6.0, 6.0], [2.0, 6.0], [2.0, 2.0]]];
         let mut portals = Vec::new();
         if window {
-            portals.push(PortalOut { seg: ([6.0, 3.5], [6.0, 4.5]), kind: PortalKind::Window, leaf: None, sill: None });
+            portals.push(PortalOut { seg: ([6.0, 3.5], [6.0, 4.5]), kind: PortalKind::Window, leaf: None, sill: None, bars: false });
         } else {
             walls.push(vec![[6.0, 3.5], [6.0, 4.5]]);
         }

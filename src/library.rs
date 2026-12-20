@@ -67,7 +67,7 @@ pub const BUILTIN_TEXTURES: [(&str, &str, bool, &[u8]); 27] = [
 
 /// Объекты, зашитые в программу: имя, подпись, размер в клетках, байты. Картинка —
 /// 256 точек на клетку с прозрачным полем и тенью (`tools/cutout.py`).
-pub const BUILTIN_OBJECTS: [(&str, &str, [f32; 2], &[u8]); 54] = [
+pub const BUILTIN_OBJECTS: [(&str, &str, [f32; 2], &[u8]); 55] = [
     ("chair", "Стул", [1.0, 1.0], include_bytes!("../assets/builtin/objects/chair.webp")),
     ("stool", "Табурет", [1.0, 1.0], include_bytes!("../assets/builtin/objects/stool.webp")),
     ("table", "Стол", [2.0, 1.0], include_bytes!("../assets/builtin/objects/table.webp")),
@@ -121,6 +121,7 @@ pub const BUILTIN_OBJECTS: [(&str, &str, [f32; 2], &[u8]); 54] = [
     ("bridge", "Мост", [6.0, 4.0], include_bytes!("../assets/builtin/objects/bridge.webp")),
     ("stairs", "Лестница вниз", [3.0, 3.0], include_bytes!("../assets/builtin/objects/stairs.webp")),
     ("stairs_shade", "Тень спуска", [3.0, 1.0], include_bytes!("../assets/builtin/objects/stairs_shade.webp")),
+    ("pit_shade", "Тень ямы", [3.0, 3.0], include_bytes!("../assets/builtin/objects/pit_shade.webp")),
     ("stump", "Пень", [3.0, 3.0], include_bytes!("../assets/builtin/objects/stump.webp")),
 ];
 
@@ -128,7 +129,7 @@ pub const BUILTIN_OBJECTS: [(&str, &str, [f32; 2], &[u8]); 54] = [
 /// полоса гребня стены, бесшовная по длине, высотой «толщина × 256» с обводкой
 /// по краям, как в паках FA (`tools/walls.py`); исходные текстуры — ambientCG CC0,
 /// сборка всех стен и проёмов — `tools/walls_cc0.py`.
-pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 21] = [
+pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 22] = [
     ("wall_stone_blocks", "Каменные блоки", 0.45, include_bytes!("../assets/builtin/walls/stone_blocks.webp")),
     ("wall_sandstone", "Песчаник", 0.45, include_bytes!("../assets/builtin/walls/sandstone.webp")),
     ("wall_brick", "Кирпич", 0.35, include_bytes!("../assets/builtin/walls/brick.webp")),
@@ -138,6 +139,8 @@ pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 21] = [
     ("wall_wood", "Доски", 0.3, include_bytes!("../assets/builtin/walls/wood.webp")),
     ("wall_palisade", "Частокол", 0.4, include_bytes!("../assets/builtin/walls/palisade.webp")),
     ("wall_metal", "Металл", 0.3, include_bytes!("../assets/builtin/walls/metal.webp")),
+    // Тюремная решётка, `tools/bars.py`: сквозь неё видно ([`is_bars`]).
+    ("wall_bars", "Решётка", 0.14, include_bytes!("../assets/builtin/walls/bars.webp")),
     ("wall_thatch", "Солома", 0.45, include_bytes!("../assets/builtin/walls/thatch.webp")),
     ("wall_timber", "Фахверк", 0.35, include_bytes!("../assets/builtin/walls/timber.webp")),
     ("wall_hedge", "Живая изгородь", 0.5, include_bytes!("../assets/builtin/walls/hedge.webp")),
@@ -159,10 +162,11 @@ pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 21] = [
 /// Встроенные двери, косяки и окна (`tools/portals.py`): ключ, подпись, размер холста
 /// в клетках, байты. Створка — доска поперёк холста 1×1 с петлёй справа; косяк
 /// `frame_*_N` — столбы для проёма в N клеток на холсте N+1; окно — подоконник 2×1.
-pub const BUILTIN_PORTALS: [(&str, &str, [f32; 2], &[u8]); 11] = [
+pub const BUILTIN_PORTALS: [(&str, &str, [f32; 2], &[u8]); 12] = [
     ("door_wood", "Дверь деревянная", [1.0, 1.0], include_bytes!("../assets/builtin/portals/door_wood.webp")),
     ("door_wood_iron", "Дверь окованная", [1.0, 1.0], include_bytes!("../assets/builtin/portals/door_wood_iron.webp")),
     ("door_metal", "Дверь железная", [1.0, 1.0], include_bytes!("../assets/builtin/portals/door_metal.webp")),
+    ("door_bars", "Дверь решётчатая", [1.0, 1.0], include_bytes!("../assets/builtin/portals/door_bars.webp")),
     ("frame_wood_1", "Косяк деревянный", [2.0, 1.0], include_bytes!("../assets/builtin/portals/frame_wood_1.webp")),
     ("frame_wood_2", "Косяк деревянный, 2 клетки", [3.0, 1.0], include_bytes!("../assets/builtin/portals/frame_wood_2.webp")),
     ("frame_wood_3", "Косяк деревянный, 3 клетки", [4.0, 1.0], include_bytes!("../assets/builtin/portals/frame_wood_3.webp")),
@@ -356,6 +360,18 @@ pub fn cliff_width(px: [u32; 2]) -> f32 {
 pub fn builtin_wall_width(key: &str) -> Option<f32> {
     let id = key.strip_prefix(BUILTIN)?;
     BUILTIN_WALLS.iter().find(|t| t.0 == id).map(|t| t.2)
+}
+
+/// Решётка: сквозь такую стену видно, слышно и светит, держит она только шаг. Кроме встроенной —
+/// по имени: дорожка FA `Cell_Bars_…`, своя «Решётка …». Перекрашенная — та же решётка.
+pub fn is_bars(key: &str) -> bool {
+    let key = untint(key.strip_prefix(VARY).unwrap_or(key)).1;
+    if key.strip_prefix(BUILTIN) == Some("wall_bars") {
+        return true;
+    }
+    let file = key.rsplit(['/', '\\', '|']).next().unwrap_or(key).to_lowercase();
+    let words: Vec<&str> = file.split(|c: char| !c.is_alphanumeric()).collect();
+    words.contains(&"bars") && ["cell", "jail", "prison"].iter().any(|w| words.contains(w)) || words.iter().any(|w| w.starts_with("решётк") || w.starts_with("решетк"))
 }
 
 /// Стены из отдельных штук (брёвна частокола): картинка — ряд из стольких
@@ -856,6 +872,8 @@ fn kind_of(inner: &str, from_pack: bool) -> Option<Kind> {
             "paths" if is_cliff_path(&lower) => Some(Kind::Wall),
             // Полосы рельефа FA: гребень уступа, берег, осыпь под обрывом.
             "paths" if is_relief_path(&lower) => Some(Kind::Wall),
+            // Решётка камеры FA — тоже полоса вдоль линии.
+            "paths" if lower.contains("cell_bars") => Some(Kind::Wall),
             // Каменные ступени FA — тоже дорожка, но ставятся пролётом, как предмет.
             "paths" if lower.contains("/stairs_stone_") || lower.contains("/stairs_railing_stone_") => Some(Kind::Object),
             "portals" => Some(Kind::Door),
@@ -2037,6 +2055,15 @@ mod tests {
         assert_eq!(kind_of("textures/paths/Cliff_Paths/Under_Cliff_Paths/Under_Cliff_A1.webp", true), Some(Kind::Wall));
         assert_eq!(kind_of("textures/paths/Natural_Decor_Paths/Cliffs_Paths/Grass_Ridge_Dirt_01_A1.webp", true), Some(Kind::Wall));
         assert_eq!(kind_of("textures/paths/Sand_Paths/Sand_Path_A.webp", true), None);
+        // Решётка камеры — стена, сквозь которую видно; прочий металл глух.
+        assert_eq!(kind_of("textures/paths/Other_Paths/Cell_Bars_Metal_Gray_Ribbon_A_Path.webp", true), Some(Kind::Wall));
+        assert!(is_bars("pack:fa.dungeondraft_pack|textures/paths/Other_Paths/Cell_Bars_Metal_Gray_Ribbon_A_Path.webp") && is_bars("builtin:wall_bars"));
+        assert!(is_bars("tint:c81e1e:builtin:wall_bars") && is_bars(&format!("{VARY}builtin:wall_bars")));
+        for own in ["D:/мои/walls/Решётка.webp", "D:\\мои\\walls\\Решетка_камеры_A.webp", "D:/мои/walls/Cell_Iron_Bars.webp", "D:/мои/walls/Cell-Bars.webp"] {
+            assert!(is_bars(own), "{own}");
+        }
+        assert!(!is_bars("D:/мои/Решётка/walls/Камень.webp") && !is_bars("D:/мои/walls/Gold_Bars.webp"));
+        assert!(!is_bars("builtin:wall_metal") && !is_bars("pack:fa.dungeondraft_pack|textures/walls/Wall_Metal_Gray_A.webp"));
         assert_eq!(kind_of("textures/paths/Cable_Paths/Cable_Metal_Brass_A_Path.webp", true), None);
         assert!(is_cliff("pack:fa.dungeondraft_pack|textures/paths/Cliff_Paths/Cliff_Ice_A1.webp"));
         assert!(!is_cliff("pack:fa.dungeondraft_pack|textures/walls/Walls_Stone/Wall_Stone_A.webp"));

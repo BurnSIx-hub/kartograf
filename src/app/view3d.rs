@@ -216,6 +216,8 @@ struct Door3 {
     id: String,
     /// Номер преграды света этой двери в `lighting::Scene::blockers`.
     blocker: usize,
+    /// Из прутьев: светит и закрытая.
+    bars: bool,
 }
 
 struct Floor3 {
@@ -397,14 +399,14 @@ impl Floor3 {
         // Преграды света — сначала отрезки стен, потом двери и окна по порядку.
         let walls_n: usize = lay.walls.iter().map(|w| w.len().saturating_sub(1)).sum();
         let at = |v: [f32; 2]| [(v[0] * px).round() as i64, (v[1] * px).round() as i64];
-        let mut solid: Vec<Segment> = segments(&lay.walls).chain(segments(&lay.low)).chain(segments(&lay.cliffs)).collect();
+        let mut solid: Vec<Segment> = segments(&lay.walls).chain(segments(&lay.low)).chain(segments(&lay.bars)).chain(segments(&lay.cliffs)).collect();
         let mut doors = Vec::new();
         // Стены во всю высоту, низкие и подоконники — по пояс (сквозь стекло видно).
         let mut occluders: Vec<(Segment, f32)> = segments(&lay.walls).map(|s| (s, STOREY)).chain(segments(&lay.low).map(|s| (s, scene3d::LOW))).collect();
         for (i, po) in lay.portals.iter().enumerate() {
             if po.kind.is_door() || po.kind == PortalKind::Secret {
                 let (a, b) = (at(po.seg.0), at(po.seg.1));
-                doors.push(Door3 { seg: po.seg, id: format!("{k}:{},{},{},{}", a[0], a[1], b[0], b[1]), blocker: walls_n + i });
+                doors.push(Door3 { seg: po.seg, id: format!("{k}:{},{},{},{}", a[0], a[1], b[0], b[1]), blocker: walls_n + i, bars: po.bars });
             } else {
                 solid.push(po.seg);
                 if po.kind == PortalKind::Window {
@@ -641,12 +643,12 @@ impl View3d {
     /// Открыть или закрыть дверь: створка повернётся, проход и свет — по новому.
     fn toggle(&mut self, k: usize, i: usize) {
         let Some(d) = self.floors.get(k).and_then(|f| f.doors.get(i)) else { return };
-        let (id, blocker) = (d.id.clone(), d.blocker);
+        let (id, blocker, bars) = (d.id.clone(), d.blocker, d.bars);
         let st = self.doors.entry(id).or_default();
         st.open = !st.open;
         let open = st.open;
         if let Some(b) = self.floors[k].light.blockers.get_mut(blocker) {
-            b.pass = if open { 1.0 } else { 0.0 };
+            b.pass = if open || bars { 1.0 } else { 0.0 };
         }
         // Фишка в проёме закрывающейся двери — шаг назад, в ту сторону, где стоит.
         if !open && let Some(t) = self.token.filter(|t| t.storey == k) {
@@ -1870,8 +1872,9 @@ mod tests {
             tents: Vec::new(),
             walls: vec![vec![[5.5, 6.0], [8.0, 6.0], [8.0, 2.0], [2.0, 2.0], [2.0, 6.0], [4.5, 6.0]]],
             low: Vec::new(),
+            bars: Vec::new(),
             cliffs: Vec::new(),
-            portals: vec![PortalOut { seg: ([4.5, 6.0], [5.5, 6.0]), kind: PortalKind::Door, leaf: None, sill: None }],
+            portals: vec![PortalOut { seg: ([4.5, 6.0], [5.5, 6.0]), kind: PortalKind::Door, leaf: None, sill: None, bars: false }],
             lights: vec![Light { at: [5.0, 4.0], bright: 2.0, dim: 4.0, color: "#ffffff".into(), animation: String::new(), look: (0.5, 1, 0.0, 0.0), tempo: (5, 5) }],
             zones: Vec::new(),
             passages: Vec::new(),
@@ -1985,7 +1988,7 @@ mod tests {
 
     #[test]
     fn a_flight_takes_the_token_upstairs_and_back_down() {
-        let lay = Layout { tents: Vec::new(), walls: Vec::new(), low: Vec::new(), cliffs: Vec::new(), portals: Vec::new(), lights: Vec::new(), zones: Vec::new(), passages: Vec::new(), stairs: Vec::new(), inspects: Vec::new() };
+        let lay = Layout { tents: Vec::new(), walls: Vec::new(), low: Vec::new(), bars: Vec::new(), cliffs: Vec::new(), portals: Vec::new(), lights: Vec::new(), zones: Vec::new(), passages: Vec::new(), stairs: Vec::new(), inspects: Vec::new() };
         // Марш с юга (y = 6) на север (y = 3) по x 4..6: семь ступеней до пола второго этажа.
         let steps: Vec<scene3d::Block> = (0..7).map(|i| rect(4.0, 6.0 - (i + 1) as f32 * 3.0 / 7.0, 6.0, 6.0 - i as f32 * 3.0 / 7.0, STOREY * (i + 1) as f32 / 7.0)).collect();
         let ground = scene3d::Ground { relief: None, blocks: steps, cliff: None };

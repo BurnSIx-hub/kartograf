@@ -58,6 +58,8 @@ const RELIEF_PIECE: f32 = 1.0;
 
 /// Дерево створок, пока у дверей нет своих моделей.
 const WOOD: [u8; 3] = [104, 74, 48];
+/// Прутья решёток.
+const IRON: [u8; 3] = [92, 94, 100];
 /// Стекло окна.
 const GLASS_TINT: [u8; 3] = [170, 200, 220];
 /// Щипцы и торцы крыш.
@@ -183,6 +185,8 @@ pub struct Opening {
     pub id: String,
     /// Рисунок двери на карте: по нему вид створки в 3D ([`crate::doors3d::look_of`]).
     pub art: Option<String>,
+    /// Стоит в решётке, а не в камне: над ней прутья.
+    pub barred: bool,
 }
 
 /// Верх тела: ровный или плоскостью под уклон (пандус).
@@ -403,6 +407,8 @@ pub struct Storey {
     pub walls: Vec<Vec<[f32; 2]>>,
     /// Низкие стены.
     pub low: Vec<Vec<[f32; 2]>>,
+    /// Решётки: прутья во всю высоту и две поперечины.
+    pub bars: Vec<Vec<[f32; 2]>>,
     /// Двери, окна, тайные ходы.
     pub openings: Vec<Opening>,
     /// Пустые проёмы (`PortalKind::Opening`): над узким — перемычка.
@@ -615,6 +621,10 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         for line in &st.low {
             extrude(&mut walls, &fine(line), half, y0, (y0 + LOW).into(), tiling, &base);
         }
+        let mut irons = Shell::default();
+        for s in st.bars.iter().flat_map(|l| l.windows(2)) {
+            grate(&mut irons, (s[0], s[1]), y0, y1, tiling, &base);
+        }
         for g in &st.gaps {
             if dist(g.0, g.1) <= LINTEL_MAX {
                 extrude(&mut walls, &fine(&[g.0, g.1]), half, y0 + DOOR, top, tiling, &base);
@@ -631,15 +641,19 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
             let (a, b) = o.seg;
             // Створка — на земле у петли.
             let foot = |p: [f32; 2]| y0 + base(p);
+            // Над дверью — перемычка, в решётке — те же прутья.
+            match o.kind {
+                PortalKind::Door | PortalKind::DoubleDoor if o.barred => grate(&mut irons, (a, b), y0 + DOOR, y1, tiling, &base),
+                PortalKind::Door | PortalKind::DoubleDoor => extrude(&mut walls, &fine(&[a, b]), half, y0 + DOOR, top, tiling, &base),
+                _ => {}
+            }
             match o.kind {
                 PortalKind::Door => {
-                    extrude(&mut walls, &fine(&[a, b]), half, y0 + DOOR, top, tiling, &base);
                     let look = Some(crate::doors3d::look_of(o.art.as_deref()));
                     let node = leaf(&mut s, format!("door_{}_{}", k + 1, i + 1), k, (a, b), SINGLE, foot(a), DOOR, (wood, look), Door { id: o.id.clone(), swing: SWING });
                     s.nodes.push(node);
                 }
                 PortalKind::DoubleDoor => {
-                    extrude(&mut walls, &fine(&[a, b]), half, y0 + DOOR, top, tiling, &base);
                     let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
                     let look = Some(crate::doors3d::look_of(o.art.as_deref()));
                     let node = leaf(&mut s, format!("door_{}_{}a", k + 1, i + 1), k, (a, mid), LEFT, foot(a), DOOR, (wood, look), Door { id: format!("{}_a", o.id), swing: SWING });
@@ -705,6 +719,10 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         let prims: Vec<(usize, Mesh)> = prims.into_iter().filter(|(_, m)| !m.idx.is_empty()).collect();
         if !prims.is_empty() {
             s.nodes.push(Node { name: format!("walls_{}", k + 1), part: Part::Wall, storey: k, at: [0.0; 3], yaw: 0.0, prims, door: None });
+        }
+        if !irons.side.idx.is_empty() {
+            let iron = s.material(Material { look: Look::Color(IRON), alpha: Alpha::Opaque, two_sided: false, repeat: true, opacity: 1.0, maps: None });
+            s.nodes.push(Node { name: format!("bars_{}", k + 1), part: Part::Wall, storey: k, at: [0.0; 3], yaw: 0.0, prims: vec![(iron, irons.into_one())], door: None });
         }
         for (i, r) in st.roofs.iter().enumerate() {
             let node = roof_node(&mut s, k, i, r, y0);
@@ -1123,6 +1141,24 @@ fn extrude(m: &mut Shell, line: &[[f32; 2]], half: f32, y0: f32, top: WallTop, t
     }
 }
 
+/// Решётка на отрезке: прутья через четверть клетки от `y0` до `y1`, снизу и сверху поперечины.
+fn grate(m: &mut Shell, (a, b): Segment, y0: f32, y1: f32, t: Tiling, base: &dyn Fn([f32; 2]) -> f32) {
+    const ROD: f32 = 0.028;
+    let len = dist(a, b);
+    if len < 0.05 {
+        return;
+    }
+    let n = (len / 0.25).round().max(1.0) as i32;
+    let at = |d: f32| [a[0] + (b[0] - a[0]) * d / len, a[1] + (b[1] - a[1]) * d / len];
+    for k in 0..n {
+        let d = (k as f32 + 0.5) * len / n as f32;
+        extrude(m, &[at((d - ROD).max(0.0)), at((d + ROD).min(len))], ROD, y0, y1.into(), t, base);
+    }
+    for y in [y0 + 0.1, y1 - 0.2] {
+        extrude(m, &[a, b], ROD * 1.4, y, (y + 0.07).into(), t, base);
+    }
+}
+
 /// Четырёхугольник с нормалью `n`: обход вершин подбирается так, чтобы лицевая сторона
 /// смотрела по `n` (glTF: лицо — обход против часовой, если смотреть на него).
 pub(crate) fn quad(m: &mut Mesh, p: [[f32; 3]; 4], n: [f32; 3], uv: [[f32; 2]; 4]) {
@@ -1149,7 +1185,7 @@ mod tests {
     }
 
     fn storey(walls: Vec<Vec<[f32; 2]>>, openings: Vec<Opening>) -> Storey {
-        Storey { floor: None, walls, low: Vec::new(), openings, gaps: Vec::new(), look: plain(0.25), ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() }
+        Storey { floor: None, walls, low: Vec::new(), bars: Vec::new(), openings, gaps: Vec::new(), look: plain(0.25), ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() }
     }
 
     /// Все треугольники сетки смотрят лицом по нормалям своих вершин.
@@ -1179,6 +1215,28 @@ mod tests {
     }
 
     #[test]
+    fn bars_are_rods_with_gaps_and_the_cell_door_has_no_stone_above() {
+        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w9".into(), art: None, barred: true };
+        let with = |o: Opening| build([4.0, 4.0], &[Storey { bars: vec![vec![[0.0, 1.0], [2.0, 1.0]], vec![[3.0, 1.0], [4.0, 1.0]]], ..storey(Vec::new(), vec![o]) }]);
+        let s = with(door.clone());
+        assert!(!s.nodes.iter().any(|n| n.name == "walls_1"), "над дверью камеры — каменная перемычка");
+        let bars = s.nodes.iter().find(|n| n.name == "bars_1").expect("решётка");
+        // Между прутьями на высоте глаз пусто: ни одной грани в середине просвета.
+        let mesh = &bars.prims[0].1;
+        let solid = |x: f32| mesh.idx.chunks(3).any(|f| {
+            let p: Vec<[f32; 3]> = f.iter().map(|&i| mesh.v[i as usize].p).collect();
+            let (lo, hi) = (p.iter().map(|v| v[0]).fold(f32::MAX, f32::min), p.iter().map(|v| v[0]).fold(f32::MIN, f32::max));
+            let (y0, y1) = (p.iter().map(|v| v[1]).fold(f32::MAX, f32::min), p.iter().map(|v| v[1]).fold(f32::MIN, f32::max));
+            lo < x && hi > x && y0 < STOREY / 2.0 && y1 > STOREY / 2.0
+        });
+        assert!(solid(0.125) && !solid(0.25) && solid(0.375));
+        // Двойная дверь в решётке — так же, а дверь в камне рядом с решёткой — под перемычкой.
+        let stone = |o: Opening| with(o).nodes.iter().any(|n| n.name == "walls_1");
+        assert!(!stone(Opening { kind: PortalKind::DoubleDoor, ..door.clone() }), "над двойной дверью в решётке — камень");
+        assert!(stone(Opening { barred: false, ..door }), "над дверью в камне нет перемычки");
+    }
+
+    #[test]
     fn a_corner_is_mitred_without_a_gap() {
         let s = build([4.0, 4.0], &[storey(vec![vec![[1.0, 1.0], [3.0, 1.0], [3.0, 3.0]]], Vec::new())]);
         let m = &s.nodes.iter().find(|n| n.part == Part::Wall).unwrap().prims[0].1;
@@ -1201,7 +1259,7 @@ mod tests {
 
     #[test]
     fn a_door_gets_a_lintel_and_a_leaf_on_its_hinge() {
-        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w7".into(), art: None };
+        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w7".into(), art: None, barred: false };
         let s = build([4.0, 4.0], &[storey(vec![vec![[0.0, 1.0], [2.0, 1.0]], vec![[3.0, 1.0], [4.0, 1.0]]], vec![door])]);
         let leaf = s.nodes.iter().find(|n| n.part == Part::Door).unwrap();
         assert_eq!(leaf.at, [2.0, 0.0, 1.0]);
@@ -1223,7 +1281,7 @@ mod tests {
 
     #[test]
     fn a_leaf_along_the_map_y_axis_turns_to_face_it() {
-        let door = Opening { seg: ([1.0, 1.0], [1.0, 2.0]), kind: PortalKind::Door, id: "w1".into(), art: None };
+        let door = Opening { seg: ([1.0, 1.0], [1.0, 2.0]), kind: PortalKind::Door, id: "w1".into(), art: None, barred: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![door])]);
         let leaf = s.nodes.iter().find(|n| n.part == Part::Door).unwrap();
         // Створка от петли (1, 1) вниз по карте до (1, 2): после поворота узла она там и лежит.
@@ -1235,7 +1293,7 @@ mod tests {
 
     #[test]
     fn a_double_door_swings_both_leaves_the_same_way() {
-        let door = Opening { seg: ([0.0, 1.0], [2.0, 1.0]), kind: PortalKind::DoubleDoor, id: "w3".into(), art: None };
+        let door = Opening { seg: ([0.0, 1.0], [2.0, 1.0]), kind: PortalKind::DoubleDoor, id: "w3".into(), art: None, barred: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![door])]);
         let leaves: Vec<&Node> = s.nodes.iter().filter(|n| n.part == Part::Door).collect();
         assert_eq!(leaves.len(), 2);
@@ -1262,7 +1320,7 @@ mod tests {
 
     #[test]
     fn a_window_has_a_sill_a_lintel_and_glass_between() {
-        let win = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w2".into(), art: None };
+        let win = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w2".into(), art: None, barred: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![win])]);
         let glass = s.nodes.iter().find(|n| n.part == Part::Glass && s.materials[n.prims[0].0].alpha == Alpha::Blend).unwrap();
         assert!(glass.prims[0].1.v.iter().all(|v| (SILL - 1e-5..=DOOR + 1e-5).contains(&v.p[1]) && (v.p[2] - 1.0).abs() < 1e-5 && (1.0 - 1e-5..=2.0 + 1e-5).contains(&v.p[0])), "стекло во весь проём посередине стены");
@@ -1278,7 +1336,7 @@ mod tests {
 
         // Малое окно FA — посередине проёма, по бокам до верха проёма — стена.
         let art = "pack:FA|textures/portals/Windows/Window_Sills/Window_Sill_Small_Stone_Slate_A1_1x1.webp";
-        let small = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w3".into(), art: Some(art.into()) };
+        let small = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w3".into(), art: Some(art.into()), barred: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![small])]);
         let frame = s.nodes.iter().find(|n| n.part == Part::Glass && s.materials[n.prims[0].0].alpha == Alpha::Opaque).unwrap();
         let (x0, x1) = frame.prims[0].1.v.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v.p[0]), h.max(v.p[0])));
@@ -1382,7 +1440,7 @@ mod tests {
         let strip = Picture { key: "stone".into(), size: [1024, 256], alpha: false };
         let side = Picture { key: "stone#side".into(), size: [1024, 128], alpha: false };
         let look = WallLook { width: 0.25, strip: Some(strip), side: Some(side), color: [0; 3] };
-        let st = Storey { floor: None, walls: vec![vec![[0.0, 1.0], [2.0, 1.0]]], low: Vec::new(), openings: Vec::new(), gaps: Vec::new(), look, ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() };
+        let st = Storey { floor: None, walls: vec![vec![[0.0, 1.0], [2.0, 1.0]]], low: Vec::new(), bars: Vec::new(), openings: Vec::new(), gaps: Vec::new(), look, ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() };
         let s = build([4.0, 4.0], &[st]);
         let walls = s.nodes.iter().find(|n| n.part == Part::Wall).unwrap();
         assert_eq!(walls.prims.len(), 2);
@@ -1398,7 +1456,7 @@ mod tests {
     #[test]
     fn the_wall_strip_lies_along_the_top_like_on_the_2d_map() {
         let look = WallLook { width: 0.25, strip: Some(Picture { key: "stone".into(), size: [1024, 256], alpha: false }), side: None, color: [0; 3] };
-        let st = Storey { floor: None, walls: vec![vec![[0.0, 1.0], [2.0, 1.0]]], low: Vec::new(), openings: Vec::new(), gaps: Vec::new(), look, ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() };
+        let st = Storey { floor: None, walls: vec![vec![[0.0, 1.0], [2.0, 1.0]]], low: Vec::new(), bars: Vec::new(), openings: Vec::new(), gaps: Vec::new(), look, ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() };
         let s = build([4.0, 4.0], &[st]);
         let walls = s.nodes.iter().find(|n| n.part == Part::Wall).unwrap();
         let m = &walls.prims[0].1;

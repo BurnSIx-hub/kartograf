@@ -38,6 +38,7 @@ impl App {
             self.map = fresh;
             self.fitted = false;
         }
+        self.material = self.map.trim_materials(self.material);
         if fresh_look && plan.kind == generate::Kind::Dungeon {
             self.material = procgen::dungeon_look(&mut self.map);
         }

@@ -195,11 +195,12 @@ const OUTDOOR: &[&str] = &[
 /// Decal_ — плашка пола (разметка, помост, ступени зала): это сам пол, на нём лежат и стоят.
 const SKIP: &[&str] = &[
     "Steam", "Track_", "Shadow_", "Rug", "Pipe_Brass", "Manhole", "Floor_", "Landing_Pad", "Puddle", "Map_", "Lantern", "Toolbox", "Cattail", "Lilypad", "Reeds_",
-    "Skull_Decor", "Decal_", "Тень спуска", "Gauge", "Propeller_Metal", "Box_Luggage_Lid_Leather_Brown_Metal_Brass_A11", "Valve",
+    "Skull_Decor", "Blood_Splatter", "Decal_", "Тень спуска", "Gauge", "Propeller_Metal", "Box_Luggage_Lid_Leather_Brown_Metal_Brass_A11", "Valve",
 ];
 /// Части одного устройства: лафет и ствол, мачта и кофель-планка, куски одного ограждения,
 /// груз в вагонетке, колесо и ось, вал мехов, кучи руды, шлака, угля, штабель слитков, брусья
-/// одной крепи, кресла одного ряда, капсула в гнезде, поклажа на санях, шкура на раме.
+/// одной крепи, кресла одного ряда, капсула в гнезде, поклажа на санях, шкура на раме, одеяло на койке, бумаги
+/// на столе, жилец и солома в клетке.
 const PARTS: &[(&str, &str)] = &[
     ("Cannon_Base", "Cannon_Metal"),
     ("Mast_Wood", "Rigging_Mast"),
@@ -219,22 +220,27 @@ const PARTS: &[(&str, &str)] = &[
     ("Cryo_Dock", "Cryo_Capsule"),
     ("Dog_Sled_Wood", "Dog_Sled_Cargo"),
     ("Drying_Rack", "Fur_Pelt"),
+    ("Single_Bed_", "_Blanket_"),
+    ("Table_", "Desk_Arrangement"),
+    ("Cage_Metal", "Bones_"),
+    ("Cage_Metal", "Skeleton_"),
+    ("Cage_Metal", "Hay_Pile"),
 ];
 /// Завал: обломки камня, балки, лом и брёвна штабелем лежат грудой — так и задумано.
 const HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_"];
 /// Кладут поверх другого: сеть на груз, цепь на ящик, подстилку в клетку, саван на доску, покров на алтарь;
 /// паутина затягивает коконы и камни.
 const ON_TOP: &[&str] = &["Net_01", "Chain_Metal", "Bedroll", "Shroud", "Bandage", "Candle", "Tang_Metal_Molten", "Altar_Runner", "Cobweb", "Spider_Web"];
-/// У двери не мешает: плоское на полу, настенная лампа, нарисованная тень (тьма хода, тень под навесом).
-const DOOR_FLAT: &[&str] = &["Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Shadow_"];
+/// У двери не мешает: плоское на полу, брошенный инструмент, настенная лампа, нарисованная тень (тьма хода, тень под навесом).
+const DOOR_FLAT: &[&str] = &["Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Shadow_", "Blood_Splatter", "Pickaxe", "Shovel"];
 /// Крона над стеной — не предмет поперёк неё; труба входит в дом сквозь стену.
 const ACROSS_OK: &[&str] = &["Wall_Lamp", "Notice_Board", "Propeller_Wood", "Landing_Pad", "Fireplace", "Oven_Brick", "Pipe_Brass", "Track_", "_Beam_"];
 /// Не препятствие в проходе: плоское, над головой, растения, переходы между этажами, зев в обрыве.
 const P_FLAT: &[&str] = &[
-    "Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Decal_", "Shadow_", "Puddle", "Stairs",
+    "Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Decal_", "Shadow_", "Puddle", "Blood_Splatter", "Stairs",
     "Ladder", "Hatch", "Trapdoor", "Tree", "Дерево", "Bush", "Reeds_", "Cattail", "Lilypad", "Fern", "Grass", "Pipe_Brass", "Chandelier", "Net_01", "Rope",
     "Chain_Metal", "Cable", "Sunken", "Paper", "Clothes_Line", "Hammock", "Tarp", "Awning", "Banner", "Flag", "Rigging", "Windsock", "Sail_", "Cliff_Entrance",
-    "Cobweb", "Spider_Web", "Bedroll",
+    "Cobweb", "Spider_Web", "Bedroll", "Pickaxe", "Shovel",
 ];
 /// Поставлено затем, чтобы загородить (кроме завала): ограда, ворота. В проходе — как стена.
 const P_BARRIER: &[&str] = &["Railing_", "Fence", "Gate", "Barricade", "Palisade", "Portcullis"];
@@ -1422,6 +1428,10 @@ fn passage(c: &mut Ctx) {
 fn solid_obj(c: &Ctx, k: usize) -> bool {
     let o = c.o(k);
     if !(250 < o.layer && o.layer < 700) || o.canopy || c.bridge(k) || c.has(k, P_FLAT) || c.has(k, FACADE) {
+        return false;
+    }
+    // Ворот над ямой держится на её краях: мимо не пройти из-за ямы, а не из-за него.
+    if c.has(k, &["Winch_Chain"]) && (0..c.inp.objs.len()).any(|j| c.has(j, &["Тень ямы"]) && dist([c.o(j).x, c.o(j).y], [o.x, o.y]) < c.o(j).w.min(c.o(j).h) / 2.0) {
         return false;
     }
     let (_, _, hw, hh, _, _) = p_rect(o);

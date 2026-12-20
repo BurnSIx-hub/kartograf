@@ -118,7 +118,7 @@ fn wall(name: &str) -> WallStyle {
 fn wall_toned(name: &str, tone: &str) -> WallStyle {
     let pick = asset_toned(name, tone);
     // Скала FA толщиной в свою картинку (`size` — точки / 256), прочие свои — 0,35.
-    let width = library::builtin_wall_width(&pick.key).unwrap_or(if library::is_cliff(&pick.key) { pick.size[1] } else { 0.35 });
+    let width = library::builtin_wall_width(&pick.key).unwrap_or(if library::is_cliff(&pick.key) || library::is_bars(&pick.key) { pick.size[1] } else { 0.35 });
     WallStyle { paint: Paint::Texture(pick.key), width }
 }
 
@@ -328,6 +328,12 @@ fn cave_look(kind: CaveKind) -> CaveLook {
             clutter: 2.2,
         },
     }
+}
+
+/// Встроенная лестница вниз: светлая верхняя ступень — к комнате, тёмный низ — к стене. Сама
+/// картинка нарисована тёмным низом к комнате: так стоит лестница наверх.
+fn way_down() -> Pick {
+    Pick { turn: 180.0, ..Palette::builtin_pick("stairs") }
 }
 
 /// Слот, которому нет встроенной картинки и не нашлось своей: грибы, кристаллы.
@@ -745,7 +751,9 @@ fn furnish(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, role: Role) {
         }
         Role::Exit => {
             // Лестница нужна всегда: в тесной комнате она меньше и стоит посередине.
-            if !by_wall(m, sp, rng, r, "stairs", 1.0, false) && !by_wall(m, sp, rng, r, "stairs", 0.7, false) {
+            let own = asset("stairs");
+            let p = if own.own { own } else { way_down() };
+            if ![1.0, 0.7].into_iter().any(|scale| by_side_pick(m, sp, rng, r, &p, "stairs", scale, false, &[0, 1, 2, 3])) {
                 drop(m, "stairs", [r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0], 0.0, 0.6);
             }
             by_wall(m, sp, rng, r, "brazier", 1.0, false);

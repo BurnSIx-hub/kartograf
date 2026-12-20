@@ -263,6 +263,11 @@ impl Wall {
         matches!(&self.style, Some(WallStyle { paint: Paint::Texture(k), .. }) if crate::library::label(k).starts_with("Pipe_"))
     }
 
+    /// Решётка: держит шаг, а не взгляд.
+    pub fn is_bars(&self) -> bool {
+        matches!(&self.style, Some(WallStyle { paint: Paint::Texture(k), .. }) if crate::library::is_bars(k))
+    }
+
     /// Отрезки между вершинами, без изгиба.
     pub fn chords(&self) -> impl Iterator<Item = Segment> + '_ {
         let n = self.points.len();
@@ -2594,6 +2599,19 @@ impl Map {
         Some(self.materials.len() - 1)
     }
 
+    /// Перед постройкой на месте старой карты: палитра переходит к новой, а мест в ней 255 —
+    /// после сотен построек подряд новому полу не нашлось бы номера. У предела остаются
+    /// встроенные и выбранный `chosen`; возвращается его новый номер. Маски прежнего пола
+    /// после этого указывают мимо: карту сразу очищают.
+    pub fn trim_materials(&mut self, chosen: usize) -> usize {
+        if self.materials.len() <= 200 {
+            return chosen;
+        }
+        let keep = self.materials.get(chosen).cloned();
+        self.materials = default_materials();
+        keep.and_then(|m| self.material_index(m)).unwrap_or(0)
+    }
+
     /// Тот же материал, что `m`, но оживающий как `live`: свой номер, если `live` другой
     /// (`material_index` сводит материалы только по картинке и повороту).
     pub fn material_with_live(&mut self, m: usize, live: Live) -> Option<usize> {
@@ -3053,6 +3071,22 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Сотни построек подряд не оставляют новую карту без пола.
+    #[test]
+    fn a_full_palette_makes_room_for_a_new_map() {
+        let mut m = Map::new(4, 4);
+        let base = m.materials.len();
+        let own = |k: usize| Material { name: format!("пол {k}"), paint: Paint::Texture(format!("пак:пол {k}")), vary: false, live: Live::Auto, rot: 0.0 };
+        let few = m.material_index(own(0)).unwrap();
+        assert_eq!((m.trim_materials(few), m.materials.len()), (few, base + 1), "до предела палитра не меняется");
+        let last = (1..).map_while(|k| m.material_index(own(k))).last().unwrap();
+        assert_eq!(m.materials.len(), 255);
+        let chosen = m.trim_materials(last);
+        assert_eq!(m.materials.len(), base + 1);
+        assert_eq!(m.materials[chosen].name, format!("пол {}", 255 - base - 1));
+        assert!(m.material_index(own(999)).is_some());
+    }
 
     #[test]
     fn airfield_things_come_alive_by_name() {

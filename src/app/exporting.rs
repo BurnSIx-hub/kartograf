@@ -1292,7 +1292,7 @@ impl App {
                 .iter()
                 .map(|po| {
                     let (a, b) = (at(po.seg.0), at(po.seg.1));
-                    crate::scene3d::Opening { seg: po.seg, kind: po.kind, id: format!("{k}:{},{},{},{}", a[0], a[1], b[0], b[1]), art: po.leaf.clone().or_else(|| po.sill.clone()) }
+                    crate::scene3d::Opening { seg: po.seg, kind: po.kind, id: format!("{k}:{},{},{},{}", a[0], a[1], b[0], b[1]), art: po.leaf.clone().or_else(|| po.sill.clone()), barred: po.bars && !export::portcullis(po.leaf.as_deref()) }
                 })
                 .collect();
             let gaps = map.portals.iter().filter(|q| q.kind == PortalKind::Opening).map(|q| (q.a, q.b)).collect();
@@ -1327,7 +1327,7 @@ impl App {
             walls.extend(facades(map, lay));
             let cover = covers.get(k).cloned().flatten().filter(|_| k > 0);
             let caps = roof_caps(map, &ground);
-            storeys.push(crate::scene3d::Storey { floor, walls, low: lay.low.clone(), openings, gaps, look: crate::scene3d::WallLook { width: style.width, strip, side, color }, ground, roofs: Vec::new(), cover, caps });
+            storeys.push(crate::scene3d::Storey { floor, walls, low: lay.low.clone(), bars: lay.bars.clone(), openings, gaps, look: crate::scene3d::WallLook { width: style.width, strip, side, color }, ground, roofs: Vec::new(), cover, caps });
         }
         (storeys, flights)
     }
