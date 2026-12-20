@@ -167,7 +167,7 @@ impl Gear {
         let crates = some("crate_plain", 2);
         let shelf = opt("shelf_bare");
         let rubble = some(if missing("rubble_heap") { "rubble" } else { "rubble_heap" }, 6);
-        let doors = [asset("door_wood"), kit.door.clone(), asset(or("portcullis", "door_metal"))];
+        let doors = [asset("door_wood"), kit.door.clone(), if missing("portcullis") { Palette::builtin_pick("door_bars") } else { asset("portcullis") }];
         Gear {
             base: Base { pillar, broken, brazier, candle, bones, skull, chest, chest_open, coins, crates, shelf, bedrolls, pickaxe, shovel, rubble, doors },
             sarcophagus,
@@ -892,7 +892,7 @@ fn treasure(s: &mut Stage, danger: i32) -> bool {
     s.ways();
     let h = s.deep();
     for (side, t) in [(1, h / 2.0), (3, h / 2.0), (1, h - 0.9), (3, h - 0.9)] {
-        if s.hug(&g.chest_open, "chest_open", side, t, 1.2, How::Solid) {
+        if hug_open(s, &g.chest_open, "chest_open", side, t, 1.2) {
             break;
         }
     }

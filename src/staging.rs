@@ -62,6 +62,8 @@ pub(super) trait Theme {
     const SPARE: Scene;
     /// Тайник бывает за тайной дверью.
     const HIDES: bool;
+    /// С какого числа комнат есть отдельный тайник: в маленьком подземелье место нужнее.
+    const HOARD_FROM: usize = 0;
 
     fn gear(kit: &Kit, tone: &str, rng: &mut Rng) -> Self::Gear;
     /// Сцена для роли, названной планом.
@@ -255,7 +257,7 @@ pub(super) fn draw(rng: &mut Rng, weights: &[f32]) -> Option<usize> {
 pub(super) fn settled<T: Theme>(p: &Plan, marks: &Marks, n: usize) -> Vec<Option<Scene>> {
     let mut fixed: Vec<Option<Scene>> = vec![None; n];
     fixed[0] = Some(Scene::Entrance);
-    for (at, scene) in [(marks.climax, Scene::Climax), (marks.exit, Scene::Exit), (marks.treasure, Scene::Treasure)] {
+    for (at, scene) in [(marks.climax, Scene::Climax), (marks.exit, Scene::Exit), (marks.treasure.filter(|_| n >= T::HOARD_FROM), Scene::Treasure)] {
         if let Some(i) = at {
             fixed[i] = Some(scene);
         }
@@ -292,7 +294,7 @@ pub(super) fn think<T: Theme>(p: &Plan, sites: &[Site], mut fixed: Vec<Option<Sc
     }
     // Запас добычи на обычные комнаты: подземелье не лавка.
     let budget = (n as f32 * 0.6).round() as i32;
-    // Пределы таблицы — на дюжину комнат; в большом подземелье их больше.
+    // Пределы таблицы — на четырнадцать комнат; в большом подземелье их больше.
     let most = |row: &Row| row.most * n.div_ceil(14);
     let mut best: Option<(f32, Idea)> = None;
     for k in 0..40 {
@@ -579,6 +581,34 @@ impl<'a, G: Things> Stage<'a, G> {
         true
     }
 
+    /// Поставить на пробу: `f` ответила «нет» — её вещи и отмеченные пути убираются.
+    pub(super) fn attempt(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        let (to, kept, missed, chest) = (self.mark(), self.kept.len(), self.missed, self.chest);
+        let goal = self.goal.clone();
+        if f(self) {
+            return true;
+        }
+        self.undo(to);
+        self.kept.truncate(kept);
+        self.goal = goal;
+        (self.missed, self.chest) = (missed, chest);
+        false
+    }
+
+    /// Вещь поверх другой, которая выступает за её край и потому тоже держит место: жаровня на
+    /// борту ямы. Встаёт, только если мимо остаётся путь.
+    pub(super) fn perch(&mut self, p: &Pick, slot: &str, uv: [f32; 2], scale: f32) -> bool {
+        let Some((_, b)) = self.seat(p, slot, uv, 0.0, scale) else { return false };
+        let shut = self.kept.iter().any(|&(x, y)| cross([x as f32, y as f32, x as f32 + 1.0, y as f32 + 1.0], b, 0.12));
+        !shut
+            && self.attempt(|s| {
+                s.put(p, slot, uv, 0.0, scale, How::Top) && {
+                    s.solids.push(b);
+                    s.ways()
+                }
+            })
+    }
+
     /// Спиной к стене `side` (0 — дальняя, 1 — правая, 2 — ближняя, 3 — левая) в `t` клетках
     /// от её начала; у кривой стены отступает внутрь.
     pub(super) fn hug(&mut self, p: &Pick, slot: &str, side: i32, t: f32, scale: f32, how: How) -> bool {
@@ -851,7 +881,7 @@ pub(super) fn descent<G: Things>(s: &mut Stage<G>, kit: &Kit, path: bool) -> Opt
 }
 
 /// Места у стен: сперва углы, потом вдоль.
-fn nooks<G: Things>(s: &Stage<G>) -> Vec<(i32, f32)> {
+pub(super) fn nooks<G: Things>(s: &Stage<G>) -> Vec<(i32, f32)> {
     let (w, h) = (s.along(), s.deep());
     let mut all = vec![(0, w - 0.9), (0, 0.9), (1, 0.9), (3, 0.9), (1, h - 0.9), (3, h - 0.9), (2, 0.9), (2, w - 0.9)];
     for side in [0, 1, 3, 2] {
@@ -878,18 +908,15 @@ pub(super) fn chest<G: Things>(s: &mut Stage<G>, open: bool, scale: f32) -> bool
 
 /// Вещь у стены, к которой от двери проходит фишка; путь этот остаётся свободным.
 pub(super) fn hug_open<G: Things>(s: &mut Stage<G>, p: &Pick, slot: &str, side: i32, t: f32, scale: f32) -> bool {
-    let (to, chest) = (s.mark(), s.chest);
-    if !s.hug(p, slot, side, t, scale, How::Solid) {
-        return false;
-    }
-    let b = s.solids[to[1]];
-    let near = |a: f32, b: f32| (a - 0.5).floor() as i32..(b + 0.5).ceil() as i32;
-    let front = near(b[0], b[2]).flat_map(|x| near(b[1], b[3]).map(move |y| (x, y))).filter(|&(x, y)| s.c.has(x, y)).collect();
-    let goal = std::mem::replace(&mut s.goal, front);
-    let ok = s.ways_past(to);
-    s.goal = goal;
-    s.chest = if ok { s.chest } else { chest };
-    ok
+    s.attempt(|s| {
+        let Some(&b) = s.hug(p, slot, side, t, scale, How::Solid).then(|| s.solids.last()).flatten() else { return false };
+        let near = |a: f32, b: f32| (a - 0.5).floor() as i32..(b + 0.5).ceil() as i32;
+        let front = near(b[0], b[2]).flat_map(|x| near(b[1], b[3]).map(move |y| (x, y))).filter(|&(x, y)| s.c.has(x, y)).collect();
+        let goal = std::mem::replace(&mut s.goal, front);
+        let ok = s.ways();
+        s.goal = goal;
+        ok
+    })
 }
 
 /// Пусто: мелочь вида у стен, пока комната не перестанет быть голой.
@@ -1130,6 +1157,16 @@ pub(super) fn tag(m: &mut Map, c: &Chamber, text: String, note: String) {
     let r = c.r;
     let room = [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32];
     let boxes: Vec<[f32; 4]> = m.props.iter().map(box_of).filter(|b| cross(*b, room, 0.0)).collect();
+    // Простенки и решётки внутри комнаты: поперёк них подпись не прочесть.
+    let bars: Vec<[f32; 4]> = m
+        .walls
+        .iter()
+        .flat_map(|w| {
+            let half = m.wall_look(w).width / 2.0;
+            w.segments().map(move |(a, b)| [a[0].min(b[0]) - half, a[1].min(b[1]) - half, a[0].max(b[0]) + half, a[1].max(b[1]) + half])
+        })
+        .filter(|b| cross(*b, room, 0.0))
+        .collect();
     // Углы холста крупных вещей: по ним «подпись на предмете» считает проверка карты.
     let angles: Vec<[f32; 2]> = m
         .props
@@ -1165,8 +1202,8 @@ pub(super) fn tag(m: &mut Map, c: &Chamber, text: String, note: String) {
                 let over: f32 = boxes.iter().map(|o| (b[2].min(o[2]) - b[0].max(o[0])).max(0.0) * (b[3].min(o[3]) - b[1].max(o[1])).max(0.0)).sum();
                 let out = (room[0] + 0.15 - b[0]).max(0.0) + (b[2] - room[2] + 0.15).max(0.0) + (room[1] + 0.15 - b[1]).max(0.0) + (b[3] - room[3] + 0.15).max(0.0);
                 // Мельче — только если крупной места нет.
-                let hits = angles.iter().filter(|a| a[0] > b[0] && a[0] < b[2] && a[1] > b[1] && a[1] < b[3]).count() as f32;
-                let cost = hits * 40.0 + over * 30.0 + out * 14.0 + (q[0] - mid[0]).hypot(q[1] - mid[1]) * 0.2 + (0.5 - size) * 20.0;
+                let hits = angles.iter().filter(|a| a[0] > b[0] && a[0] < b[2] && a[1] > b[1] && a[1] < b[3]).count() + bars.iter().filter(|w| cross(**w, b, 0.0)).count();
+                let cost = hits as f32 * 40.0 + over * 30.0 + out * 14.0 + (q[0] - mid[0]).hypot(q[1] - mid[1]) * 0.2 + (0.5 - size) * 20.0;
                 if best.as_ref().is_none_or(|b| cost < b.0 - 1e-4) {
                     name.pos = [q[0], q[1] - sh];
                     small.pos = [q[0], q[1] + nh];

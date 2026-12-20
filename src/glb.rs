@@ -286,8 +286,8 @@ mod tests {
     }
 
     fn sample() -> Scene3d {
-        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "wDoor".into(), art: None, barred: false };
-        let win = Opening { seg: ([0.5, 3.0], [1.5, 3.0]), kind: PortalKind::Window, id: "wWin".into(), art: None, barred: false };
+        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "wDoor".into(), art: None, caged: false, bars: false };
+        let win = Opening { seg: ([0.5, 3.0], [1.5, 3.0]), kind: PortalKind::Window, id: "wWin".into(), art: None, caged: false, bars: false };
         let st = Storey {
             floor: Some(Picture { key: "floor_1".into(), size: [4, 4], alpha: false }),
             walls: vec![vec![[0.0, 1.0], [2.0, 1.0]], vec![[3.0, 1.0], [4.0, 1.0]]],
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn a_leaf_turned_past_a_right_angle_is_written_so_its_euler_y_opens_it() {
         // Двойная дверь вдоль x: вторая створка смотрит назад (поворот 180°).
-        let door = Opening { seg: ([0.0, 1.0], [2.0, 1.0]), kind: PortalKind::DoubleDoor, id: "w3".into(), art: None, barred: false };
+        let door = Opening { seg: ([0.0, 1.0], [2.0, 1.0]), kind: PortalKind::DoubleDoor, id: "w3".into(), art: None, caged: false, bars: false };
         let st = Storey { openings: vec![door], walls: Vec::new(), ..sample_storey() };
         let s = build([4.0, 4.0], &[st]);
         let doc = json_of(&write(&s, &vec![(vec![0xFF, 0xD8, 0xFF], "image/jpeg"); s.pictures.len()], "test").unwrap());

@@ -374,6 +374,16 @@ pub fn is_bars(key: &str) -> bool {
     words.contains(&"bars") && ["cell", "jail", "prison"].iter().any(|w| words.contains(w)) || words.iter().any(|w| w.starts_with("решётк") || w.starts_with("решетк"))
 }
 
+/// Решётчатая дверь: своя встроенная (и перекрашенная) или «Дверь решётчатая …», `Door_Barred_…` по имени.
+pub fn is_bar_door(key: &str) -> bool {
+    let key = untint(key.strip_prefix(VARY).unwrap_or(key)).1;
+    if key.strip_prefix(BUILTIN) == Some("door_bars") {
+        return true;
+    }
+    let file = key.rsplit(['/', '\\', '|']).next().unwrap_or(key).to_lowercase();
+    file.split(|c: char| !c.is_alphanumeric()).any(|w| w == "barred" || w.starts_with("решётчат") || w.starts_with("решетчат"))
+}
+
 /// Стены из отдельных штук (брёвна частокола): картинка — ряд из стольких
 /// кругов, и программа расставляет их вдоль стены, а не тянет полосу.
 pub const STAMPED_WALLS: [(&str, u32); 1] = [("wall_palisade", 8)];
@@ -2063,6 +2073,8 @@ mod tests {
             assert!(is_bars(own), "{own}");
         }
         assert!(!is_bars("D:/мои/Решётка/walls/Камень.webp") && !is_bars("D:/мои/walls/Gold_Bars.webp"));
+        assert!(is_bar_door("builtin:door_bars") && is_bar_door("tint:c81e1e:builtin:door_bars") && is_bar_door("D:/мои/portals/Дверь решётчатая.webp"));
+        assert!(!is_bar_door("builtin:door_metal") && !is_bar_door("builtin:wall_bars"));
         assert!(!is_bars("builtin:wall_metal") && !is_bars("pack:fa.dungeondraft_pack|textures/walls/Wall_Metal_Gray_A.webp"));
         assert_eq!(kind_of("textures/paths/Cable_Paths/Cable_Metal_Brass_A_Path.webp", true), None);
         assert!(is_cliff("pack:fa.dungeondraft_pack|textures/paths/Cliff_Paths/Cliff_Ice_A1.webp"));

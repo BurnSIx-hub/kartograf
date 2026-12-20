@@ -212,6 +212,13 @@ pub struct WallStyle {
     pub width: f32,
 }
 
+impl WallStyle {
+    /// Решётка: держит шаг, а не взгляд.
+    pub fn is_bars(&self) -> bool {
+        matches!(&self.paint, Paint::Texture(k) if crate::library::is_bars(k))
+    }
+}
+
 impl Default for WallStyle {
     fn default() -> Self {
         Self { paint: Paint::Color([74, 64, 56]), width: 0.25 }
@@ -261,11 +268,6 @@ impl Wall {
     /// свет в VTT не держит.
     pub fn is_decor(&self) -> bool {
         matches!(&self.style, Some(WallStyle { paint: Paint::Texture(k), .. }) if crate::library::label(k).starts_with("Pipe_"))
-    }
-
-    /// Решётка: держит шаг, а не взгляд.
-    pub fn is_bars(&self) -> bool {
-        matches!(&self.style, Some(WallStyle { paint: Paint::Texture(k), .. }) if crate::library::is_bars(k))
     }
 
     /// Отрезки между вершинами, без изгиба.
@@ -2988,6 +2990,11 @@ impl Map {
         let id = self.look_id(&fresh);
         let old = std::mem::take(&mut self.edge_looks);
         self.edge_looks = edges.iter().map(|s| edge_key(s)).map(|k| (k, old.get(&k).copied().unwrap_or(id))).collect();
+    }
+
+    /// Вид нарисованной стены: свой или общий.
+    pub fn wall_look<'a>(&'a self, w: &'a Wall) -> &'a WallStyle {
+        w.style.as_ref().unwrap_or(&self.wall_style)
     }
 
     pub fn edge_look(&self, key: (i32, i32)) -> WallStyle {

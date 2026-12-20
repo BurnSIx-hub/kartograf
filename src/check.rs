@@ -242,6 +242,8 @@ const P_FLAT: &[&str] = &[
     "Chain_Metal", "Cable", "Sunken", "Paper", "Clothes_Line", "Hammock", "Tarp", "Awning", "Banner", "Flag", "Rigging", "Windsock", "Sail_", "Cliff_Entrance",
     "Cobweb", "Spider_Web", "Bedroll", "Pickaxe", "Shovel",
 ];
+/// Провал в полу: мимо него обходят.
+const PIT: &[&str] = &["Тень ямы"];
 /// Поставлено затем, чтобы загородить (кроме завала): ограда, ворота. В проходе — как стена.
 const P_BARRIER: &[&str] = &["Railing_", "Fence", "Gate", "Barricade", "Palisade", "Portcullis"];
 
@@ -1427,11 +1429,15 @@ fn passage(c: &mut Ctx) {
 /// Стоит на полу и выше щиколотки: мебель, ящики, станки, стулья. Мелочь на полу (слой 200) — нет.
 fn solid_obj(c: &Ctx, k: usize) -> bool {
     let o = c.o(k);
+    // Яма лежит слоем пола, но по ней не ходят.
+    if c.has(k, PIT) {
+        return true;
+    }
     if !(250 < o.layer && o.layer < 700) || o.canopy || c.bridge(k) || c.has(k, P_FLAT) || c.has(k, FACADE) {
         return false;
     }
     // Ворот над ямой держится на её краях: мимо не пройти из-за ямы, а не из-за него.
-    if c.has(k, &["Winch_Chain"]) && (0..c.inp.objs.len()).any(|j| c.has(j, &["Тень ямы"]) && dist([c.o(j).x, c.o(j).y], [o.x, o.y]) < c.o(j).w.min(c.o(j).h) / 2.0) {
+    if c.has(k, &["Winch_Chain"]) && (0..c.inp.objs.len()).any(|j| c.has(j, PIT) && dist([c.o(j).x, c.o(j).y], [o.x, o.y]) < c.o(j).w.min(c.o(j).h) / 2.0) {
         return false;
     }
     let (_, _, hw, hh, _, _) = p_rect(o);
@@ -1505,6 +1511,22 @@ fn obj_cells(p: &Pass, o: &Obj) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pit_is_in_the_way_though_it_lies_on_the_floor() {
+        // Комната 5×10, двери в торцах, между ними яма: во всю ширину и с обходом.
+        let wall = |a: P, b: P| (a, b);
+        let inp = |size: f64| Input {
+            width: 20.0,
+            height: 16.0,
+            objs: vec![Obj { layer: 100, ..obj(0, "Тень ямы", 7.5, 8.0, size, size, 0) }],
+            doors: [3.0, 13.0].into_iter().enumerate().map(|(index, y)| Door { index, a: [7.0, y], b: [8.0, y], window: false, opening: false, secret: false }).collect(),
+            room_walls: vec![wall([5.0, 3.0], [10.0, 3.0]), wall([10.0, 3.0], [10.0, 13.0]), wall([10.0, 13.0], [5.0, 13.0]), wall([5.0, 13.0], [5.0, 3.0])],
+            ..Default::default()
+        };
+        assert!(run(&inp(4.9)).iter().any(|i| i.kind == Kind::Pass), "яма от стены до стены — не преграда");
+        assert!(run(&inp(2.0)).is_empty(), "вокруг малой ямы проходят: {:?}", run(&inp(2.0)));
+    }
 
     #[test]
     fn objects_placed_by_the_game_are_not_my_mistakes() {

@@ -2139,7 +2139,23 @@ fn stairs_down(m: &mut Map, sp: &mut Spots, rng: &mut Rng, kit: &Kit, c: &Chambe
     if !placed && !by_side_pick(m, sp, rng, c.r, &p, slot, 0.7, false, &[0, 1, 2, 3]) {
         drop_pick(m, &p, [c.r.x as f32 + c.r.w as f32 / 2.0, c.r.y as f32 + c.r.h as f32 / 2.0], 0.0, 0.6);
     }
-    if !flight || m.props.len() != n0 + 1 {
+    if m.props.len() != n0 + 1 {
+        return;
+    }
+    if !flight {
+        // Место перед сходом — той же стороной к комнате, что и картинка.
+        let st = &m.props[n0];
+        let [l, t, r, b] = bounds(&p, slot, st.rot, st.scale);
+        let (sn, cs) = (st.rot - p.turn).to_radians().sin_cos();
+        let (pos, out, across) = (st.pos, [-sn, cs], [cs, sn]);
+        let reach = if sn.abs() > 0.5 { if out[0] > 0.0 { r } else { -l } } else if out[1] > 0.0 { b } else { -t };
+        let mid = [pos[0] + (l + r) / 2.0 * across[0].abs(), pos[1] + (t + b) / 2.0 * across[1].abs()];
+        for d in [0.5, 1.5] {
+            for o in [-0.45, 0.45] {
+                let q = [mid[0] + out[0] * (reach + d) + across[0] * o, mid[1] + out[1] * (reach + d) + across[1] * o];
+                sp.block(q[0].floor() as i32, q[1].floor() as i32, 1, 1);
+            }
+        }
         return;
     }
     let mut st = m.props.pop().unwrap_or_else(|| unreachable!());
@@ -2261,7 +2277,7 @@ mod tests {
         for (a, b) in map::cut_portals(&walls, &m.portals) {
             close([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], &|q| map::segment_distance(q, a, b) < BODY);
         }
-        let flat = ["rug", "coins", "bones", "candle", "chains", "rubble", "cobweb", "stairs", "shade", "pickaxe", "shovel", "skull", "circle", "blood"];
+        let flat = ["rug", "coins", "bones", "candle", "chains", "rubble", "cobweb", "stairs", "pickaxe", "shovel", "skull", "circle", "blood"];
         for p in m.props.iter().filter(|p| !flat.iter().any(|f| p.asset.contains(f))) {
             let o = staging::drawn(0, p);
             let [l, t, r, b] = o.vis.unwrap_or([-o.w / 2.0, -o.h / 2.0, o.w / 2.0, o.h / 2.0]).map(|v| v as f32);
@@ -2291,7 +2307,7 @@ mod tests {
     fn every_chest_can_be_reached_from_the_gate() {
         // Сиды, где стол, статуя или алтарь запирали сундук в углу, и ещё десяток подряд.
         let crypts = [85, 95, 120, 141, 144, 154, 191, 239].into_iter().chain(0..10).map(|k| (DungeonKind::Crypt, k));
-        let prisons = [119, 204].into_iter().chain(0..10).map(|k| (DungeonKind::Prison, k));
+        let prisons = [119, 204].into_iter().chain(0..24).map(|k| (DungeonKind::Prison, k));
         let (mut chests, mut bad) = (0, Vec::new());
         for (kind, k) in crypts.chain(prisons) {
             let size = [[50, 40], [60, 60], [40, 30], [80, 50]][k as usize % 4];

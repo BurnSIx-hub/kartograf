@@ -1292,7 +1292,7 @@ impl App {
                 .iter()
                 .map(|po| {
                     let (a, b) = (at(po.seg.0), at(po.seg.1));
-                    crate::scene3d::Opening { seg: po.seg, kind: po.kind, id: format!("{k}:{},{},{},{}", a[0], a[1], b[0], b[1]), art: po.leaf.clone().or_else(|| po.sill.clone()), barred: po.bars && !export::portcullis(po.leaf.as_deref()) }
+                    crate::scene3d::Opening { seg: po.seg, kind: po.kind, id: format!("{k}:{},{},{},{}", a[0], a[1], b[0], b[1]), art: po.leaf.clone().or_else(|| po.sill.clone()), caged: po.caged, bars: po.bars }
                 })
                 .collect();
             let gaps = map.portals.iter().filter(|q| q.kind == PortalKind::Opening).map(|q| (q.a, q.b)).collect();

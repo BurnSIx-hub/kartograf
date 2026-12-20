@@ -550,8 +550,11 @@ pub struct PortalOut {
     pub leaf: Option<String>,
     /// Рисунок окна на карте (подоконник): по нему вид окна в 3D.
     pub sill: Option<String>,
-    /// Из прутьев: опускная решётка или дверь в решётке. Закрытая держит шаг, а не взгляд.
+    /// Из прутьев: опускная решётка, решётчатая дверь или дверь в решётке. Закрытая держит шаг,
+    /// а не взгляд.
     pub bars: bool,
+    /// Стоит в решётке, а не в камне.
+    pub caged: bool,
 }
 
 /// Картинка створки, уже лежащая рядом со сценой: путь для Foundry и ширина в точках.
@@ -595,15 +598,19 @@ pub fn layout(map: &Map, room_edges: &[Segment]) -> Layout {
 /// картинки (`library::visible_box`, доли холста от середины). Без неё — 90 % ширины
 /// и 84 % длины холста, а у моста из кусков на стыках тогда проходила бы вода.
 pub fn layout_seen(map: &Map, room_edges: &[Segment], seen: &dyn Fn(&str) -> Option<[f32; 4]>) -> Layout {
-    let mut segs: Vec<Segment> = room_edges.to_vec();
+    // Край комнаты тоже бывает решёткой: вид у каждого свой.
+    let (mut bar_segs, mut segs): (Vec<Segment>, Vec<Segment>) = if map.wall_looks.iter().chain([&map.wall_style]).any(|l| l.is_bars()) {
+        room_edges.iter().partition(|s| map.edge_look(map::edge_key(s)).is_bars())
+    } else {
+        (Vec::new(), room_edges.to_vec())
+    };
     // Трубы по полу — рисунок, не стена.
     let mut low_segs: Vec<Segment> = Vec::new();
-    let mut bar_segs: Vec<Segment> = Vec::new();
     for w in map.walls.iter().filter(|w| !w.is_decor()) {
-        if w.is_bars() {
-            bar_segs.extend(w.segments());
-        } else if w.low {
+        if w.low {
             low_segs.extend(w.segments());
+        } else if map.wall_look(w).is_bars() {
+            bar_segs.extend(w.segments());
         } else {
             segs.extend(w.segments());
         }
@@ -632,7 +639,8 @@ pub fn layout_seen(map: &Map, room_edges: &[Segment], seen: &dyn Fn(&str) -> Opt
             kind: p.kind,
             leaf: p.kind.is_door().then(|| p.asset.clone().unwrap_or_else(|| crate::library::DEFAULT_DOOR.into())),
             sill: if p.kind == PortalKind::Window { p.asset.clone() } else { None },
-            bars: p.kind.is_door() && portcullis(p.asset.as_deref()) || in_bars(p),
+            bars: p.kind.is_door() && p.asset.as_deref().is_some_and(|k| portcullis(Some(k)) || crate::library::is_bar_door(k)) || in_bars(p),
+            caged: in_bars(p),
         })
         .collect();
     let lights = prop_lights(map);
@@ -2140,7 +2148,7 @@ fn level_docs(layout: &Layout, px: u32, leaves: &std::collections::HashMap<Strin
 }
 
 /// Створка — опускная решётка (`Portcullis_…` FA).
-pub fn portcullis(leaf: Option<&str>) -> bool {
+fn portcullis(leaf: Option<&str>) -> bool {
     leaf.is_some_and(|k| k.rsplit(['/', '|']).next().unwrap_or(k).to_lowercase().contains("portcullis"))
 }
 
@@ -3282,7 +3290,7 @@ mod tests {
 
     #[test]
     fn a_district_layout_keeps_only_what_is_inside() {
-        let door = |a: [f32; 2], b: [f32; 2]| PortalOut { seg: (a, b), kind: PortalKind::Door, leaf: None, sill: None, bars: false };
+        let door = |a: [f32; 2], b: [f32; 2]| PortalOut { seg: (a, b), kind: PortalKind::Door, leaf: None, sill: None, bars: false, caged: false };
         let mut lay = Layout {
             tents: vec![([-2.0, 3.0], [2.0, 3.0])],
             // Через левый край, вдоль края, вне района и ломаная, дважды выходящая за верх.
@@ -3367,6 +3375,32 @@ mod tests {
     }
 
     #[test]
+    fn bars_with_the_look_of_the_whole_map_are_seen_through() {
+        // Стена, проведённая рукой, своего вида не хранит, а у края комнаты он записан отдельно.
+        let bars = map::WallStyle { paint: map::Paint::Texture("builtin:wall_bars".into()), width: 0.14 };
+        let mut m = Map::new(10, 8);
+        m.wall_style = bars.clone();
+        m.walls.push(map::Wall { points: vec![[1.0, 1.0], [5.0, 1.0]], closed: false, bends: Vec::new(), low: false, style: None });
+        let lay = layout(&m, &m.room_edges());
+        assert_eq!((lay.walls.len(), lay.bars.len()), (0, 1));
+        // Низкая так и остаётся низкой: поверх неё смотрят, а не сквозь.
+        m.walls[0].low = true;
+        let lay = layout(&m, &m.room_edges());
+        assert_eq!((lay.low.len(), lay.bars.len()), (1, 0));
+
+        let mut m = Map::new(10, 8);
+        m.paint_rect(Layer::Rooms, (1, 1), (4, 4), Some(0));
+        let edges = m.room_edges();
+        m.sync_edge_looks(&edges);
+        let front: Vec<Segment> = edges.iter().filter(|(a, b)| a[1] == 5.0 && b[1] == 5.0).copied().collect();
+        assert!(!front.is_empty());
+        m.set_edge_look(&front, &bars);
+        let lay = layout(&m, &edges);
+        assert!(lay.bars.iter().flatten().all(|q| q[1] == 5.0) && lay.bars.len() == 1, "{:?}", lay.bars);
+        assert!(!lay.walls.iter().any(|l| l.windows(2).any(|w| w[0][1] == 5.0 && w[1][1] == 5.0)), "под решёткой осталась глухая стена");
+    }
+
+    #[test]
     fn cell_bars_hold_the_step_but_not_the_eye() {
         let mut m = Map::new(10, 6);
         m.paint_rect(Layer::Rooms, (1, 1), (8, 4), Some(0));
@@ -3413,6 +3447,14 @@ mod tests {
         let doors: Vec<&Value> = scene["walls"].as_array().unwrap().iter().filter(|w| w["door"] == 1).collect();
         assert_eq!(doors.len(), 2);
         let (grate, plain) = (doors[0], doors[1]);
+        // Решётчатая дверь в каменной стене — тоже из прутьев, но на петлях.
+        m.portals[1].asset = Some("builtin:door_bars".into());
+        let lay = layout(&m, &m.room_edges());
+        assert!(lay.portals[1].bars && !lay.portals[1].caged);
+        let leaves = [("builtin:door_bars".to_owned(), LeafFile { src: "k/leaf.webp".into(), width: 512 })].into_iter().collect();
+        let again = foundry_scene(&m, "Решётка", "t.jpg", 100, &lay, &leaves);
+        let barred = again["walls"].as_array().unwrap().iter().filter(|w| w["door"] == 1).nth(1).unwrap();
+        assert_eq!((&barred["sight"], &barred["doorSound"], &barred["animation"]["type"]), (&json!(0), &json!("jail"), &json!("swing")));
         assert_eq!(grate["c"], json!([200, 100, 400, 100]));
         assert_eq!((&grate["sight"], &grate["light"], &grate["sound"]), (&json!(0), &json!(0), &json!(0)));
         assert!(grate.get("move").is_none(), "пройти сквозь закрытую нельзя");

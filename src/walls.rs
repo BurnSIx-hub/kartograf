@@ -206,9 +206,7 @@ pub(super) fn town_wall(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Str
     }
     // Снаружи решётка, изнутри створки ворот.
     let mut grille = portal([x0 as f32, gate.y as f32], [(x0 + PASS) as f32, gate.y as f32], PortalKind::DoubleDoor, false);
-    if !missing("door_bars") {
-        grille.asset = Some(asset("door_bars").key);
-    }
+    grille.asset = Some(asset("door_bars").key);
     m.portals.push(grille);
     m.portals.push(portal([x0 as f32, (gate.y + gate.h) as f32], [(x0 + PASS) as f32, (gate.y + gate.h) as f32], PortalKind::DoubleDoor, true));
     // Бойницы караулен — в наружной стене.
@@ -624,6 +622,20 @@ mod tests {
             assert_eq!(gates[0].center()[0], gates[1].center()[0], "{seed}");
             let lay = crate::export::layout(&m, &m.room_edges());
             assert!(!lay.low.is_empty(), "{seed}: низкие стены не дошли до выгрузки");
+            // Снаружи решётка — сквозь неё видно, внутренние створки глухие.
+            let bars: Vec<bool> = gates.iter().map(|g| lay.portals.iter().find(|p| p.seg == (g.a, g.b)).unwrap().bars).collect();
+            assert_eq!(bars, [true, false], "{seed}");
+            let leaves = gates.iter().filter_map(|g| g.asset.clone()).map(|k| (k, crate::export::LeafFile { src: "x.webp".into(), width: 256 })).collect();
+            let scene = crate::export::foundry_scene(&m, "Стена", "x.jpg", 100, &lay, &leaves);
+            let blind: Vec<bool> = gates
+                .iter()
+                .map(|g| {
+                    let c = serde_json::json!([g.a[0] * 100.0, g.a[1] * 100.0, g.b[0] * 100.0, g.b[1] * 100.0]).as_array().unwrap().iter().map(|v| v.as_f64()).collect::<Vec<_>>();
+                    let w = scene["walls"].as_array().unwrap().iter().find(|w| w["door"] == 1 && w["c"].as_array().unwrap().iter().map(|v| v.as_f64()).collect::<Vec<_>>() == c).expect("ворота в сцене");
+                    w["sight"] != 0
+                })
+                .collect();
+            assert_eq!(blind, [false, true], "{seed}");
         }
     }
 }

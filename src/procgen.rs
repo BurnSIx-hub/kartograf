@@ -117,8 +117,15 @@ fn wall(name: &str) -> WallStyle {
 /// Стена слота в тоне камня `tone` (слово имени файла), если такие есть.
 fn wall_toned(name: &str, tone: &str) -> WallStyle {
     let pick = asset_toned(name, tone);
-    // Скала FA толщиной в свою картинку (`size` — точки / 256), прочие свои — 0,35.
-    let width = library::builtin_wall_width(&pick.key).unwrap_or(if library::is_cliff(&pick.key) || library::is_bars(&pick.key) { pick.size[1] } else { 0.35 });
+    // Скала FA толщиной в свою картинку (`size` — точки / 256), прочие свои — 0,35. Решётка — тоже
+    // в свою, но не толще стены: картинка бывает и квадратной.
+    let width = library::builtin_wall_width(&pick.key).unwrap_or(if library::is_cliff(&pick.key) {
+        pick.size[1]
+    } else if library::is_bars(&pick.key) {
+        pick.size[1].min(0.35)
+    } else {
+        0.35
+    });
     WallStyle { paint: Paint::Texture(pick.key), width }
 }
 
@@ -142,6 +149,7 @@ fn cells_of(len: f32) -> i32 {
 }
 
 /// Занятые клетки: объекты не налезают друг на друга и не перекрывают проходы.
+#[derive(Clone)]
 struct Spots {
     w: i32,
     h: i32,

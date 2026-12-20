@@ -1874,7 +1874,7 @@ mod tests {
             low: Vec::new(),
             bars: Vec::new(),
             cliffs: Vec::new(),
-            portals: vec![PortalOut { seg: ([4.5, 6.0], [5.5, 6.0]), kind: PortalKind::Door, leaf: None, sill: None, bars: false }],
+            portals: vec![PortalOut { seg: ([4.5, 6.0], [5.5, 6.0]), kind: PortalKind::Door, leaf: None, sill: None, bars: false, caged: false }],
             lights: vec![Light { at: [5.0, 4.0], bright: 2.0, dim: 4.0, color: "#ffffff".into(), animation: String::new(), look: (0.5, 1, 0.0, 0.0), tempo: (5, 5) }],
             zones: Vec::new(),
             passages: Vec::new(),

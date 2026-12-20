@@ -186,7 +186,9 @@ pub struct Opening {
     /// Рисунок двери на карте: по нему вид створки в 3D ([`crate::doors3d::look_of`]).
     pub art: Option<String>,
     /// Стоит в решётке, а не в камне: над ней прутья.
-    pub barred: bool,
+    pub caged: bool,
+    /// Сама створка из прутьев.
+    pub bars: bool,
 }
 
 /// Верх тела: ровный или плоскостью под уклон (пандус).
@@ -643,19 +645,19 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
             let foot = |p: [f32; 2]| y0 + base(p);
             // Над дверью — перемычка, в решётке — те же прутья.
             match o.kind {
-                PortalKind::Door | PortalKind::DoubleDoor if o.barred => grate(&mut irons, (a, b), y0 + DOOR, y1, tiling, &base),
+                PortalKind::Door | PortalKind::DoubleDoor if o.caged => grate(&mut irons, (a, b), y0 + DOOR, y1, tiling, &base),
                 PortalKind::Door | PortalKind::DoubleDoor => extrude(&mut walls, &fine(&[a, b]), half, y0 + DOOR, top, tiling, &base),
                 _ => {}
             }
             match o.kind {
                 PortalKind::Door => {
-                    let look = Some(crate::doors3d::look_of(o.art.as_deref()));
+                    let look = if o.bars { Leaf::Bars } else { Leaf::Art(crate::doors3d::look_of(o.art.as_deref())) };
                     let node = leaf(&mut s, format!("door_{}_{}", k + 1, i + 1), k, (a, b), SINGLE, foot(a), DOOR, (wood, look), Door { id: o.id.clone(), swing: SWING });
                     s.nodes.push(node);
                 }
                 PortalKind::DoubleDoor => {
                     let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-                    let look = Some(crate::doors3d::look_of(o.art.as_deref()));
+                    let look = if o.bars { Leaf::Bars } else { Leaf::Art(crate::doors3d::look_of(o.art.as_deref())) };
                     let node = leaf(&mut s, format!("door_{}_{}a", k + 1, i + 1), k, (a, mid), LEFT, foot(a), DOOR, (wood, look), Door { id: format!("{}_a", o.id), swing: SWING });
                     s.nodes.push(node);
                     let node = leaf(&mut s, format!("door_{}_{}b", k + 1, i + 1), k, (b, mid), RIGHT, foot(b), DOOR, (wood, look), Door { id: format!("{}_b", o.id), swing: -SWING });
@@ -663,7 +665,7 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
                 }
                 // Тайный ход снаружи неотличим от стены: створка во всю высоту, из стены.
                 PortalKind::Secret => {
-                    let node = leaf(&mut s, format!("secret_{}_{}", k + 1, i + 1), k, (a, b), SINGLE, foot(a), STOREY, (side_mat, None), Door { id: o.id.clone(), swing: SWING });
+                    let node = leaf(&mut s, format!("secret_{}_{}", k + 1, i + 1), k, (a, b), SINGLE, foot(a), STOREY, (side_mat, Leaf::Plank), Door { id: o.id.clone(), swing: SWING });
                     s.nodes.push(node);
                 }
                 PortalKind::Window => {
@@ -979,22 +981,45 @@ pub(crate) fn tri(m: &mut Mesh, p: [[f32; 3]; 3], n: [f32; 3], uv: [[f32; 2]; 3]
     }
 }
 
+/// Из чего створка.
+#[derive(Clone, Copy)]
+enum Leaf {
+    /// Доска из материала узла: тайный ход.
+    Plank,
+    /// Прутья в раме: камера, опускная решётка.
+    Bars,
+    /// Модель по рисунку двери.
+    Art(crate::doors3d::DoorLook),
+}
+
 /// Створка от петли `hinge` до `to` высотой `tall` на земле `y0`, висящая по `hang`: узел с
 /// началом на петле, сетка вдоль его оси x — так её поворачивают вокруг петли. Модель двери
-/// ([`crate::doors3d`]) по виду `look`, растянутая по проёму; без вида (тайный ход) или без модели —
-/// доска толщиной [`LEAF`] материалом `mat` (она с обеих сторон одинакова).
+/// ([`crate::doors3d`]) по виду `look`, растянутая по проёму, или прутья; тайный ход и дверь без
+/// модели — доска толщиной [`LEAF`] материалом `mat` (она с обеих сторон одинакова).
 #[allow(clippy::too_many_arguments)]
-fn leaf(s: &mut Scene3d, name: String, storey: usize, (hinge, to): Segment, hang: Hang, y0: f32, tall: f32, (mat, look): (usize, Option<crate::doors3d::DoorLook>), door: Door) -> Node {
+fn leaf(s: &mut Scene3d, name: String, storey: usize, (hinge, to): Segment, hang: Hang, y0: f32, tall: f32, (mat, look): (usize, Leaf), door: Door) -> Node {
     let (dx, dz) = (to[0] - hinge[0], to[1] - hinge[1]);
     let len = dx.hypot(dz).max(0.01);
-    if let Some(p) = look.and_then(|l| crate::doors3d::leaf_part(l, len, tall, hang.free, hang.mirror)) {
+    if let Leaf::Art(l) = look
+        && let Some(p) = crate::doors3d::leaf_part(l, len, tall, hang.free, hang.mirror)
+    {
         let material = baked(s, p.pictures, p.material, false);
         return Node { name, part: Part::Door, storey, at: [hinge[0], y0, hinge[1]], yaw: (-dz).atan2(dx), prims: vec![(material, p.mesh)], door: Some(door) };
     }
     let mut m = Shell::default();
     let tiling = Tiling { top: 1.0, side_u: 1.0, side_v: 1.0 };
     // Чуть короче проёма и ниже притолоки: не трётся о косяк, когда поворачивается.
-    extrude(&mut m, &[[0.02, 0.0], [len - hang.free, 0.0]], LEAF / 2.0, 0.0, (tall - 0.02).into(), tiling, &|_| 0.0);
+    let (x0, x1, top) = (0.02, len - hang.free, tall - 0.02);
+    let mat = if let Leaf::Bars = look {
+        grate(&mut m, ([x0, 0.0], [x1, 0.0]), 0.0, top, tiling, &|_| 0.0);
+        for x in [x0, x1 - STILE] {
+            extrude(&mut m, &[[x, 0.0], [x + STILE, 0.0]], STILE / 2.0, 0.0, top.into(), tiling, &|_| 0.0);
+        }
+        s.material(Material { look: Look::Color(IRON), alpha: Alpha::Opaque, two_sided: false, repeat: true, opacity: 1.0, maps: None })
+    } else {
+        extrude(&mut m, &[[x0, 0.0], [x1, 0.0]], LEAF / 2.0, 0.0, top.into(), tiling, &|_| 0.0);
+        mat
+    };
     Node { name, part: Part::Door, storey, at: [hinge[0], y0, hinge[1]], yaw: (-dz).atan2(dx), prims: vec![(mat, m.into_one())], door: Some(door) }
 }
 
@@ -1141,6 +1166,9 @@ fn extrude(m: &mut Shell, line: &[[f32; 2]], half: f32, y0: f32, top: WallTop, t
     }
 }
 
+/// Толщина стойки решётчатой створки.
+const STILE: f32 = 0.07;
+
 /// Решётка на отрезке: прутья через четверть клетки от `y0` до `y1`, снизу и сверху поперечины.
 fn grate(m: &mut Shell, (a, b): Segment, y0: f32, y1: f32, t: Tiling, base: &dyn Fn([f32; 2]) -> f32) {
     const ROD: f32 = 0.028;
@@ -1216,7 +1244,7 @@ mod tests {
 
     #[test]
     fn bars_are_rods_with_gaps_and_the_cell_door_has_no_stone_above() {
-        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w9".into(), art: None, barred: true };
+        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w9".into(), art: None, caged: true, bars: true };
         let with = |o: Opening| build([4.0, 4.0], &[Storey { bars: vec![vec![[0.0, 1.0], [2.0, 1.0]], vec![[3.0, 1.0], [4.0, 1.0]]], ..storey(Vec::new(), vec![o]) }]);
         let s = with(door.clone());
         assert!(!s.nodes.iter().any(|n| n.name == "walls_1"), "над дверью камеры — каменная перемычка");
@@ -1230,10 +1258,21 @@ mod tests {
             lo < x && hi > x && y0 < STOREY / 2.0 && y1 > STOREY / 2.0
         });
         assert!(solid(0.125) && !solid(0.25) && solid(0.375));
+        // Сама створка — тоже прутья: в просвете между ними пусто.
+        let leaf = &s.nodes.iter().find(|n| n.part == Part::Door).expect("створка").prims[0].1;
+        let closed = |x: f32| leaf.idx.chunks(3).any(|f| {
+            let xs = f.iter().map(|&i| leaf.v[i as usize].p[0]);
+            let ys = f.iter().map(|&i| leaf.v[i as usize].p[1]);
+            let (lo, hi) = (xs.clone().fold(f32::MAX, f32::min), xs.fold(f32::MIN, f32::max));
+            let (y0, y1) = (ys.clone().fold(f32::MAX, f32::min), ys.fold(f32::MIN, f32::max));
+            lo < x && hi > x && y0 < DOOR / 2.0 && y1 > DOOR / 2.0
+        });
+        assert!(closed(0.05) && !closed(0.26) && !closed(0.5) && !closed(0.74), "створка камеры глухая");
+        assert!(faces_follow_normals(leaf));
         // Двойная дверь в решётке — так же, а дверь в камне рядом с решёткой — под перемычкой.
         let stone = |o: Opening| with(o).nodes.iter().any(|n| n.name == "walls_1");
         assert!(!stone(Opening { kind: PortalKind::DoubleDoor, ..door.clone() }), "над двойной дверью в решётке — камень");
-        assert!(stone(Opening { barred: false, ..door }), "над дверью в камне нет перемычки");
+        assert!(stone(Opening { caged: false, ..door }), "над дверью в камне нет перемычки");
     }
 
     #[test]
@@ -1259,7 +1298,7 @@ mod tests {
 
     #[test]
     fn a_door_gets_a_lintel_and_a_leaf_on_its_hinge() {
-        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w7".into(), art: None, barred: false };
+        let door = Opening { seg: ([2.0, 1.0], [3.0, 1.0]), kind: PortalKind::Door, id: "w7".into(), art: None, caged: false, bars: false };
         let s = build([4.0, 4.0], &[storey(vec![vec![[0.0, 1.0], [2.0, 1.0]], vec![[3.0, 1.0], [4.0, 1.0]]], vec![door])]);
         let leaf = s.nodes.iter().find(|n| n.part == Part::Door).unwrap();
         assert_eq!(leaf.at, [2.0, 0.0, 1.0]);
@@ -1281,7 +1320,7 @@ mod tests {
 
     #[test]
     fn a_leaf_along_the_map_y_axis_turns_to_face_it() {
-        let door = Opening { seg: ([1.0, 1.0], [1.0, 2.0]), kind: PortalKind::Door, id: "w1".into(), art: None, barred: false };
+        let door = Opening { seg: ([1.0, 1.0], [1.0, 2.0]), kind: PortalKind::Door, id: "w1".into(), art: None, caged: false, bars: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![door])]);
         let leaf = s.nodes.iter().find(|n| n.part == Part::Door).unwrap();
         // Створка от петли (1, 1) вниз по карте до (1, 2): после поворота узла она там и лежит.
@@ -1293,7 +1332,7 @@ mod tests {
 
     #[test]
     fn a_double_door_swings_both_leaves_the_same_way() {
-        let door = Opening { seg: ([0.0, 1.0], [2.0, 1.0]), kind: PortalKind::DoubleDoor, id: "w3".into(), art: None, barred: false };
+        let door = Opening { seg: ([0.0, 1.0], [2.0, 1.0]), kind: PortalKind::DoubleDoor, id: "w3".into(), art: None, caged: false, bars: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![door])]);
         let leaves: Vec<&Node> = s.nodes.iter().filter(|n| n.part == Part::Door).collect();
         assert_eq!(leaves.len(), 2);
@@ -1320,7 +1359,7 @@ mod tests {
 
     #[test]
     fn a_window_has_a_sill_a_lintel_and_glass_between() {
-        let win = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w2".into(), art: None, barred: false };
+        let win = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w2".into(), art: None, caged: false, bars: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![win])]);
         let glass = s.nodes.iter().find(|n| n.part == Part::Glass && s.materials[n.prims[0].0].alpha == Alpha::Blend).unwrap();
         assert!(glass.prims[0].1.v.iter().all(|v| (SILL - 1e-5..=DOOR + 1e-5).contains(&v.p[1]) && (v.p[2] - 1.0).abs() < 1e-5 && (1.0 - 1e-5..=2.0 + 1e-5).contains(&v.p[0])), "стекло во весь проём посередине стены");
@@ -1336,7 +1375,7 @@ mod tests {
 
         // Малое окно FA — посередине проёма, по бокам до верха проёма — стена.
         let art = "pack:FA|textures/portals/Windows/Window_Sills/Window_Sill_Small_Stone_Slate_A1_1x1.webp";
-        let small = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w3".into(), art: Some(art.into()), barred: false };
+        let small = Opening { seg: ([1.0, 1.0], [2.0, 1.0]), kind: PortalKind::Window, id: "w3".into(), art: Some(art.into()), caged: false, bars: false };
         let s = build([4.0, 4.0], &[storey(Vec::new(), vec![small])]);
         let frame = s.nodes.iter().find(|n| n.part == Part::Glass && s.materials[n.prims[0].0].alpha == Alpha::Opaque).unwrap();
         let (x0, x1) = frame.prims[0].1.v.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v.p[0]), h.max(v.p[0])));

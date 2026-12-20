@@ -48,6 +48,10 @@ fn order(scenes: &[Scene], sites: &[Site]) -> f32 {
     let blocks = count(|s| matches!(s, Scene::Cells | Scene::Pen | Scene::Escape));
     let mut x = -3.0 * (n / 4).max(1).saturating_sub(blocks) as f32;
     let lack = |from: usize, f: fn(Scene) -> bool, cost: f32| if n >= from && count(f) == 0 { -cost } else { 0.0 };
+    // Темница без узников — не темница, даже маленькая.
+    if blocks == 0 && count(|s| s == Scene::Hole) == 0 {
+        x -= 6.0;
+    }
     x += lack(3, watch, 4.0) + lack(7, |s| s == Scene::Warden, 2.0) + lack(8, |s| s == Scene::Torture, 1.5);
     for (i, s) in scenes.iter().enumerate() {
         x += match s {
@@ -186,7 +190,7 @@ impl Gear {
             if v.is_empty() { vec![asset(spare)] } else { v }
         };
         let brazier = if missing("brazier_lit") { kit.brazier.clone() } else { asset_toned("brazier_lit", "orange") };
-        let doors = [asset("door_wood"), kit.door.clone(), asset(or("portcullis", "door_metal"))];
+        let doors = [asset("door_wood"), kit.door.clone(), if missing("portcullis") { Palette::builtin_pick("door_bars") } else { asset("portcullis") }];
         Gear {
             base: Base {
                 pillar: kit.pillar.clone(),
@@ -331,6 +335,8 @@ struct Cell {
     deep: i32,
     /// Дверь у дальнего по стене конца, а не у ближнего.
     flip: bool,
+    /// Отступ от стены: у камер его нет, а клетка стоит посреди зала.
+    off: i32,
 }
 
 impl Cell {
@@ -340,12 +346,25 @@ impl Cell {
 
     /// Точка сцены: `x` — от дверного края, `y` — от стены.
     fn uv(&self, s: &Stage, x: f32, y: f32) -> [f32; 2] {
-        on(s, self.side, if self.flip { self.b as f32 - x } else { self.a as f32 + x }, y)
+        on(s, self.side, if self.flip { self.b as f32 - x } else { self.a as f32 + x }, self.off as f32 + y)
     }
 
-    /// Где от дверного края начинается дверь: у края, у широкой общей камеры — посередине.
+    /// Где от дверного края начинается дверь: у края, у широкой общей камеры и у клетки —
+    /// посередине.
     fn gate(&self) -> f32 {
-        if self.b - self.a > 3 { ((self.b - self.a) / 2) as f32 } else { 0.0 }
+        if self.b - self.a > 3 || self.off > 0 { ((self.b - self.a) / 2) as f32 } else { 0.0 }
+    }
+
+    /// Решётчатая дверь.
+    fn hang(&self, s: &mut Stage) {
+        let [a, b] = [self.gate(), self.gate() + 1.0].map(|x| {
+            let uv = self.uv(s, x, self.deep as f32);
+            s.at(uv[0], uv[1])
+        });
+        let mut door = portal(a, b, PortalKind::Door, false);
+        door.frame = None;
+        door.asset = Some(s.g.leaf.clone());
+        s.m.portals.push(door);
     }
 
     /// Вещь в камере, повёрнутая на `tilt` от стены. У самой двери не встаёт ничего.
@@ -384,19 +403,12 @@ fn row_of(s: &mut Stage, side: i32, deep: i32, run: (i32, i32), wide: &[i32], fl
     let mut cells = Vec::new();
     let mut a = run.0;
     for &w in wide {
-        let cell = Cell { side, a, b: a + w, deep, flip };
+        let cell = Cell { side, a, b: a + w, deep, flip, off: 0 };
         a += w;
         if a < run.1 {
             partition(s, side, [a, 0], [a, deep], None);
         }
-        let ends = [cell.gate(), cell.gate() + 1.0].map(|x| {
-            let uv = cell.uv(s, x, deep as f32);
-            s.at(uv[0], uv[1])
-        });
-        let mut door = portal(ends[0], ends[1], PortalKind::Door, false);
-        door.frame = None;
-        door.asset = Some(g.leaf.clone());
-        s.m.portals.push(door);
+        cell.hang(s);
         cells.push(cell);
     }
     cells
@@ -761,10 +773,24 @@ fn pen(s: &mut Stage) -> bool {
         }
     }
     let Some((_, side, deep, run)) = best else { return cages(s) };
-    let g = s.g;
     let flip = s.rng.chance(0.5);
-    let len = run.1 - run.0;
-    let c = row_of(s, side, deep, run, &[len], flip)[0];
+    let c = row_of(s, side, deep, run, &[run.1 - run.0], flip)[0];
+    bunks(s, &c);
+    close(s, side, deep, run);
+    s.ways();
+    let front = (side + 2) % 4;
+    let (wall, across) = reach(s, front);
+    if across - deep >= 3 {
+        let _ = [0.5, 0.3, 0.7].into_iter().any(|k| post(s, front, wall as f32 * k));
+    }
+    torches(s, &[side], 2);
+    true
+}
+
+/// Ряд постелей на всю камеру: одна пустует, а на другой, бывает, уже не проснутся.
+fn bunks(s: &mut Stage, c: &Cell) {
+    let g = s.g;
+    let (len, deep) = (c.b - c.a, c.deep);
     let n = ((len as f32 - 0.5) / 1.2).floor() as i32;
     let pitch = (len as f32 - 0.5) / n as f32;
     let gone = s.rng.int(0, n - 1);
@@ -775,25 +801,19 @@ fn pen(s: &mut Stage) -> bool {
         if k == dead && let Some(p) = s.any(&g.dead) {
             c.put(s, &p, "skeleton", [x, 1.1], tilt, 1.0, How::Solid);
         } else if k == gone && n > 2 {
-            irons(s, &c, x);
+            // Кандалы вбивают в камень, а не в прутья.
+            if c.off == 0 {
+                irons(s, c, x);
+            }
         } else if let Some(p) = s.any(&g.cots) {
             c.put(s, &p, "cell_cot", [x, 0.28 + half(&p, "cell_cot", 1.0)[1]], tilt, 1.0, How::Solid);
         }
     }
-    pail(s, &c, 0.55, deep as f32 - 0.6);
-    pail(s, &c, len as f32 - 0.55, deep as f32 - 0.55);
+    pail(s, c, 0.55, deep as f32 - 0.6);
+    pail(s, c, len as f32 - 0.55, deep as f32 - 0.55);
     if let Some(p) = s.any(&g.hay) {
         c.put(s, &p, "hay_pile", [len as f32 - 1.9, deep as f32 - 0.8], 90.0, 0.7, How::Small);
     }
-    close(s, side, deep, run);
-    s.ways();
-    let front = (side + 2) % 4;
-    let (wall, across) = reach(s, front);
-    if across - deep >= 3 {
-        let _ = [0.5, 0.3, 0.7].into_iter().any(|k| post(s, front, wall as f32 * k));
-    }
-    torches(s, &[side], 2);
-    true
 }
 
 /// Клетка, а в ней — кости или солома.
@@ -819,9 +839,61 @@ fn cage(s: &mut Stage, uv: [f32; 2], size: usize, turn: f32) -> bool {
     false
 }
 
+/// Клетка посреди круглого зала из тех же прутьев, что у камер, дверью к входу; по стенам —
+/// огонь и кандалы.
+fn coop(s: &mut Stage) -> bool {
+    let g = s.g;
+    let (w, h) = (s.along() as i32, s.deep() as i32);
+    let rect = |s: &Stage, c: &Cell| {
+        let [p, q] = [[c.a, c.off], [c.b, c.off + c.deep]].map(|q| s.at(q[0] as f32, q[1] as f32));
+        [p[0].min(q[0]), p[1].min(q[1]), p[0].max(q[0]), p[1].max(q[1])]
+    };
+    let sizes = [5, 4, 3].into_iter().filter(|n| *n == 3 || w.min(h) - n >= 6);
+    // В маленьком зале клетка отступает от середины, чтобы её обходили.
+    let spots = sizes.flat_map(|n| [(0, 0), (0, -1), (1, -1), (-1, -1), (1, 0), (-1, 0)].map(|(i, j)| Cell { side: 0, a: (w - n) / 2 + i, b: (w + n) / 2 + i, deep: n, flip: false, off: (h - n) / 2 + j }));
+    let Some((c, b)) = spots.filter(|c| c.a > 0 && c.off > 0).find_map(|c| {
+        let b = rect(s, &c);
+        let whole = (c.a..c.b).all(|t| (c.off..c.off + c.deep).all(|v| {
+            let (x, y) = tile(s, 0, t, v);
+            s.c.whole(x, y)
+        }));
+        // К двери клетки подходят: перед ней — клетка пола.
+        let (x, y) = tile(s, 0, c.a + c.gate() as i32, c.off + c.deep);
+        let ok = whole && s.c.whole(x, y) && s.clear(b) && s.attempt(|s| {
+            s.solids.push(b);
+            let goal = std::mem::replace(&mut s.goal, vec![(x, y)]);
+            let ok = s.ways();
+            s.goal = goal;
+            ok
+        });
+        ok.then_some((c, b))
+    }) else {
+        return false;
+    };
+    s.solids.pop();
+    s.kept.push(tile(s, 0, c.a + c.gate() as i32, c.off + c.deep));
+    let points = vec![[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
+    s.m.walls.push(Wall { points, closed: true, bends: Vec::new(), low: false, style: Some(g.bars.clone()) });
+    c.hang(s);
+    bunks(s, &c);
+    s.solids.push(b);
+    for k in 0..4 {
+        s.rim(&g.brazier, "brazier", 45.0 + k as f32 * 90.0, 0.0, 0.95, How::Solid);
+    }
+    if let Some(p) = &g.wall_irons {
+        for deg in [0.0, 22.0, -22.0, 90.0, -90.0] {
+            s.rim(p, "wall_irons", deg, 0.0, 1.1, How::Small);
+        }
+    }
+    true
+}
+
 /// Круглая комната: большая клетка посередине, малые — вдоль стены.
 fn cages(s: &mut Stage) -> bool {
     let g = s.g;
+    if g.cages.iter().all(Option::is_none) {
+        return coop(s);
+    }
     let (w, h) = (s.along(), s.deep());
     let mid = [w / 2.0, h / 2.0];
     let to = s.mark();
@@ -1286,20 +1358,17 @@ fn shaft(s: &mut Stage, mid: [f32; 2], k: f32) -> bool {
     true
 }
 
-/// Где и какой величины провал: посередине с обходом кругом, а в узком зале — в глубине, с
-/// краю от дверей.
-fn pit_at(s: &mut Stage, stairs: bool) -> Option<([f32; 2], f32)> {
+/// Где и какой величины бывает провал, от лучшего к худшему: посередине с обходом кругом, а в
+/// узком зале — в глубине, с краю от дверей.
+fn pits(s: &Stage, stairs: bool) -> Vec<([f32; 2], f32)> {
     let (w, h) = (s.along(), s.deep());
     let mid = [w / 2.0, h / 2.0];
     let mut tries: Vec<([f32; 2], f32)> = Vec::new();
     let k = ((w.min(h) - if stairs { 5.2 } else { 3.8 }) / 5.9).min(1.25);
-    if k >= 0.5 {
-        tries.push((mid, k));
-    }
-    // В круглом и гранёном зале клетки у стены срезаны: обход шире — провал поменьше.
-    if s.c.shape != Shape::Rect {
-        tries.extend([1.2, 2.4].map(|d| (mid, k - d / 5.9)).into_iter().filter(|t| t.1 >= 0.5));
-    }
+    // В круглом и гранёном зале клетки у стены срезаны: обход шире — провал поменьше. В прямом
+    // он мельчает, только если иначе к казне не подойти.
+    let steps: &[f32] = if s.c.shape == Shape::Rect { &[0.0, 0.8] } else { &[0.0, 1.2, 2.4] };
+    tries.extend(steps.iter().map(|d| (mid, k - d / 5.9)).filter(|t| t.1 >= 0.5));
     for free in [2.6, 3.4] {
         let k = ((w.min(h) - free) / 5.9).min(1.0);
         // Сколько провал может отступить от середины вдоль длинной стороны.
@@ -1310,43 +1379,105 @@ fn pit_at(s: &mut Stage, stairs: bool) -> Option<([f32; 2], f32)> {
             }
         }
     }
-    tries.into_iter().find(|&(at, k)| {
-        let to = s.mark();
-        if !shaft(s, at, k) {
-            return false;
-        }
-        // Мимо провала должны пройти от двери к двери.
-        s.ways_past(to)
-    })
+    tries
+}
+
+/// Провал с огнём на борту: середина и радиус на карте, рамки жаровен.
+struct Pit {
+    at: [f32; 2],
+    r: f32,
+    fires: Vec<[f32; 4]>,
+}
+
+impl Pit {
+    /// Между вещью с рамкой `b` и провалом с его огнём проходит фишка.
+    fn passes(&self, b: &[f32; 4]) -> bool {
+        const ROOM: f32 = 0.85;
+        let gap = |a: &[f32; 4], b: &[f32; 4]| (a[0] - b[2]).max(b[0] - a[2]).max(0.0).hypot((a[1] - b[3]).max(b[1] - a[3]).max(0.0));
+        let mid = [self.at[0], self.at[1], self.at[0], self.at[1]];
+        gap(b, &mid) >= self.r + ROOM && self.fires.iter().all(|f| gap(b, f) >= ROOM)
+    }
+
+    /// Поставить вещь так, чтобы кругом ямы оставался проход.
+    fn beside(&self, s: &mut Stage, f: impl FnOnce(&mut Stage) -> bool) -> bool {
+        s.attempt(|s| {
+            let from = s.solids.len();
+            f(s) && s.solids[from..].iter().all(|b| self.passes(b))
+        })
+    }
+}
+
+/// Огонь у самого борта: не там, где он закрыл бы проход между ямой и поставленным с `from`.
+fn fires(s: &mut Stage, pit: &mut Pit, mid: [f32; 2], k: f32, from: usize) {
+    let g = s.g;
+    let till = s.solids.len();
+    for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        // Место провала и так занято: рамка у него — квадрат.
+        let q = 2.95 * k * 0.71 + 0.42;
+        s.attempt(|s| {
+            let n = s.solids.len();
+            s.perch(&g.brazier, "brazier", [mid[0] + a * q, mid[1] + b * q], if k < 0.7 { 0.85 } else { 1.05 }) && {
+                pit.fires.extend_from_slice(&s.solids[n..]);
+                let free = s.solids[from..till].iter().all(|b| pit.passes(b));
+                if !free {
+                    pit.fires.pop();
+                }
+                free
+            }
+        });
+    }
 }
 
 /// Яма: провал, вокруг него огонь, у стен клетки, у дальней — казна.
-fn climax(s: &mut Stage, stairs: bool) -> bool {
+fn climax(s: &mut Stage, kit: &Kit, stairs: bool) -> bool {
     let g = s.g;
     let (w, h) = (s.along(), s.deep());
-    let Some((mid, k)) = pit_at(s, stairs) else { return false };
-    for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        // Огонь у самого борта: место провала и так занято, рамка у него — квадрат.
-        let q = 2.95 * k * 0.71 + 0.42;
-        s.put(&g.brazier, "brazier", [mid[0] + a * q, mid[1] + b * q], 0.0, if k < 0.7 { 0.85 } else { 1.05 }, How::Top);
+    let all = pits(s, stairs);
+    let spots: Vec<(i32, f32)> = [(0, w / 2.0)].into_iter().chain(nooks(s)).collect();
+    let mut pit = None;
+    // Сперва — с огнём со всех сторон; тесно — огонь там, где его оставит казна.
+    for (first, &(mid, k)) in [true, false].into_iter().flat_map(|f| all.iter().map(move |t| (f, t))) {
+        let sp = s.sp.clone();
+        let ok = s.attempt(|s| {
+            if !shaft(s, mid, k) || !s.ways() {
+                return false;
+            }
+            let mut it = Pit { at: s.at(mid[0], mid[1]), r: 2.95 * k, fires: Vec::new() };
+            let from = s.solids.len();
+            if first {
+                fires(s, &mut it, mid, k, from);
+            }
+            // Лестница — раньше всего прочего: ей нужна стена и сход, казне хватит угла.
+            let ok = (!stairs || it.beside(s, |s| exit(s, kit, true)))
+                && spots.iter().any(|&(side, t)| it.beside(s, |s| hug_open(s, &g.chest, "chest", side, t, FURNITURE)));
+            if ok && !first {
+                fires(s, &mut it, mid, k, from);
+            }
+            pit = ok.then_some(it);
+            ok
+        });
+        if ok {
+            break;
+        }
+        s.sp = sp;
     }
-    let hoard = s.hug(&g.chest, "chest", 0, w / 2.0, FURNITURE, How::Solid) || chest(s, false, FURNITURE);
+    let Some(pit) = pit else { return false };
     for t in [w / 2.0 - 1.9, w / 2.0 + 1.9] {
-        arms(s, 0, t);
+        pit.beside(s, |s| arms(s, 0, t));
     }
     // Клетки — по углам, в прямоугольном зале ещё и вдоль боковых стен.
     let mut n = 0;
     for (u, v) in [(1.05, h - 1.05), (w - 1.05, h - 1.05), (1.05, 1.05), (w - 1.05, 1.05), (1.05, h / 2.0), (w - 1.05, h / 2.0)] {
         if n < 4 {
-            n += i32::from(cage(s, [u, v], 0, 0.0));
+            n += i32::from(pit.beside(s, |s| cage(s, [u, v], 0, 0.0)));
         }
     }
     if let Some(p) = &g.wall_irons {
         for (side, t) in [(1, h * 0.35), (3, h * 0.35), (1, h * 0.65), (3, h * 0.65)] {
-            s.hug(p, "wall_irons", side, t, 1.15, How::Solid);
+            pit.beside(s, |s| s.hug(p, "wall_irons", side, t, 1.15, How::Solid));
         }
     }
-    hoard
+    true
 }
 
 /// Зал тесен и для малого провала: большая клетка вместо него.
@@ -1647,6 +1778,7 @@ impl Theme for Prison {
     const NAMES: [&'static str; 4] = ["Вход", "Яма", "Изъятое", "Спуск"];
     const SPARE: Scene = Scene::Store;
     const HIDES: bool = false;
+    const HOARD_FROM: usize = 6;
 
     fn gear(kit: &Kit, tone: &str, _rng: &mut Rng) -> Gear {
         Gear::new(kit, tone)
@@ -1708,7 +1840,7 @@ impl Theme for Prison {
                 gate.is_some_and(|d| entrance(s, d))
             }
             Scene::Climax => {
-                if climax(s, job.stairs) && (!job.stairs || exit(s, kit, true)) {
+                if climax(s, kit, job.stairs) {
                     true
                 } else {
                     s.anew();
@@ -1820,21 +1952,74 @@ mod tests {
 
     #[test]
     fn every_prison_has_cells_with_barred_doors() {
+        let mut round = 0;
         for k in 0..30 {
             let p = plan(&format!("решётка {k}"), 8 + k % 6);
             let m = built(&p);
             let lay = rooms_of(&p);
             let jails: Vec<&Chamber> = lay.rooms.iter().filter(|c| m.labels.iter().any(|l| within(c, l.pos) && ["Камеры", "Камеры с подкопом", "Общая камера"].iter().any(|n| l.text.ends_with(n)))).collect();
             assert!(!jails.is_empty(), "решётка {k}: камер нет");
-            // В круглой общей камере вместо решётки — клетки.
-            for c in jails.into_iter().filter(|c| c.shape == Shape::Rect) {
+            // Клетки среди встроенных картинок нет: в круглом зале она из тех же прутьев.
+            for c in jails {
                 let r = c.r;
+                round += i32::from(c.shape == Shape::Round);
                 let inside = |w: &&Wall| w.points.iter().all(|q| q[0] >= r.x as f32 && q[1] >= r.y as f32 && q[0] <= (r.x + r.w) as f32 && q[1] <= (r.y + r.h) as f32);
-                assert!(m.walls.iter().filter(inside).any(|w| w.is_bars()), "решётка {k}: камеры без решётки");
+                assert!(m.walls.iter().filter(inside).any(|w| m.wall_look(w).is_bars()), "решётка {k}: камеры без решётки");
                 let gates = m.portals.iter().filter(|q| q.kind == PortalKind::Door && within(c, [(q.a[0] + q.b[0]) / 2.0, (q.a[1] + q.b[1]) / 2.0])).count();
                 assert!(gates > 0, "решётка {k}: в камеру не войти");
             }
         }
+        assert!(round > 0, "ни одной круглой камеры не встретилось");
+    }
+
+    #[test]
+    fn a_square_picture_of_bars_does_not_make_a_wall_four_cells_thick() {
+        use crate::library::{Asset, Kind as Sort};
+        for (name, size, width) in [("Решётка.webp", [1024, 1024], 0.35), ("Cell_Bars.webp", [1024, 72], 72.0 / 256.0), ("Cell_Bars.webp", [1024, 20], 0.25)] {
+            let own = Asset::new(format!("D:/мои/walls/{name}"), &format!("walls/{name}"), Sort::Wall);
+            let mut p = plan("своя решётка", 8);
+            p.assets = crate::plan::Assets::Library;
+            let mut m = Map::new(50, 40);
+            let pal = Palette::from_sorted(std::rc::Rc::new(crate::palette::Sorted::new(&[own])), Box::new(move |_| Some(size)));
+            crate::procgen::build(&mut m, &p, 0, pal).unwrap();
+            let got: Vec<f32> = m.walls.iter().map(|w| m.wall_look(w)).filter(|l| l.is_bars()).map(|l| l.width).collect();
+            assert!(!got.is_empty() && got.iter().all(|w| (w - width).abs() < 1e-4), "{name} {size:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn small_prisons_hold_someone_too() {
+        let (mut all, mut empty) = (0, Vec::new());
+        for k in 0..60 {
+            let p = plan(&format!("мало комнат {k}"), 4 + k % 3);
+            let m = built(&p);
+            if rooms_of(&p).rooms.len() < 4 {
+                continue;
+            }
+            all += 1;
+            if ["Камеры", "Камеры с подкопом", "Общая камера", "Карцер"].iter().all(|n| named(&m, n) == 0) {
+                empty.push(k);
+            }
+        }
+        // Бывает, что свободная комната для камер мала.
+        assert!(all > 40 && empty.len() * 10 <= all, "из {all} темниц без узников {empty:?}");
+    }
+
+    #[test]
+    fn labels_do_not_lie_across_the_bars() {
+        let mut crossed = Vec::new();
+        for k in 0..40 {
+            let m = built(&plan(&format!("подпись {k}"), 5 + k % 10));
+            for l in &m.labels {
+                let [w, h] = l.half_extent();
+                let (a, b) = ([l.pos[0] - w, l.pos[1] - h], [l.pos[0] + w, l.pos[1] + h]);
+                let over = |(p, q): Segment| p[0].min(q[0]) < b[0] && p[0].max(q[0]) > a[0] && p[1].min(q[1]) < b[1] && p[1].max(q[1]) > a[1];
+                if m.walls.iter().flat_map(|w| w.segments()).any(over) {
+                    crossed.push(format!("подпись {k}: {}", l.text));
+                }
+            }
+        }
+        assert!(crossed.is_empty(), "{crossed:#?}");
     }
 
     #[test]
