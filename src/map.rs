@@ -989,7 +989,10 @@ pub fn glow_by_name(key: &str) -> Option<Glow> {
     } else if has(&["fireplace", "hearth", "камин", "очаг"]) || pair("fire", "place") || pair("forge", "lit") {
         Some(Glow::Fireplace)
     } else if has(&["brazier", "torch", "torches", "sconce", "жаровня", "факел"]) {
-        Some(Glow::Brazier)
+        // У FA они тоже парами: `Brazier_A_1x1` — холодные дрова, `Brazier_Orange_A_Lit_1x1` — огонь,
+        // `…_Embers_…` — угли. Имя FA узнаётся по размеру в конце: у чужих паков пары нет.
+        let fa_pair = key.starts_with("pack:") && words.last().is_some_and(|w| w.split_once('x').is_some_and(|(a, b)| a.parse::<u8>().is_ok() && b.parse::<u8>().is_ok()));
+        (!fa_pair || has(&["lit"]) || words.iter().any(|w| w.starts_with("ember"))).then_some(Glow::Brazier)
     } else if has(&["candle", "candles", "candlestick", "candelabra", "chandelier", "свеча", "свечи", "люстра"]) {
         Some(Glow::Candle)
     } else if has(&["alarm", "siren", "тревога", "сирена"]) {
@@ -3586,6 +3589,9 @@ mod tests {
         assert_eq!(fa("Brazier_Small_Metal_Gray_Fallen_A1_Empty_1x2"), None);
         assert_eq!(fa("Sconce_A_Empty_1x1"), None);
         assert_eq!(fa("Brazier_A_Lit_1x1"), Some(Glow::Brazier));
+        // Без `Lit` — холодные дрова и незажжённый факел; угли светят. В чужом паке пары нет.
+        assert_eq!([fa("Brazier_A_1x1"), fa("Sconce_A_1x1"), fa("Torch_Hand_Wood_Ashen_A_1x1"), fa("Wall_Torch_A_01_1x1")], [None; 4]);
+        assert_eq!([fa("Brazier_Orange_A_Embers_1x1"), fa("Sconce_Orange_A_Lit_1x1"), fa("iron_brazier_2"), fa("torch-wall")], [Some(Glow::Brazier); 4]);
         assert_eq!(fa("Campfire_A_Unlit_1x1"), None);
         // Свой костёр без пары горит, как раньше.
         assert_eq!(prop("C:\\assets\\objects\\Campfire_Big_A_2x2.webp").light(), Some(Glow::Campfire));

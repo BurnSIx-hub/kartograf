@@ -305,8 +305,8 @@ const OBJECTS: &[Slot] = &[
     ("pillar_broken", &[&["pillar", "broken"]], &[]),
     // Горящий: у FA без `Lit` — дрова или зола (см. `map::glow_by_name`).
     ("campfire", &[&["campfire", "lit"], &["bonfire"], &["костёр"], &["костер"]], &["cold", "ash", "spit"]),
-    // Волшебная «повелевающая элементалями» и упавшие — не для обстановки.
-    ("brazier", &[&["brazier"], &["жаровня"]], &["commanding", "elementals", "fallen"]),
+    // Горящая — см. [`PREFER`]. Волшебная «повелевающая элементалями», пыточная и упавшие — не для обстановки.
+    ("brazier", &[&["brazier"], &["жаровня"]], &["commanding", "elementals", "fallen", "torment"]),
     ("weapon_rack", &[&["weapon", "rack"], &["sword", "rack"], &["стойка", "мечами"]], &["spear", "axe", "mace", "bow"]),
     ("weapon_rack_spears", &[&["spear", "rack"], &["spears", "rack"], &["копьями"]], &[]),
     ("weapon_rack_axes", &[&["axe", "rack"], &["axes", "rack"], &["топорами"]], &[]),
@@ -697,7 +697,8 @@ fn fits_size(slot: &str, name: &str) -> bool {
 /// Из найденного под слот брать только с этим словом, если такие есть: у FA
 /// `Single_Bed_*` — голый матрас под одеяло, застеленные — `Arranged_Bed_*`.
 /// Окна FA: в деревянной стене — деревянный подоконник, в каменной — каменный.
-const PREFER: &[(&str, &str)] = &[("bed", "arranged"), ("bed_double", "arranged"), ("window_wood", "wood"), ("window_stone", "stone"), ("stair_step", "wide")];
+/// Жаровня FA без `Lit` — холодные дрова (`map::glow_by_name`); из горящих — обычный огонь, не колдовской.
+const PREFER: &[(&str, &str)] = &[("brazier", "lit"), ("brazier", "orange"), ("bed", "arranged"), ("bed_double", "arranged"), ("window_wood", "wood"), ("window_stone", "stone"), ("stair_step", "wide")];
 
 /// Близкие слоты: чем заменить, когда своего под слот нет.
 const NEAR: &[(&str, &str)] = &[
@@ -1313,6 +1314,17 @@ mod tests {
         assert_eq!((fire.key.as_str(), fire.turn), (assets[4].key.as_str(), 90.0));
         // Малые подоконники FA стоят торчком и бывают без прозрачности.
         assert_eq!(p.pick("window_stone").key, assets[7].key);
+    }
+
+    #[test]
+    fn brazier_in_a_room_is_lit() {
+        let names = ["Brazier_A_1x1", "Brazier_Blue_A_Lit_1x1", "Brazier_Orange_A_Embers_1x1", "Brazier_Orange_A_Lit_1x1", "Brazier_B_Empty_1x1"];
+        let all: Vec<Asset> = names.iter().map(|n| asset(&format!("Braziers/{n}.webp"), Kind::Object)).collect();
+        let p = Palette::from_library(&all, Box::new(|_| None));
+        assert!((0..20).all(|_| p.pick("brazier").key == all[3].key));
+        // Горящей в библиотеке нет — берётся какая есть.
+        let p = Palette::from_library(&all[..1], Box::new(|_| None));
+        assert_eq!(p.pick("brazier").key, all[0].key);
     }
 
     #[test]

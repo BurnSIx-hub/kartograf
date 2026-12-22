@@ -50,6 +50,9 @@ pub struct Skeleton {
 
 const EPS: f64 = 1e-7;
 const NONE: usize = usize::MAX;
+/// Ребро короче этого, в клетках, — точка: рёбра одной вершины сходятся не разом, а
+/// с ошибкой округления, и между ними остаётся крошка без направления.
+const ARC_MIN: f32 = 1e-3;
 
 fn sub(a: P, b: P) -> P {
     [a[0] - b[0], a[1] - b[1]]
@@ -529,7 +532,7 @@ pub fn skeleton(rings: &[Vec<Side>]) -> Option<Skeleton> {
     let f32p = |p: P| [p[0] as f32, p[1] as f32];
     Some(Skeleton {
         faces: f.faces.iter().map(|(side, q)| Face { side: *side, poly: q.iter().map(|&p| f32p(p)).collect() }).collect(),
-        arcs: f.arcs.iter().map(|&(a, b, valley, sides)| Arc { a: f32p(a), b: f32p(b), valley, sides }).collect(),
+        arcs: f.arcs.iter().map(|&(a, b, valley, sides)| Arc { a: f32p(a), b: f32p(b), valley, sides }).filter(|a| (a.a[0] - a.b[0]).hypot(a.a[1] - a.b[1]) >= ARC_MIN).collect(),
     })
 }
 
@@ -655,5 +658,29 @@ mod tests {
         assert!((sk.faces.iter().map(area).sum::<f32>() - 48.0).abs() < 1e-2);
         assert!(sk.faces.iter().all(|f| f.side != 3), "к стыку ската нет");
         assert_eq!(at(&sk, &sides, [6.0, 5.5]), Some((2, 0.5)));
+    }
+
+    /// Восьмигранный шатёр апсиды: все восемь рёбер сходятся в вершине разом. Где бы
+    /// он ни стоял, граней восемь, а рёбер-точек не остаётся: у такого «ребра» нет
+    /// направления, вся грань оказывалась на его оси и красилась сплошной коньковой
+    /// доской вместо черепицы.
+    #[test]
+    fn octagon_has_eight_faces_and_no_point_ridges() {
+        let mut bad = Vec::new();
+        for r2 in 4..=16 {
+            for x in 0..40 {
+                for y in [0, 7, 13, 21, 38] {
+                    let side = r2 as f32 / 2.0;
+                    let r = crate::map::Roof::new([x as f32, y as f32], [x as f32 + side, y as f32 + side], crate::map::RoofShape::Tent, "x".into());
+                    let sk = skeleton(&[sides_of(&r.outline(), 1.0)]).unwrap_or_default();
+                    let seen: std::collections::HashSet<usize> = sk.faces.iter().map(|f| f.side).collect();
+                    let points = sk.arcs.iter().filter(|a| (a.a[0] - a.b[0]).hypot(a.a[1] - a.b[1]) < ARC_MIN).count();
+                    if seen.len() != 8 || points > 0 {
+                        bad.push((side, x, y, seen.len(), points));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} из {}: {:?}", bad.len(), 13 * 40 * 5, &bad[..bad.len().min(8)]);
     }
 }

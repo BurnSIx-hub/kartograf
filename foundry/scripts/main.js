@@ -274,6 +274,18 @@ async function credits(doc) {
   if (!doc.journal) await doc.update({ journal: entry.id });
 }
 
+// Край карты в 3D Canvas: из-за ямы выгрузка ставит «без земли» (`none`). Ямы не стало — запрет
+// уходит вместе с ней, а свой выбор Мастера у карты, где яма уже была, остаётся.
+export function mapEdge(scene, mine) {
+  const CANVAS3D = "levels-3d-preview";
+  const was = mine.flags?.[CANVAS3D]?.mapEdge;
+  if (!mine.flags?.[MODULE_ID]?.pit) return;
+  const edge = was !== "none" ? was : scene.flags[MODULE_ID]?.pit ? "none" : undefined;
+  if (!scene.flags[CANVAS3D]) return;
+  if (edge === undefined) delete scene.flags[CANVAS3D].mapEdge;
+  else scene.flags[CANVAS3D].mapEdge = edge;
+}
+
 // Как «Import Data» у сцены (ClientDocument#importFromJSON), но своё остаётся:
 // то, что на сцене поставлено, её настройки и флаги других модулей. Ядро при
 // импорте само бережёт id, папку, права, сортировку и «активна».
@@ -290,6 +302,7 @@ async function refresh(old, scene) {
   const own = { ...(was.source ? { source: was.source } : {}), ...(was.origin ? { origin: was.origin } : {}), ...(scene.flags?.[MODULE_ID] ?? {}) };
   scene.flags = foundry.utils.mergeObject(mine.flags ?? {}, scene.flags ?? {}, { inplace: false });
   scene.flags[MODULE_ID] = own;
+  mapEdge(scene, mine);
   const doc = await Scene.implementation.fromImport(scene);
   const data = game.scenes.fromCompendium(doc, { clearSort: false });
   for (const k of Scene.implementation.metadata.preserveOnImport) delete data[k];
@@ -1273,6 +1286,11 @@ function stairsScene(scene) {
   return !!scene?.regions?.some((r) => r.getFlag(MODULE_ID, "stairs"));
 }
 
+/** Фишка на марше: в его области, то есть и в проёме над ним. */
+function onStairs(doc) {
+  return [...(doc.regions ?? [])].some((r) => r.getFlag(MODULE_ID, "stairs"));
+}
+
 /** Уровень, на полу которого стоит высота `elevation`: самый высокий с низом не выше её. */
 function levelAt(scene, elevation) {
   let best = null;
@@ -1289,7 +1307,7 @@ function groundUnder(doc) {
   const L = game.Levels3DPreview;
   const c = doc.getCenterPoint?.(doc._source) ?? doc.object?.center;
   if (!L?.interactionManager || !c) return null;
-  const hit = L.interactionManager.computeSightCollision({ x: c.x, y: c.y, z: doc.elevation + 1 }, { x: c.x, y: c.y, z: -100000 }, "move");
+  const hit = L.interactionManager.computeSightCollision({ x: c.x, y: c.y, z: doc._source.elevation + 1 }, { x: c.x, y: c.y, z: -100000 }, "move");
   if (!hit) return null;
   const d = canvas.scene.dimensions;
   return Math.round(((hit.y * L.factor) / (d.size / d.distance)) * 100) / 100;
@@ -1327,7 +1345,7 @@ function quietStairs() {
     // Как ядро: шаг — на паузу, иначе он, доигрывая, вернёт фишку на её уровень.
     doc.pauseMovement?.();
     const ground = groundUnder(doc);
-    await toLevel(doc, lower, ground !== null && ground < bottom ? ground : doc.elevation);
+    await toLevel(doc, lower, ground !== null && ground < bottom ? ground : doc._source.elevation);
   };
   wrapped.kartografStairs = true;
   cls.events[IN] = wrapped;
@@ -1340,16 +1358,147 @@ function followStairs(doc, movement, operation, user) {
   const scene = doc.parent;
   if (!stairsScene(scene)) return;
   // На самом марше (в проёме над ним) — ещё не наверху: сверху сюда входят, спускаясь.
-  if ([...(doc.regions ?? [])].some((r) => r.getFlag(MODULE_ID, "stairs"))) return;
-  const to = levelAt(scene, doc.elevation);
+  if (onStairs(doc)) return;
+  // Высота — конечная: `doc.elevation` ещё едет вслед за шагом, и этаж менялся бы на шаг позже.
+  const feet = doc._source.elevation;
+  const to = levelAt(scene, feet);
   const here = scene.levels.get(doc._source.level);
   if (!to || !here || to.elevation.bottom <= here.elevation.bottom) return;
-  toLevel(doc, to, doc.elevation).catch((err) => console.warn(`${MODULE_ID} | уровень по маршу`, err));
+  toLevel(doc, to, feet).catch((err) => console.warn(`${MODULE_ID} | уровень по маршу`, err));
 }
 
-Hooks.once("init", quietStairs);
-Hooks.once("ready", quietStairs);
+/** dnd5e проверяет падение сразу после хода, а этаж меняется, когда шаг доиграл: сойдя с марша,
+ * фишка уже на высоте верхнего пола, но ещё на нижнем этаже — и над ней мелькало «Falling». В сценах
+ * с маршем такая проверка ждёт смены этажа. Сменился или фишка пошла дальше — новый ход проверят
+ * отдельно; нет — фишка и правда висит, система решает по тому же ходу. На самом марше ждать нечего. */
+function calmStairs() {
+  const proto = CONFIG.Token?.documentClass?.prototype;
+  const orig = proto?.updateFalling;
+  if (typeof orig !== "function" || orig.kartografStairs) return;
+  const wrapped = async function (movement) {
+    const scene = this.parent, from = this._source.level;
+    const here = scene?.levels?.get(from), to = stairsScene(scene) ? levelAt(scene, this._source.elevation) : null;
+    if (!here || !to || to.elevation.bottom <= here.elevation.bottom || onStairs(this)) return orig.call(this, movement);
+    const step = this.movement?.id;
+    await this.object?.movementAnimationPromise;
+    for (let i = 0; i < 20 && this._source.level === from; i++) await new Promise((done) => setTimeout(done, 50));
+    if (this._source.level === from && this.movement?.id === step) return orig.call(this, movement);
+  };
+  wrapped.kartografStairs = true;
+  proto.updateFalling = wrapped;
+}
+
+for (const hook of ["init", "ready"]) {
+  Hooks.once(hook, quietStairs);
+  Hooks.once(hook, calmStairs);
+}
 Hooks.on("moveToken", followStairs);
+
+// --- Плоские вещи в 3D Canvas ----------------------------------------------------------------
+// Вещь без своей 3D-модели 3D Canvas кладёт картинкой ровно на высоту пола, а вещи друг на друге —
+// все на одну: пол и нижняя вещь просвечивают сквозь верхнюю клочьями. Высотой их не развести (в 2D
+// вещь выше нуля легла бы поверх фишек), поэтому порядок — сдвигом глубины: вещь ближе пола, а
+// лежащая на другой — ближе её. Вещь на дне ямы (метка `sunk` из выгрузки, футы) в 2D тоже на
+// нуле — ниже она пропала бы под картинкой этажа, — а в 3D ложится на дно.
+
+/** Порядок плоских вещей `items` ({elevation, sort, x, y, w, h} — середина и полурамка): слой 1 —
+ * на полу, у лежащей на другой той же высоты — на один выше. */
+export function flatLayers(items) {
+  const order = items.map((_, i) => i).sort((a, b) => items[a].sort - items[b].sort || a - b);
+  const layer = new Array(items.length).fill(1);
+  order.forEach((i, k) => {
+    const a = items[i];
+    for (let q = 0; q < k; q++) {
+      const j = order[q], b = items[j];
+      if (layer[j] < layer[i] || a.elevation !== b.elevation) continue;
+      if (Math.abs(a.x - b.x) < a.w + b.w && Math.abs(a.y - b.y) < a.h + b.h) layer[i] = Math.min(layer[j] + 1, FLAT_LAYERS);
+    }
+  });
+  return layer;
+}
+/** Больше слоёв в одной куче не бывает; без предела густые заросли вылезли бы сквозь стену. */
+const FLAT_LAYERS = 24;
+
+/** На сколько футов вещь ниже своей высоты: дно ямы. */
+const sunk = (t) => Number(t.tile.document.flags?.[MODULE_ID]?.sunk) || 0;
+
+/** Разложить плоские вещи сцены Картографа по слоям. `false` — часть тайлов ещё грузится. */
+function layFlat() {
+  const L = game.Levels3DPreview;
+  if (!walking3d() || !canvas.scene?.flags?.[MODULE_ID]) return true;
+  const all = Object.values(L.tiles ?? {});
+  // Материал карты PBR у нескольких тайлов общий — такие не трогаем.
+  const flat = all.filter((t) => t?.isPlane && !t._planePBR && t.mesh?.material);
+  const layers = flatLayers(flat.map((t) => {
+    const d = t.tile.document, a = (d.rotation * Math.PI) / 180;
+    const [c, s] = [Math.abs(Math.cos(a)), Math.abs(Math.sin(a))], [w, h] = [Math.abs(d.width) / 2, Math.abs(d.height) / 2];
+    return { elevation: d.elevation + sunk(t), sort: d.sort, x: t.center2d.x, y: t.center2d.y, w: w * c + h * s, h: w * s + h * c };
+  }));
+  const feet = canvas.dimensions.size / canvas.dimensions.distance / L.factor;
+  flat.forEach((t, i) => {
+    // Выделенный тайл 3D Canvas держит в своей повёрнутой группе: высота там другая. Опустим,
+    // когда выделение снимут.
+    if (t.mesh.parent === L.scene) t.mesh.position.y = t.center.y + sunk(t) * feet;
+    const m = t.mesh.material, units = -8 * layers[i];
+    if (m.polygonOffset && m.polygonOffsetUnits === units) return;
+    Object.assign(m, { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: units, needsUpdate: true });
+  });
+  return all.every((t) => t?._loaded);
+}
+
+let flatTimer = null;
+/** Тайлы 3D Canvas грузятся после хука — разложить, когда готовы, и ещё раз, пока что-то едет. */
+function layFlatSoon(tries = 40) {
+  if (!walking3d()) return;
+  clearTimeout(flatTimer);
+  flatTimer = setTimeout(() => { if (!layFlat() && tries > 0) layFlatSoon(tries - 1); }, 250);
+}
+Hooks.on("3DCanvasSceneReady", () => layFlatSoon());
+for (const hook of ["createTile", "updateTile", "deleteTile", "controlTile"]) Hooks.on(hook, () => layFlatSoon());
+
+// --- Низ сцены: яма и этажи под этажом --------------------------------------------------------
+// Самым низом 3D Canvas считает фон показанного этажа: кладёт на его высоту землю вокруг карты и не
+// пускает ниже фишку. Дно ямы (метка `pit` сцены из выгрузки, футы) ниже фона — фишка висела бы над
+// ямой, а в 2D фон закрыл бы стоящую на дне; поэтому у этажа с ямой фон опущен до дна. А под этажом,
+// сквозь который видны нижние, земля легла бы крышкой на них: её стелет `createTable`, и на это
+// время фон — на полу нижнего из видимых.
+
+/** Высота фона показанного этажа: его пол, у нижнего этажа с ямой — её дно. */
+function floorHeight() {
+  const base = canvas.level?.elevation?.base ?? 0;
+  const pit = Number(canvas.scene?.flags?.[MODULE_ID]?.pit) || 0;
+  return base === 0 ? Math.min(0, pit) : base;
+}
+
+function lowerFloor() {
+  const floor = canvas.primary?.background;
+  if (!floor || !canvas.scene?.flags?.[MODULE_ID]?.pit) return;
+  floor.elevation = floorHeight();
+  canvas.primary.sortDirty = true;
+}
+Hooks.on("canvasReady", lowerFloor);
+
+Hooks.once("3DCanvasReady", (L) => {
+  const lay = L?.createTable;
+  if (typeof lay !== "function") return;
+  // Землю могут застелить дважды подряд: высоту возвращает та постройка, что закончила последней.
+  let laying = 0;
+  L.createTable = async function (...args) {
+    const scene = canvas.scene, floor = canvas.primary?.background;
+    // Только сцена с моделью из выгрузки: без неё 3D Canvas нижних этажей и не рисует.
+    const ours = scene?.flags?.[MODULE_ID] && scene.flags["levels-3d-preview"]?.renderBackground === false;
+    const below = [...(canvas.level?.visibility?.levels ?? [])].map((id) => scene.levels.get(id)?.elevation?.base).filter(Number.isFinite);
+    if (!ours || !floor || !below.length) return lay.apply(this, args);
+    laying++;
+    floor.elevation = Math.min(floor.elevation, ...below);
+    try {
+      return await lay.apply(this, args);
+    } finally {
+      const now = canvas.primary?.background;
+      if (!--laying && now) now.elevation = floorHeight();
+    }
+  };
+});
 
 // --- Осмотр 🔥 Cinema в 3D Canvas -------------------------------------------------------------
 // 🔥 Cinema ловит мышь на 2D-холсте, а 3D Canvas его прячет и ловит мышь своим. Мост — на холсте

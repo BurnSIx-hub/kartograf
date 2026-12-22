@@ -204,7 +204,10 @@ impl App {
     /// Рисуют их фоновые потоки ([`RoofJob`]), кадр только забирает готовые: прежде
     /// крыши рисовались в кадре, и смена масштаба над городом давала кадры по
     /// 150–300 мс. Пока новая не готова, видна прежняя.
-    pub(super) fn draw_outline_roofs(&mut self, painter: &egui::Painter, canvas: Rect, view: Rect, alpha: f32, light: [f32; 2]) {
+    ///
+    /// Прямоугольные скатные, что рисуются картинкой, не рисует, а отдаёт по номеру: их
+    /// черёд — среди прочих прямоугольных ([`roofs::raster_groups`]).
+    pub(super) fn draw_outline_roofs(&mut self, painter: &egui::Painter, canvas: Rect, view: Rect, alpha: f32, light: [f32; 2]) -> std::collections::HashMap<usize, (egui::TextureId, Rect)> {
         use std::hash::{Hash, Hasher};
         // Готовые картинки — в кэш.
         let mut arrived = Vec::new();
@@ -228,8 +231,8 @@ impl App {
         let exact = self.export.is_some();
         let want = (self.cam.scale * self.canvas_ppp).max(1.0);
         let casters = roofs::Casters::new(&roofs, &self.map.props);
-        // Скатные прямоугольные крыши и группы врезки рисуются картинкой по граням —
-        // после остальных; сеткой остаются плоская и односкатная.
+        // Скатные прямоугольные крыши и группы врезки рисуются картинкой по граням;
+        // сеткой остаются плоская и односкатная.
         let rects = self.map.roofs.clone();
         let groups = roofs::raster_groups(&rects, &roofs);
         let snow = self.map.weather == "snow";
@@ -303,6 +306,7 @@ impl App {
         }
         // Группы врезки: одна отрисовка на группу, картинка — у каждой крыши своя.
         const GROUP: usize = 1 << 24;
+        let mut rect_pics = std::collections::HashMap::new();
         let map_size = [self.map.width as f32, self.map.height as f32];
         for group in &groups {
             let frame = |id: usize| if id < rects.len() { (rects[id].outline()[0], rects[id].outline()[2]) } else { roofs[id - rects.len()].bounds() };
@@ -373,7 +377,11 @@ impl App {
                 if let Some((handle, origin, size)) = shown.and_then(|k| self.outline_cache.get(&k)) {
                     let a = self.cam.to_screen(canvas, *origin);
                     let b = self.cam.to_screen(canvas, [origin[0] + size[0], origin[1] + size[1]]);
-                    painter.image(handle.id(), Rect::from_min_max(a, b), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_white_alpha((alpha * 255.0).round() as u8));
+                    if id < rects.len() {
+                        rect_pics.insert(id, (handle.id(), Rect::from_min_max(a, b)));
+                    } else {
+                        painter.image(handle.id(), Rect::from_min_max(a, b), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_white_alpha((alpha * 255.0).round() as u8));
+                    }
                 }
             }
         }
@@ -396,6 +404,7 @@ impl App {
         if pending {
             painter.ctx().request_repaint();
         }
+        rect_pics
     }
 
     pub(super) fn draw_roof(&mut self, painter: &egui::Painter, canvas: Rect, roof: &map::Roof, alpha: f32, light: [f32; 2]) {

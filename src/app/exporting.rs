@@ -233,8 +233,10 @@ impl App {
         let world = [e.origin[0] + tx as f32 / e.px as f32, e.origin[1] + ty as f32 / e.px as f32];
         self.cam.scale = scale;
         self.cam.pan = vec2(origin[0] / ppp - canvas.min.x - world[0] * scale, origin[1] / ppp - canvas.min.y - world[1] * scale);
-        e.settle += 1;
-        if e.settle >= 3 && idle {
+        // Подряд: миниатюра пола пришла — всё «загружено», а полную картинку закажет только
+        // рисование этого же кадра, и снимок вышел бы смазанным.
+        e.settle = if idle { e.settle + 1 } else { 0 };
+        if e.settle >= 3 {
             e.asked = true;
             e.shots_taken += 1;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
@@ -263,6 +265,10 @@ impl App {
         let keys = used.iter().map(String::as_str).chain(e.stumps.iter().map(String::as_str));
         (shotcache::program_stamp(), shotcache::assets_stamp(keys, &self.textures.sources)).hash(&mut h);
         (e.shot() as u8, e.pass(), e.void(), e.px, ppp.to_bits(), shotcache::CELL, e.canopies, &e.stumps, e.solid()).hash(&mut h);
+        // Проёмы в стенах над маршами режет этаж ниже — в отпечатке карты этого этажа их нет.
+        for gap in self.flight_exits().iter() {
+            (gap.a.map(f32::to_bits), gap.b.map(f32::to_bits)).hash(&mut h);
+        }
         // Стёкла подоконников и пни берутся из библиотеки: другая библиотека — другие.
         self.library.assets.len().hash(&mut h);
         for a in &self.library.assets {
@@ -658,20 +664,8 @@ impl App {
             let ground3d = (e.three_d && !chunk).then(|| crate::ground3d::ground(map, None, &|_| None, &|_| true).0);
             // Скат — через наружный край стен этажа.
             let wall = storey_style(map).width / 2.0;
-            for (ri, r) in map.roofs.iter().enumerate() {
-                let Some(pic) = pics.remove(&ri) else { continue };
-                let fixtures = r.fixtures();
-                let smoke = smoke_spots(&on_roof(map, |q| r.contains(q)), p);
-                roof_count += 1;
-                let file = e.dir.join(format!("{}_roof_{roof_count}.webp", stem(k)));
-                let mut tile = export::RoofTile { src: export::foundry_src(&file), rect: [(pic.origin[0] * p).round() as i64, (pic.origin[1] * p).round() as i64, (pic.size[0] as f32 * p / pic.ppc).round() as i64, (pic.size[1] as f32 * p / pic.ppc).round() as i64], rotation: 0.0, shelter: true, fade: true, leaves: false, low: false, wind: 1.0, rope: false, web: None, chest: None, living: None, scuppers: fixtures.iter().filter(|f| f.0.contains("Scupper")).map(|f| [f.1[0] * p, f.1[1] * p, f.2]).collect(), chimneys: smoke, surface: vec![(r.outline().iter().map(|v| [v[0] * p, v[1] * p]).collect(), false)], ..Default::default() };
-                if let Some(g) = &ground3d {
-                    let roof = crate::roof3d::rect(r, crate::scene3d::eave_over(g, &r.outline()), wall, roof_picture(&pic), pic.frame());
-                    roof_model(&mut tile, &roof, &pic.bytes, e.dir.join(format!("{}_roof_{roof_count}_3d.glb", stem(k))), &mut files)?;
-                }
-                files.push((file.clone(), pic.bytes));
-                tiles.push(tile);
-            }
+            // Порядок тайлов — порядок в редакторе: крыши по контуру, над ними прямоугольные
+            // по номеру. Башенка и плоская крыша на доме по контуру уходили под его кровлю.
             // Крыши по контуру (из OSM) — тоже по одной. Крышное над ними (свод ангара,
             // купол, шатёр) — в их картинке: отдельным тайлом оно висело бы над комнатой.
             for (idx, r) in map.outline_roofs.iter().enumerate() {
@@ -708,6 +702,20 @@ impl App {
                     surface: roofs::eaves(r).into_iter().map(|(ring, hole)| (ring.iter().map(|v| [v[0] * p, v[1] * p]).collect(), hole)).collect(),
                     ..Default::default()
                 });
+            }
+            for (ri, r) in map.roofs.iter().enumerate() {
+                let Some(pic) = pics.remove(&ri) else { continue };
+                let fixtures = r.fixtures();
+                let smoke = smoke_spots(&on_roof(map, |q| r.contains(q)), p);
+                roof_count += 1;
+                let file = e.dir.join(format!("{}_roof_{roof_count}.webp", stem(k)));
+                let mut tile = export::RoofTile { src: export::foundry_src(&file), rect: [(pic.origin[0] * p).round() as i64, (pic.origin[1] * p).round() as i64, (pic.size[0] as f32 * p / pic.ppc).round() as i64, (pic.size[1] as f32 * p / pic.ppc).round() as i64], rotation: 0.0, shelter: true, fade: true, leaves: false, low: false, wind: 1.0, rope: false, web: None, chest: None, living: None, scuppers: fixtures.iter().filter(|f| f.0.contains("Scupper")).map(|f| [f.1[0] * p, f.1[1] * p, f.2]).collect(), chimneys: smoke, surface: vec![(r.outline().iter().map(|v| [v[0] * p, v[1] * p]).collect(), false)], ..Default::default() };
+                if let Some(g) = &ground3d {
+                    let roof = crate::roof3d::rect(r, crate::scene3d::eave_over(g, &r.outline()), wall, roof_picture(&pic), pic.frame());
+                    roof_model(&mut tile, &roof, &pic.bytes, e.dir.join(format!("{}_roof_{roof_count}_3d.glb", stem(k))), &mut files)?;
+                }
+                files.push((file.clone(), pic.bytes));
+                tiles.push(tile);
             }
             laps.lap("roofs");
             // Кроны — один файл на вид дерева, выше токенов, как крыши.

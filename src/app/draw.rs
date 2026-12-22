@@ -22,6 +22,73 @@ pub(super) struct UnderCache {
 /// Стены комнат целыми ломаными (за вычетом проёмов) по виду стены, у каждой — рамка.
 pub(super) type WallLines = Vec<(map::WallStyle, Vec<(crate::grid::Rect, Vec<[f32; 2]>)>)>;
 
+/// Поставленная стена у стен комнат. `under` — её начало и конец, упёртые в стену комнаты
+/// (бортик лестницы, перегородка): такая уходит под стену, поверх она ложилась накладкой до
+/// наружной грани. `flip` — она продолжает стену комнаты, но кладкой в другую сторону.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct WallEnds {
+    under: [bool; 2],
+    flip: bool,
+}
+
+/// Смотрит ли верх картинки стены, идущей от `a` к `b`, наружу от комнаты. Не край комнаты — нет ответа.
+fn faces_out(a: [f32; 2], b: [f32; 2], rooms: &Mask) -> Option<bool> {
+    const OFF: f32 = 0.2;
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy).max(1e-6);
+    let (n, m) = ([-dy / len * OFF, dx / len * OFF], [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+    let floor = |s: f32| rooms.get(((m[0] + n[0] * s) * mask::RES as f32).floor() as isize, ((m[1] + n[1] * s) * mask::RES as f32).floor() as isize) >= 128;
+    match (floor(1.0), floor(-1.0)) {
+        (false, true) => Some(true),
+        (true, false) => Some(false),
+        _ => None,
+    }
+}
+
+/// Ломаная стены комнаты — верхом картинки наружу: у кладки с уступом или видимой гранью
+/// стороны разные, а направление кусков у маски случайное.
+fn face_out(line: &mut [[f32; 2]], rooms: &Mask) {
+    let long = |s: &&[[f32; 2]]| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]);
+    let side = line.windows(2).filter(|s| faces_out(s[0], s[1], rooms).is_some()).max_by(|x, y| long(x).total_cmp(&long(y))).and_then(|s| faces_out(s[0], s[1], rooms));
+    if side == Some(false) {
+        line.reverse();
+    }
+}
+
+/// Стена `w` у стен комнат `edges` (`grid` — сетка их рамок).
+fn wall_ends(w: &map::Wall, edges: &[Segment], grid: &crate::grid::Grid, rooms: &Mask) -> WallEnds {
+    let n = w.points.len();
+    if w.closed || n < 2 {
+        return WallEnds::default();
+    }
+    let mut out = WallEnds::default();
+    for (end, next) in [(0, 1), (n - 1, n - 2)] {
+        let (p, q) = (w.points[end], w.points[next]);
+        // Куда стена идёт сама: у начала — от конца внутрь, у конца — наоборот.
+        let dir = if end == 0 { [q[0] - p[0], q[1] - p[1]] } else { [p[0] - q[0], p[1] - q[1]] };
+        let (mut across, mut along) = (false, false);
+        for k in grid.near(crate::grid::grow([p[0], p[1], p[0], p[1]], 0.1)) {
+            let (a, b) = edges[k as usize];
+            if map::segment_distance(p, a, b) >= 0.06 {
+                continue;
+            }
+            let e = [b[0] - a[0], b[1] - a[1]];
+            // Упирается — подходит к краю под углом. Бортик, идущий вдоль стены, остаётся
+            // поверх, даже когда дотянут до угла и там касается стены поперёк.
+            if (dir[0] * e[1] - dir[1] * e[0]).abs() > 0.5 * dir[0].hypot(dir[1]) * e[0].hypot(e[1]) {
+                across = true;
+                continue;
+            }
+            if !along && !w.low && let Some(face) = faces_out(a, b, rooms) {
+                out.flip = face != (dir[0] * e[0] + dir[1] * e[1] > 0.0);
+            }
+            along = true;
+        }
+        out.under[usize::from(end != 0)] = across && !along;
+    }
+    out
+}
+
 impl App {
     /// Этажи ниже — под текущим, как в Foundry: сквозь пустоту верхнего этажа и дыры
     /// его пола (решётка люка, световой люк) видно, что внизу. Крыша этажа ниже,
@@ -99,13 +166,74 @@ impl App {
         true
     }
 
+    /// Выходы с лестниц этажа ниже в стенах рисуемого этажа: выгрузка в них стену размыкает
+    /// ([`super::exporting::open_flight_exits`]), и рисунок обязан — иначе фишка шла бы сквозь
+    /// нарисованный камень. Раз на правку.
+    pub(super) fn flight_exits(&mut self) -> std::rc::Rc<Vec<map::Portal>> {
+        let k = if self.under_level > 0 { self.under_level - 1 } else { self.level };
+        if let Some((rev, gaps)) = self.exits.get(&k)
+            && *rev == self.rev
+        {
+            return gaps.clone();
+        }
+        let below = k.checked_sub(1).and_then(|b| self.levels.get(b));
+        let flights = below.map(|m| map::passages(&m.props, &|p| crate::ground3d::flight_by_name(&p.asset))).unwrap_or_default();
+        let gaps = if flights.is_empty() {
+            Vec::new()
+        } else {
+            let mut segs = self.room_edges().to_vec();
+            segs.extend(self.map.walls.iter().filter(|w| !w.low).flat_map(|w| w.segments().collect::<Vec<_>>()));
+            let segs = map::cut_portals(&segs, &self.map.portals);
+            // Пол нужен у концов марша и чуть дальше ([`crate::ground3d::flight_exit`]).
+            let ends: Vec<([f32; 2], f32)> = flights.iter().map(|(p, _)| (p.pos, (p.size[0].hypot(p.size[1]) * p.scale) / 2.0 + 1.0)).collect();
+            let up = crate::scene3d::Cover::of_map(&self.map, &ends);
+            let gap = |(p, parts): &(Prop, Vec<usize>)| crate::ground3d::flight_exit(p, parts.len() > 1, &up, &segs);
+            flights.iter().filter_map(gap).map(|(a, b)| map::Portal { a, b, kind: PortalKind::Opening, asset: None, frame: None }).collect()
+        };
+        let gaps = std::rc::Rc::new(gaps);
+        self.exits.insert(k, (self.rev, gaps.clone()));
+        gaps
+    }
+
+    /// Как поставленные стены ложатся к стенам комнат ([`WallEnds`]) — раз на правку тех и других.
+    fn wall_ends(&mut self) -> std::rc::Rc<Vec<WallEnds>> {
+        use std::hash::{Hash, Hasher};
+        let k = if self.under_level > 0 { self.under_level - 1 } else { self.level };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.map.rooms.w, self.map.rooms.h, self.map.rooms.stamp()).hash(&mut h);
+        for w in &self.map.walls {
+            (w.closed, w.low, w.points.len()).hash(&mut h);
+            for p in &w.points {
+                p.map(f32::to_bits).hash(&mut h);
+            }
+        }
+        let key = h.finish();
+        if let Some((was, ends)) = self.wall_ends.get(&k)
+            && *was == key
+        {
+            return ends.clone();
+        }
+        let edges = if self.map.walls.is_empty() { Vec::new() } else { self.room_edges().to_vec() };
+        let grid = crate::grid::Grid::new(&edges.iter().map(|s| crate::grid::bounds(&[s.0, s.1])).collect::<Vec<_>>(), 8.0);
+        let ends = std::rc::Rc::new(self.map.walls.iter().map(|w| wall_ends(w, &edges, &grid, &self.map.rooms)).collect::<Vec<_>>());
+        self.wall_ends.insert(k, (key, ends.clone()));
+        ends
+    }
+
+    /// Стена для рисования — без проёмов карты и выходов с лестниц `exits`.
+    fn cut_drawn(&self, segs: &[Segment], exits: &[map::Portal], width: f32) -> Vec<Segment> {
+        let cut = map::cut_portals_wide(segs, &self.map.portals, width / 2.0);
+        if exits.is_empty() { cut } else { map::cut_portals_wide(&cut, exits, width / 2.0) }
+    }
+
     /// Стены комнат по всей карте целыми ломаными — раз на правку комнат, проёмов или
     /// вида стен, а не каждый кадр. Окно берёт из них свои по рамкам.
     fn full_wall_lines(&mut self) -> std::rc::Rc<WallLines> {
+        let exits = self.flight_exits();
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.map.rooms.w, self.map.rooms.h, self.map.rooms.stamp()).hash(&mut h);
-        for p in &self.map.portals {
+        for p in self.map.portals.iter().chain(exits.iter()) {
             (p.a.map(f32::to_bits), p.b.map(f32::to_bits), std::mem::discriminant(&p.kind)).hash(&mut h);
         }
         self.map.edge_looks.hash(&mut h);
@@ -133,8 +261,12 @@ impl App {
         let out: WallLines = looks
             .into_iter()
             .map(|(st, segs)| {
-                let cut = map::cut_portals_wide(&segs, &self.map.portals, st.width / 2.0);
-                let lines = mask::join(cut).into_iter().filter(|l| !l.is_empty()).map(|l| (crate::grid::bounds(&l), l)).collect();
+                let cut = self.cut_drawn(&segs, &exits, st.width);
+                let lines = mask::join(cut).into_iter().filter(|l| !l.is_empty()).map(|mut l| {
+                    face_out(&mut l, &self.map.rooms);
+                    (crate::grid::bounds(&l), l)
+                });
+                let lines = lines.collect();
                 (st, lines)
             })
             .collect();
@@ -332,6 +464,7 @@ impl App {
         // снимков) и толщину: на карте OSM 1000×1000 все стены города за кадр — 200 мс.
         let reach = (4.0 + 3.0 * (shadows.dist + shadows.blur)).min(32.0) + style.width.max(1.0);
         let near_view = |b: crate::grid::Rect| b[2] >= view.min.x - reach && b[0] <= view.max.x + reach && b[3] >= view.min.y - reach && b[1] <= view.max.y + reach;
+        let exits = self.flight_exits();
         let room_edges: Vec<Segment> = self.room_edges().iter().copied().filter(|s| near_view(crate::grid::bounds(&[s.0, s.1]))).collect();
         let wall_seen: Vec<bool> = self.map.walls.iter().map(|w| {
             let pts: Vec<[f32; 2]> = w.segments().flat_map(|s| [s.0, s.1]).collect();
@@ -347,7 +480,7 @@ impl App {
             }
         }
         for l in &mut looks {
-            l.1 = map::cut_portals_wide(&l.1, &self.map.portals, l.0.width / 2.0);
+            l.1 = self.cut_drawn(&l.1, &exits, l.0.width);
         }
         self.prof.add("walls_looks", te);
         let te = crate::plat::Instant::now();
@@ -381,7 +514,7 @@ impl App {
                 .filter(|(_, seen)| **seen)
                 .map(|(w, _)| {
                     let width = w.style.as_ref().map_or(style.width, |s| s.width);
-                    (width, map::cut_portals_wide(&w.segments().collect::<Vec<_>>(), &self.map.portals, width / 2.0))
+                    (width, self.cut_drawn(&w.segments().collect::<Vec<_>>(), if w.low { &[] } else { &exits }, width))
                 })
                 .collect();
             let open_lines: Vec<(f32, Vec<Vec<[f32; 2]>>)> = looks.iter().map(|(st, edges)| (st.width, mask::join(open(edges)))).chain(walls_cut.iter().map(|(width, segs)| (*width, mask::join(open(segs))))).collect();
@@ -411,59 +544,7 @@ impl App {
         self.prof.add("walls_shadow", te);
         let te = crate::plat::Instant::now();
         let walls = self.map.walls.clone();
-        // Низкая стенка, упёртая концом в стену комнаты (бортик лестницы), уходит под неё:
-        // поверх она ложилась накладкой. Прочие низкие (перила, зубцы) — как были, сверху.
-        // По концам: упирается ли начало и конец.
-        let under: Vec<[bool; 2]> = {
-            // Концы и куда из них идёт стенка. Края комнат — все у этих концов, а не только
-            // видимые: от прокрутки и от куска выгрузки ответ меняться не должен.
-            let ends: Vec<[Option<([f32; 2], [f32; 2])>; 2]> = walls
-                .iter()
-                .zip(&wall_seen)
-                .map(|(w, seen)| {
-                    let n = w.points.len();
-                    if !(*seen && w.low && !w.closed && n > 1) {
-                        return [None, None];
-                    }
-                    let from = |end: usize, next: usize| Some((w.points[end], [w.points[end][0] - w.points[next][0], w.points[end][1] - w.points[next][1]]));
-                    [from(0, 1), from(n - 1, n - 2)]
-                })
-                .collect();
-            let spots: Vec<[f32; 2]> = ends.iter().flatten().flatten().map(|e| e.0).collect();
-            if spots.is_empty() {
-                vec![[false; 2]; walls.len()]
-            } else {
-                let around = crate::grid::grow(crate::grid::bounds(&spots), 0.1);
-                let edges: Vec<Segment> = self
-                    .room_edges()
-                    .iter()
-                    .copied()
-                    .filter(|s| {
-                        let b = crate::grid::bounds(&[s.0, s.1]);
-                        b[2] >= around[0] && b[0] <= around[2] && b[3] >= around[1] && b[1] <= around[3]
-                    })
-                    .collect();
-                let grid = crate::grid::Grid::new(&edges.iter().map(|s| crate::grid::bounds(&[s.0, s.1])).collect::<Vec<_>>(), 8.0);
-                // Упирается — подходит к краю под углом. Бортик, идущий вдоль стены, остаётся
-                // поверх, даже когда дотянут до угла и там касается стены поперёк.
-                let butts = |(p, dir): ([f32; 2], [f32; 2])| {
-                    let mut across = false;
-                    for k in grid.near(crate::grid::grow([p[0], p[1], p[0], p[1]], 0.1)) {
-                        let (a, b) = edges[k as usize];
-                        if map::segment_distance(p, a, b) >= 0.06 {
-                            continue;
-                        }
-                        let e = [b[0] - a[0], b[1] - a[1]];
-                        if (dir[0] * e[1] - dir[1] * e[0]).abs() <= 0.5 * dir[0].hypot(dir[1]) * e[0].hypot(e[1]) {
-                            return false;
-                        }
-                        across = true;
-                    }
-                    across
-                };
-                ends.iter().map(|w| w.map(|end| end.is_some_and(butts))).collect()
-            }
-        };
+        let ends = self.wall_ends();
         for first in [true, false] {
             if !first && !floor_only {
                 let full = self.full_wall_lines();
@@ -474,7 +555,7 @@ impl App {
                     }
                 }
             }
-            for (i, wall) in walls.iter().enumerate().filter(|(i, _)| wall_seen[*i] && (under[*i] != [false; 2]) == first) {
+            for (i, wall) in walls.iter().enumerate().filter(|(i, _)| wall_seen[*i] && (ends[*i].under != [false; 2]) == first) {
                 let mut segs: Vec<Segment> = wall.segments().collect();
                 let own = wall.style.as_ref().unwrap_or(&style);
                 // Открытый конец ленты продлён на полширины — у упёртого он выглядывал бы
@@ -484,10 +565,11 @@ impl App {
                     let k = (own.width / 2.0 / (dx * dx + dy * dy).sqrt().max(1e-6)).min(0.5);
                     [from[0] + dx * k, from[1] + dy * k]
                 };
-                if under[i][0] && let Some(s) = segs.first_mut() {
+                let under = ends[i].under;
+                if under[0] && let Some(s) = segs.first_mut() {
                     s.0 = back(s.0, s.1);
                 }
-                if under[i][1] && let Some(s) = segs.last_mut() {
+                if under[1] && let Some(s) = segs.last_mut() {
                     s.1 = back(s.1, s.0);
                 }
                 if self.sel == Some(Sel::Wall(i)) {
@@ -495,13 +577,16 @@ impl App {
                         painter.line_segment([cam.to_screen(canvas, *a), cam.to_screen(canvas, *b)], Stroke::new(own.width * s + 6.0, Color32::from_rgb(120, 180, 255)));
                     }
                 }
+                if ends[i].flip {
+                    segs = segs.iter().rev().map(|&(a, b)| (b, a)).collect();
+                }
                 if !floor_only {
-                    let free = match under[i] {
+                    let free = match under {
                         [true, false] => wall.points.last(),
                         [false, true] => wall.points.first(),
                         _ => None,
                     };
-                    self.draw_walls(painter, canvas, own, &map::cut_portals_wide(&segs, &self.map.portals, own.width / 2.0), free.copied());
+                    self.draw_walls(painter, canvas, own, &self.cut_drawn(&segs, if wall.low { &[] } else { &exits }, own.width), free.copied());
                 }
             }
         }
@@ -685,7 +770,9 @@ impl App {
                 }
             }
             if roof_alpha > 0.0 {
-                self.draw_outline_roofs(painter, canvas, view, roof_alpha, shadows.light());
+                // Порядок — как у тайлов выгрузки: крыши по контуру, над ними прямоугольные
+                // по номеру. Раньше шатёр апсиды ложился поверх кровли алтаря, а в Foundry — под неё.
+                let pics = self.draw_outline_roofs(painter, canvas, view, roof_alpha, shadows.light());
                 if let Some(Sel::Outline(i, k)) = self.sel
                     && let Some(piece) = self.map.outline_roofs.get(i).and_then(|r| r.pieces.get(k))
                 {
@@ -695,7 +782,9 @@ impl App {
                     }
                 }
                 for (i, r) in roofs.iter().enumerate() {
-                    if !self.joined_rects.contains(&i) {
+                    if let Some((tex, at)) = pics.get(&i) {
+                        painter.image(*tex, *at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_white_alpha((roof_alpha * 255.0).round() as u8));
+                    } else if !self.joined_rects.contains(&i) {
                         self.draw_roof(painter, canvas, r, roof_alpha, shadows.light());
                     }
                     if self.sel == Some(Sel::Roof(i)) {
@@ -1198,5 +1287,66 @@ impl App {
             painter.extend(Shape::dashed_line(&ring, Stroke::new(1.5, amber), 6.0, 4.0));
             glass(cam.to_screen(canvas, p.pos) + vec2(-5.0, -5.0), 5.0, amber);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Комната 6×6 клеток от (2, 2) на карте 12×12.
+    fn room() -> Map {
+        let mut m = Map::new(12, 12);
+        let r = mask::RES;
+        for j in 0..m.rooms.h {
+            for i in 0..m.rooms.w {
+                m.rooms.set(i, j, if (2 * r..8 * r).contains(&i) && (2 * r..8 * r).contains(&j) { 255 } else { 0 });
+            }
+        }
+        m
+    }
+
+    fn ends(m: &Map, points: &[[f32; 2]], low: bool) -> WallEnds {
+        let edges = m.room_edges();
+        let grid = crate::grid::Grid::new(&edges.iter().map(|s| crate::grid::bounds(&[s.0, s.1])).collect::<Vec<_>>(), 8.0);
+        wall_ends(&map::Wall { points: points.to_vec(), closed: false, bends: Vec::new(), low, style: None }, &edges, &grid, &m.rooms)
+    }
+
+    #[test]
+    fn room_walls_turn_their_top_outward() {
+        let m = room();
+        // Левая стена: вниз — верх картинки наружу, вверх — внутрь; посреди комнаты и вне её ответа нет.
+        assert_eq!(faces_out([2.0, 3.0], [2.0, 7.0], &m.rooms), Some(true));
+        assert_eq!(faces_out([2.0, 7.0], [2.0, 3.0], &m.rooms), Some(false));
+        assert_eq!(faces_out([5.0, 3.0], [5.0, 7.0], &m.rooms), None);
+        assert_eq!(faces_out([10.0, 3.0], [10.0, 7.0], &m.rooms), None);
+        // Ломаная разворачивается целиком, а правильная остаётся как есть.
+        let good = [[8.0, 2.0], [2.0, 2.0], [2.0, 8.0]];
+        for mut line in [good, [good[2], good[1], good[0]]] {
+            face_out(&mut line, &m.rooms);
+            assert_eq!(line, good);
+        }
+    }
+
+    #[test]
+    fn a_partition_ends_under_the_wall_it_meets() {
+        let m = room();
+        // Перегородка упёрлась обоими концами в стены комнаты, вторая — одним.
+        assert_eq!(ends(&m, &[[5.0, 2.0], [5.0, 8.0]], false).under, [true, true]);
+        assert_eq!(ends(&m, &[[5.0, 2.0], [5.0, 5.0]], false).under, [true, false]);
+        // Бортик вдоль стены до угла: поперечная стена его не прячет.
+        assert_eq!(ends(&m, &[[2.0, 2.0], [2.0, 5.0]], true).under, [false, false]);
+        // Замкнутая и сама по себе — поверх.
+        assert_eq!(ends(&m, &[[9.0, 9.0], [11.0, 9.0]], false).under, [false, false]);
+    }
+
+    #[test]
+    fn a_wall_going_on_from_a_room_keeps_its_side() {
+        let m = room();
+        // Стена продолжает левую стену комнаты вниз: верх картинки — с той же стороны, что у комнаты,
+        // в какую бы сторону стену ни вели.
+        assert!(!ends(&m, &[[2.0, 8.0], [2.0, 11.0]], false).flip);
+        assert!(ends(&m, &[[2.0, 11.0], [2.0, 8.0]], false).flip);
+        assert!(!ends(&m, &[[2.0, 11.0], [2.0, 8.0]], true).flip, "бортик сторон не различает");
     }
 }

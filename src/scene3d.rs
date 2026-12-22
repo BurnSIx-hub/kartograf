@@ -367,6 +367,24 @@ impl Cover {
         Self { w, h, per, data }
     }
 
+    /// По полу самой карты, без её картинки: где закрашены местность или пол комнат. Только рядом с
+    /// местами `near` (точка и радиус, клетки), дальше — пусто: рисунок спрашивает о поле у лестниц
+    /// на каждую правку, а вся большая карта — это десять миллисекунд.
+    pub fn of_map(m: &crate::map::Map, near: &[([f32; 2], f32)]) -> Self {
+        const PER: f32 = 4.0;
+        let (w, h) = (m.width as usize * PER as usize, m.height as usize * PER as usize);
+        let mut data = vec![false; w * h];
+        let span = |c: f32, r: f32, n: usize| (((c - r) * PER).floor().max(0.0) as usize).min(n)..(((c + r) * PER).ceil().max(0.0) as usize).min(n);
+        for &(at, r) in near {
+            for j in span(at[1], r, h) {
+                for i in span(at[0], r, w) {
+                    data[j * w + i] = crate::map::floor_at(m, [(i as f32 + 0.5) / PER, (j as f32 + 0.5) / PER]) >= 128;
+                }
+            }
+        }
+        Self { w, h, per: PER, data }
+    }
+
     /// Пол во всю карту `cells` (этаж без дыр).
     pub fn full(cells: [f32; 2], per: f32) -> Self {
         let (w, h) = ((cells[0] * per).ceil().max(1.0) as usize, (cells[1] * per).ceil().max(1.0) as usize);
@@ -513,12 +531,13 @@ impl Scene3d {
 }
 
 /// Как ложится текстура на стену: длина повтора вдоль на верхе и на сторонах, по высоте — на
-/// сторонах (в клетках).
+/// сторонах (в клетках); `from` — с какой длины повтора начинается стена.
 #[derive(Clone, Copy)]
 struct Tiling {
     top: f32,
     side_u: f32,
     side_v: f32,
+    from: f32,
 }
 
 impl Tiling {
@@ -528,7 +547,7 @@ impl Tiling {
         let top = aspect(&look.strip).unwrap_or(1.0);
         let side = aspect(&look.side).unwrap_or(top);
         let side_v = width.max(SIDE_PERIOD);
-        Self { top: width * top, side_u: side_v * side, side_v }
+        Self { top: width * top, side_u: side_v * side, side_v, from: 0.0 }
     }
 }
 
@@ -617,9 +636,12 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         let cap = |p: [f32; 2]| st.caps.iter().filter(|c| c.covers(p)).map(|c| y0 + c.eave).reduce(f32::max);
         let top = WallTop { y: y1, cap: &cap };
         let mut walls = Shell::default();
-        for line in &st.walls {
-            extrude(&mut walls, &fine(line), half, y0, top, tiling, &base);
+        let secrets: Vec<Segment> = st.openings.iter().filter(|o| o.kind == PortalKind::Secret).map(|o| o.seg).collect();
+        let (lines, starts) = through_secrets(&st.walls, &secrets);
+        for (line, from) in &lines {
+            extrude(&mut walls, &fine(line), half, y0, top, Tiling { from: *from, ..tiling }, &base);
         }
+        let mut starts = starts.into_iter();
         for line in &st.low {
             extrude(&mut walls, &fine(line), half, y0, (y0 + LOW).into(), tiling, &base);
         }
@@ -663,10 +685,16 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
                     let node = leaf(&mut s, format!("door_{}_{}b", k + 1, i + 1), k, (b, mid), RIGHT, foot(b), DOOR, (wood, look), Door { id: format!("{}_b", o.id), swing: -SWING });
                     s.nodes.push(node);
                 }
-                // Тайный ход снаружи неотличим от стены: створка во всю высоту, из стены.
+                // Тайный ход снаружи неотличим от стены: створка — кусок этой же стены, её
+                // толщины и высоты, и кладка на ней продолжает соседние куски.
                 PortalKind::Secret => {
-                    let node = leaf(&mut s, format!("secret_{}_{}", k + 1, i + 1), k, (a, b), SINGLE, foot(a), STOREY, (side_mat, Leaf::Plank), Door { id: o.id.clone(), swing: SWING });
-                    s.nodes.push(node);
+                    let mut m = Shell::default();
+                    let tall = cap(a).map_or(STOREY, |c| (c - foot(a)).max(0.05));
+                    let from = starts.next().unwrap_or(0.0);
+                    extrude(&mut m, &[[0.0, 0.0], [dist(a, b), 0.0]], half, 0.0, tall.into(), Tiling { from, ..tiling }, &|_| 0.0);
+                    let prims = if side_mat == wall_mat { vec![(wall_mat, m.into_one())] } else { vec![(wall_mat, m.top), (side_mat, m.side)] };
+                    let yaw = (a[1] - b[1]).atan2(b[0] - a[0]);
+                    s.nodes.push(Node { name: format!("secret_{}_{}", k + 1, i + 1), part: Part::Door, storey: k, at: [a[0], foot(a), a[1]], yaw, prims, door: Some(Door { id: o.id.clone(), swing: SWING }) });
                 }
                 PortalKind::Window => {
                     extrude(&mut walls, &[a, b], half, y0, (y0 + SILL).into(), tiling, &base);
@@ -984,8 +1012,6 @@ pub(crate) fn tri(m: &mut Mesh, p: [[f32; 3]; 3], n: [f32; 3], uv: [[f32; 2]; 3]
 /// Из чего створка.
 #[derive(Clone, Copy)]
 enum Leaf {
-    /// Доска из материала узла: тайный ход.
-    Plank,
     /// Прутья в раме: камера, опускная решётка.
     Bars,
     /// Модель по рисунку двери.
@@ -994,8 +1020,8 @@ enum Leaf {
 
 /// Створка от петли `hinge` до `to` высотой `tall` на земле `y0`, висящая по `hang`: узел с
 /// началом на петле, сетка вдоль его оси x — так её поворачивают вокруг петли. Модель двери
-/// ([`crate::doors3d`]) по виду `look`, растянутая по проёму, или прутья; тайный ход и дверь без
-/// модели — доска толщиной [`LEAF`] материалом `mat` (она с обеих сторон одинакова).
+/// ([`crate::doors3d`]) по виду `look`, растянутая по проёму, или прутья; дверь без модели —
+/// доска толщиной [`LEAF`] материалом `mat` (она с обеих сторон одинакова).
 #[allow(clippy::too_many_arguments)]
 fn leaf(s: &mut Scene3d, name: String, storey: usize, (hinge, to): Segment, hang: Hang, y0: f32, tall: f32, (mat, look): (usize, Leaf), door: Door) -> Node {
     let (dx, dz) = (to[0] - hinge[0], to[1] - hinge[1]);
@@ -1007,7 +1033,7 @@ fn leaf(s: &mut Scene3d, name: String, storey: usize, (hinge, to): Segment, hang
         return Node { name, part: Part::Door, storey, at: [hinge[0], y0, hinge[1]], yaw: (-dz).atan2(dx), prims: vec![(material, p.mesh)], door: Some(door) };
     }
     let mut m = Shell::default();
-    let tiling = Tiling { top: 1.0, side_u: 1.0, side_v: 1.0 };
+    let tiling = Tiling { top: 1.0, side_u: 1.0, side_v: 1.0, from: 0.0 };
     // Чуть короче проёма и ниже притолоки: не трётся о косяк, когда поворачивается.
     let (x0, x1, top) = (0.02, len - hang.free, tall - 0.02);
     let mat = if let Leaf::Bars = look {
@@ -1068,6 +1094,43 @@ fn unit(v: [f32; 2]) -> [f32; 2] {
 /// Нормаль влево по ходу (в плоскости x–z).
 fn left(d: [f32; 2]) -> [f32; 2] {
     [d[1], -d[0]]
+}
+
+/// Стены `walls` так, чтобы кладка шла сквозь тайные ходы `secrets`, не выдавая их швом: каждая —
+/// с длиной, с которой начинать её картинку; вторым — то же для створок, от первого конца хода.
+/// Стену за ходом для этого можно развернуть: выдавленной она одинакова с обоих концов.
+#[allow(clippy::type_complexity)]
+fn through_secrets(walls: &[Vec<[f32; 2]>], secrets: &[Segment]) -> (Vec<(Vec<[f32; 2]>, f32)>, Vec<f32>) {
+    const NEAR: f32 = 0.02;
+    let long = |l: &[[f32; 2]]| l.windows(2).map(|s| dist(s[0], s[1])).sum::<f32>();
+    let mut lines: Vec<(Vec<[f32; 2]>, f32)> = walls.iter().map(|l| (l.clone(), 0.0)).collect();
+    // Стены, чьё начало уже выбрано соседним ходом.
+    let mut set = vec![false; lines.len()];
+    let ends = |l: &[[f32; 2]], p: [f32; 2]| match (l.first(), l.last()) {
+        (Some(&f), Some(&e)) if l.len() > 1 && dist(f, e) > NEAR => [dist(f, p) < NEAR, dist(e, p) < NEAR],
+        _ => [false; 2],
+    };
+    let starts = secrets
+        .iter()
+        .map(|&(a, b)| {
+            let near = |lines: &[(Vec<[f32; 2]>, f32)], p: [f32; 2]| lines.iter().position(|l| ends(&l.0, p) != [false; 2]);
+            let from = near(&lines, a).map_or(0.0, |i| {
+                if ends(&lines[i].0, a)[0] && !set[i] {
+                    lines[i].0.reverse();
+                }
+                set[i] = true;
+                lines[i].1 + if ends(&lines[i].0, a)[1] { long(&lines[i].0) } else { 0.0 }
+            });
+            if let Some(j) = near(&lines, b).filter(|&j| !set[j]) {
+                if ends(&lines[j].0, b)[1] {
+                    lines[j].0.reverse();
+                }
+                (lines[j].1, set[j]) = (from + dist(a, b), true);
+            }
+            from
+        })
+        .collect();
+    (lines, starts)
 }
 
 /// Выдавить ломаную в стену толщиной `2·half` от `y0` до `y1`: стороны, верх и торцы у
@@ -1140,7 +1203,7 @@ fn extrude(m: &mut Shell, line: &[[f32; 2]], half: f32, y0: f32, top: WallTop, t
     let tops: Vec<Option<f32>> = pts.iter().enumerate().map(|(i, &p)| (top.cap)(p).map(|e| e.max(y0 + lift[i] + 0.05))).collect();
     let at = |p: [f32; 2], i: usize, y: f32| [p[0], if y == y1 && let Some(c) = tops[i] { c } else { y + lift[i] }, p[1]];
     let segs = if closed { n } else { n - 1 };
-    let mut run = 0.0;
+    let mut run = t.from;
     for s in 0..segs {
         let (i, j) = (s, (s + 1) % n);
         let d = dir(i, j);
@@ -1214,6 +1277,29 @@ mod tests {
 
     fn storey(walls: Vec<Vec<[f32; 2]>>, openings: Vec<Opening>) -> Storey {
         Storey { floor: None, walls, low: Vec::new(), bars: Vec::new(), openings, gaps: Vec::new(), look: plain(0.25), ground: Ground::default(), roofs: Vec::new(), cover: None, caps: Vec::new() }
+    }
+
+    /// Пол этажа по карте: местность и комнаты с полом есть, дыра в них и край карты — пусто.
+    /// По нему рисунок решает, куда выходит лестница, как выгрузка — по холсту этажа.
+    #[test]
+    fn the_cover_of_a_map_is_its_floor_without_holes() {
+        let mut m = crate::map::Map::new(8, 6);
+        let mut mask = crate::mask::Mask::for_cells(8, 6);
+        let r = crate::mask::RES;
+        for j in 0..mask.h {
+            for i in 0..mask.w {
+                let hole = (3 * r..5 * r).contains(&i) && (2 * r..4 * r).contains(&j);
+                mask.set(i, j, if hole { 0 } else { 255 });
+            }
+        }
+        m.terrain = vec![crate::map::Coat { material: 0, mask }];
+        let c = Cover::of_map(&m, &[([4.0, 3.0], 9.0)]);
+        assert!(c.has([1.0, 1.0]) && c.has([7.9, 5.9]) && c.has([2.9, 3.0]) && c.has([5.1, 3.0]));
+        assert!(!c.has([4.0, 3.0]) && !c.has([3.1, 2.1]) && !c.has([4.9, 3.9]), "дыра");
+        assert!(!c.has([-0.1, 1.0]) && !c.has([8.1, 1.0]) && !c.has([1.0, 6.1]), "край карты");
+        // Рядом с лестницей ответ тот же, вдали не считается, место за краем карты не роняет.
+        let c = Cover::of_map(&m, &[([6.0, 3.0], 1.5), ([-20.0, 40.0], 2.0)]);
+        assert!(c.has([5.1, 3.0]) && c.has([7.4, 4.4]) && !c.has([4.6, 3.0]) && !c.has([1.0, 1.0]));
     }
 
     /// Все треугольники сетки смотрят лицом по нормалям своих вершин.
@@ -1316,6 +1402,32 @@ mod tests {
     fn placed(n: &Node) -> Vec<[f32; 3]> {
         let (s, c) = n.yaw.sin_cos();
         n.prims.iter().flat_map(|(_, m)| m.v.iter()).map(|v| [n.at[0] + c * v.p[0] + s * v.p[2], n.at[1] + v.p[1], n.at[2] - s * v.p[0] + c * v.p[2]]).collect()
+    }
+
+    #[test]
+    fn a_secret_door_is_a_piece_of_the_wall_and_its_masonry_runs_through() {
+        // Стена 0…3, тайный ход 3…4,5 и стена дальше, записанная задом наперёд.
+        let seg = ([3.0, 2.0], [4.5, 2.0]);
+        let walls = vec![vec![[0.0, 2.0], [3.0, 2.0]], vec![[9.0, 2.0], [4.5, 2.0]]];
+        let (lines, starts) = through_secrets(&walls, &[seg]);
+        assert_eq!((lines[0].1, starts.clone(), lines[1].1), (0.0, vec![3.0], 4.5), "кладка идёт насквозь");
+        assert_eq!(lines[1].0[0], [4.5, 2.0], "стена за ходом начинается от него");
+        let door = Opening { seg, kind: PortalKind::Secret, id: "s".into(), art: None, bars: false, caged: false };
+        let s = build([10.0, 4.0], &[storey(walls, vec![door])]);
+        let node = |n: &str| s.nodes.iter().find(|x| x.name == n).unwrap();
+        let (leaf, wall) = (node("secret_1_1"), node("walls_1"));
+        assert_eq!(leaf.prims[0].0, wall.prims[0].0, "из того же камня");
+        let span = |m: &Mesh, k: usize| m.v.iter().map(|v| v.p[k]).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        let m = &leaf.prims[0].1;
+        assert_eq!(span(m, 1), (0.0, STOREY), "высотой со стену");
+        assert!((span(m, 2).1 - 0.125).abs() < 1e-5, "и толщиной с неё");
+        // Картинка не размазана: по длине и по высоте стороны она меняется.
+        let side: Vec<&Vertex> = m.v.iter().filter(|v| v.n[2].abs() > 0.9).collect();
+        let uv = |k: usize| side.iter().map(|v| v.uv[k]).fold(f32::MIN, f32::max) - side.iter().map(|v| v.uv[k]).fold(f32::MAX, f32::min);
+        assert!(uv(0) > 0.3 && uv(1) > 0.3, "{} {}", uv(0), uv(1));
+        assert!(faces_follow_normals(m));
+        // Без хода стены начинаются с нуля, как прежде.
+        assert!(through_secrets(&[vec![[0.0, 0.0], [1.0, 0.0]]], &[]).0.iter().all(|l| l.1 == 0.0));
     }
 
     #[test]

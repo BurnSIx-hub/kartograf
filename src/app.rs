@@ -770,6 +770,10 @@ pub struct App {
     ground_cache: draw_ground::GroundCache,
     /// Какой этаж сейчас рисуется: 0 — текущий, `j + 1` — этаж `j` под ним (свои куски земли).
     under_level: usize,
+    /// Выходы с лестниц этажа ниже по этажам ([`App::flight_exits`]) и правка, при которой найдены.
+    exits: std::collections::HashMap<usize, (u64, std::rc::Rc<Vec<map::Portal>>)>,
+    /// Поставленные стены у стен комнат по этажам ([`App::wall_ends`]) и отпечаток, при котором найдены.
+    wall_ends: std::collections::HashMap<usize, (u64, std::rc::Rc<Vec<draw::WallEnds>>)>,
     /// Дороги, собранные в координатах карты: (этаж, номер) → (ключ, рамка, вершины, треугольники).
     #[allow(clippy::type_complexity)]
     path_cache: std::collections::HashMap<(u32, u32), (u64, [f32; 4], Vec<egui::epaint::Vertex>, Vec<u32>)>,
@@ -1067,6 +1071,8 @@ impl App {
             prof: Default::default(),
             ground_cache: Default::default(),
             under_level: 0,
+            exits: Default::default(),
+            wall_ends: Default::default(),
             path_cache: std::collections::HashMap::new(),
             light_view: false,
             #[cfg(not(target_arch = "wasm32"))]

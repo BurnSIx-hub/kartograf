@@ -711,9 +711,12 @@ pub fn layout_seen(map: &Map, room_edges: &[Segment], seen: &dyn Fn(&str) -> Opt
                     simplify(&line, e.closed, 0.05)
                 })
                 .filter(|l| l.len() >= 2)
-                .collect()
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // Приставная лестница, марш и мост ведут через кромку: под ними она разомкнута, иначе в
+    // раскоп не спуститься, а по мосту не перейти.
+    let cliffs = map.props.iter().filter(|p| map::climb_by_name(&p.asset) || map::bridge_by_name(&p.asset)).fold(cliffs, |c, p| open_lines(&c, p, seen(&p.asset)));
     let frame = |p: &map::Prop| {
         let (s, c) = p.rot.to_radians().sin_cos();
         let (hw, hh) = (p.size[0] * p.scale / 2.0, p.size[1] * p.scale / 2.0);
@@ -892,6 +895,54 @@ fn clip_lines(lines: &[Vec<[f32; 2]>], r: [f32; 4]) -> Vec<Vec<[f32; 2]>> {
             out.push(cur);
         }
     }
+    out
+}
+
+/// Ломаные без того, что под предметом, — по видимой рамке его картинки. Проход не уже клетки
+/// с десятой: фишка ходит по серединам клеток, а приставная лестница у́же. Вдоль хода — с
+/// запасом: лестница стоит у стенки, а кромка идёт по её верху.
+fn open_lines(lines: &[Vec<[f32; 2]>], p: &map::Prop, visible: Option<[f32; 4]>) -> Vec<Vec<[f32; 2]>> {
+    let (w, h) = (p.size[0] * p.scale, p.size[1] * p.scale);
+    let [l, t, r, b] = visible.unwrap_or([-0.5, -0.5, 0.5, 0.5]);
+    let (l, r) = if p.flip { (-r, -l) } else { (l, r) };
+    let (mid, half) = ([(l + r) / 2.0 * w, (t + b) / 2.0 * h], [((r - l) / 2.0 * w).max(0.55), ((b - t) / 2.0 * h + 0.3).max(0.55)]);
+    let (sin, cos) = p.rot.to_radians().sin_cos();
+    // Точка карты — в осях картинки: рамка там прямая.
+    let own = |q: [f32; 2]| {
+        let d = [q[0] - p.pos[0], q[1] - p.pos[1]];
+        [d[0] * cos + d[1] * sin, d[1] * cos - d[0] * sin]
+    };
+    let frame = [mid[0] - half[0], mid[1] - half[1], mid[0] + half[0], mid[1] + half[1]];
+    let mut out: Vec<Vec<[f32; 2]>> = Vec::new();
+    for line in lines {
+        let mut cur: Vec<[f32; 2]> = Vec::new();
+        for s in line.windows(2) {
+            if cur.is_empty() {
+                cur.push(s[0]);
+            }
+            let (a, b) = (own(s[0]), own(s[1]));
+            let Some(&(i, o)) = clip_segments(&[(a, b)], frame, [0.0, 0.0]).first() else {
+                cur.push(s[1]);
+                continue;
+            };
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let at = |q: [f32; 2]| {
+                let t = (q[0] - a[0]).hypot(q[1] - a[1]) / len;
+                [s[0][0] + (s[1][0] - s[0][0]) * t, s[0][1] + (s[1][1] - s[0][1]) * t]
+            };
+            let (i, o) = (at(i), at(o));
+            cur.push(i);
+            out.push(std::mem::take(&mut cur));
+            cur.push(o);
+            cur.push(s[1]);
+        }
+        out.push(cur);
+    }
+    // Обрезки в точку — от ломаной, что начинается или кончается под предметом.
+    for l in &mut out {
+        l.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3);
+    }
+    out.retain(|l| l.windows(2).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).sum::<f32>() > 0.05);
     out
 }
 
@@ -1816,6 +1867,16 @@ pub fn foundry_layered(map: &Map, name: &str, levels: &[SceneLevel], layers: &[L
                     tile["flags"][CANVAS3D]["offset"] = json!({"x": 0, "y": (ft / 5.0 * px as f64).round() + 0.0, "z": 0});
                 }
             }
+            // На дне ямы: высотой не опустить — ниже нуля Foundry прячет тайл под картинку этажа.
+            // Модель сдвигает сам 3D Canvas, плоскую вещь — модуль Картографа, и только в 3D.
+            // Летящее над ямой и стоящее на крыше остаётся наверху.
+            if r.rest < -PIT * 5.0 && !r.above {
+                if r.model.is_some() {
+                    tile["flags"][CANVAS3D]["offset"] = json!({"x": 0, "y": (r.rest as f64 / 5.0 * px as f64).round(), "z": 0});
+                } else {
+                    tile["flags"][OWN_MODULE]["sunk"] = json!((r.rest as f64 * 10.0).round() / 10.0);
+                }
+            }
             if r.hide3d {
                 tile["flags"][CANVAS3D]["transparency"] = json!(0);
             }
@@ -2314,9 +2375,10 @@ pub fn shadow_flags(sh: &map::Shadows) -> Value {
 pub const CANVAS3D: &str = "levels-3d-preview";
 
 /// Тайл 3D Canvas с 3D-моделью карты (`crate::scene3d`): рамка тайла — рамка модели в точках
-/// сцены (3D Canvas растягивает модель по тайлу), низ — высота низа модели в футах; тайл на
-/// всех `levels` этажах сцены. В 3D-виде 3D Canvas не рисует свои стены, двери и фон: их
-/// заменяет модель, а значки дверей остаются — двери открывают как обычно.
+/// сцены (3D Canvas растягивает модель по тайлу), высота — ноль: туда 3D Canvas ставит начало
+/// модели, а не её низ (у карты с ямой низ — под полом). Тайл на всех `levels` этажах сцены.
+/// В 3D-виде 3D Canvas не рисует свои стены, двери и фон: их заменяет модель, а значки дверей
+/// остаются — двери открывают как обычно.
 pub fn model_tile(scene: &mut Value, src: &str, bounds: [[f32; 3]; 2], px: u32, levels: usize) {
     let [lo, hi] = bounds;
     let p = px as f64;
@@ -2327,7 +2389,7 @@ pub fn model_tile(scene: &mut Value, src: &str, bounds: [[f32; 3]; 2], px: u32, 
         "_id": doc_id('m', 0),
         "x": pts((lo[0] + hi[0]) / 2.0), "y": pts((lo[2] + hi[2]) / 2.0),
         "width": pts(hi[0] - lo[0]), "height": pts(hi[2] - lo[2]),
-        "elevation": (lo[1] as f64 * 5.0 * 100.0).round() / 100.0,
+        "elevation": 0.0,
         "levels": (0..levels.max(1)).map(level_id).collect::<Vec<_>>(),
         "flags": {CANVAS3D: {"model3d": src, "fillType": "stretch", "depth": pts(hi[1] - lo[1]), "collision": true}},
     });
@@ -2338,7 +2400,16 @@ pub fn model_tile(scene: &mut Value, src: &str, bounds: [[f32; 3]; 2], px: u32, 
     for (k, v) in [("showSceneWalls", false), ("showSceneDoors", false), ("renderBackground", false)] {
         scene["flags"][CANVAS3D][k] = v.into();
     }
+    // Вокруг карты 3D Canvas стелет землю на уровне пола — она закрыла бы яму крышкой: у карты с
+    // ямой её нет. Дно ямы (футы) — модулю Картографа: он пускает туда фишку.
+    if lo[1] < -PIT {
+        scene["flags"][CANVAS3D]["mapEdge"] = "none".into();
+        scene["flags"][OWN_MODULE]["pit"] = json!((lo[1] as f64 * 50.0).round() / 10.0);
+    }
 }
+
+/// Ниже пола на столько клеток — уже яма.
+const PIT: f32 = 0.01;
 
 /// Метка содержимого файла: 8 знаков хэша его байтов (FNV-1a).
 pub fn content_tag(bytes: &[u8]) -> String {
@@ -2410,6 +2481,43 @@ mod tests {
         assert_eq!(shared_dir(p("kartograf/Kriogenika/1763")), p("kartograf/assets"));
         assert_eq!(shared_dir(p("C:/Maps/Pulsar/foundry")), p("C:/Maps/Pulsar/assets"));
         assert_eq!(asset_src(p("C:/nowhere-near-foundry/assets/X.webp")), "../assets/X.webp");
+    }
+
+    #[test]
+    fn a_ladder_and_a_bridge_lead_across_a_cliff() {
+        // Яма 6×6 клеток посреди поля: кромка кругом.
+        let mut m = Map::new(16, 16);
+        let mut r = crate::relief::Relief::for_cells(16, 16);
+        for j in 0..r.h {
+            for i in 0..r.w {
+                let res = (r.w - 1) as f32 / 16.0;
+                let q = [i as f32 / res, j as f32 / res];
+                if (5.0..=11.0).contains(&q[0]) && (5.0..=11.0).contains(&q[1]) {
+                    r.data[j * r.w + i] = -3.0;
+                }
+            }
+        }
+        m.relief = Some(r);
+        // Пройти ли отрезком: ни одна кромка его не пересекает.
+        let free = |m: &Map, a: [f32; 2], b: [f32; 2]| {
+            let side = |p: [f32; 2], q: [f32; 2], o: [f32; 2]| (q[0] - p[0]) * (o[1] - p[1]) - (q[1] - p[1]) * (o[0] - p[0]);
+            !layout(m, &[]).cliffs.iter().flat_map(|l| l.windows(2)).any(|s| side(a, b, s[0]) * side(a, b, s[1]) <= 0.0 && side(s[0], s[1], a) * side(s[0], s[1], b) <= 0.0)
+        };
+        let down = |m: &Map, x: f32| free(m, [x, 13.5], [x, 8.5]);
+        assert!([5.5, 6.5, 7.5, 8.5, 9.5, 10.5].iter().all(|&x| !down(&m, x)), "кромка держит кругом");
+        let put = |m: &mut Map, n: &str, pos: [f32; 2], size: [f32; 2], rot: f32| {
+            m.props.push(crate::map::Prop { asset: format!("pack:fa|textures/objects/{n}.webp"), pos, size, rot, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+        };
+        // Лестница мимо сетки: проход всё равно достаётся середине клетки.
+        put(&mut m, "Ladder_Wood_Ashen_Leaned_A3_1x2", [7.8, 10.8], [0.6, 2.0], 180.0);
+        assert_eq!([5.5, 6.5, 7.5, 8.5, 9.5, 10.5].map(|x| down(&m, x)), [false, false, true, false, false, false]);
+        // Мост поперёк ямы, поворотом на четверть: с края на край.
+        assert!(!free(&m, [3.5, 6.5], [12.5, 6.5]));
+        put(&mut m, "Bridge_Plank_A_2x9", [8.0, 6.5], [2.0, 9.0], 90.0);
+        assert!(free(&m, [3.5, 6.5], [12.5, 6.5]) && !free(&m, [3.5, 8.5], [8.5, 8.5]));
+        // Бочка у края кромку не размыкает.
+        put(&mut m, "Barrel_Wood_Ashen_A_1x1", [9.5, 11.0], [1.0, 1.0], 0.0);
+        assert!(!down(&m, 9.5));
     }
 
     #[test]
@@ -3341,7 +3449,7 @@ mod tests {
         m.props.push(Prop { asset: format!("{}campfire", crate::library::BUILTIN), pos: [3.0, 2.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
         // Чужая жаровня светит по имени, выключенный рукой костёр — нет, бочка с огнём по выбору — да.
         let other = |asset: &str, light| Prop { asset: asset.into(), pos: [5.0, 5.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
-        m.props.push(other("pack:fa.dungeondraft_pack|textures/objects/Brazier_Iron_A_1x1.webp", None));
+        m.props.push(other("pack:fa.dungeondraft_pack|textures/objects/Brazier_Orange_A_Lit_1x1.webp", None));
         m.props.push(other("pack:fa.dungeondraft_pack|textures/objects/Campfire_B_1x1.webp", Some(crate::map::Glow::Off)));
         m.props.push(other("pack:fa.dungeondraft_pack|textures/objects/Barrel_Fire_A_1x1.webp", Some(crate::map::Glow::Lamp)));
         let lay = layout(&m, &m.room_edges());
@@ -3635,5 +3743,35 @@ mod tests {
         assert_eq!(scene["flags"][CANVAS3D]["showSceneWalls"], false);
         assert_eq!(scene["flags"][CANVAS3D]["renderBackground"], false);
         assert!(t.get("texture").is_none(), "середина рамки — якорь по умолчанию, 0,5");
+        assert!(scene["flags"][CANVAS3D].get("mapEdge").is_none(), "без ям край карты — как у 3D Canvas");
+    }
+
+    #[test]
+    fn in_3d_a_pit_is_open_and_its_things_lie_on_the_bottom() {
+        let mut scene = json!({"tiles": [], "flags": {}});
+        model_tile(&mut scene, "kartograf/x/x_3d.glb", [[0.0, -1.0, 0.0], [20.0, 2.0, 10.0]], 100, 1);
+        let t = &scene["tiles"][0];
+        assert_eq!((t["elevation"].as_f64(), t["flags"][CANVAS3D]["depth"].as_f64()), (Some(0.0), Some(300.0)), "пол карты — на нуле, а не её дно");
+        assert_eq!(scene["flags"][CANVAS3D]["mapEdge"], "none");
+        assert_eq!(scene["flags"][OWN_MODULE]["pit"].as_f64(), Some(-5.0));
+        // Лопата в яме и лопата-модель: в 2D обе на нуле, в 3D — на клетку ниже.
+        let m = Map::new(20, 10);
+        let lay = layout(&m, &[]);
+        let spade = |rest: f32| RoofTile { item: true, rest, ..canopy_tile("k/spade.webp".into(), [5.0, 5.0], [1.0, 1.0], 0.0, 100) };
+        let solid = RoofTile { model: Some(("k/spade.glb".into(), 0.2)), ..spade(-5.0) };
+        let one = [SceneLevel { name: "Яма".into(), image_src: "k/a.webp".into(), layout: &lay, roofs: vec![spade(-5.0), solid, spade(0.0)] }];
+        let scene = foundry_levels(&m, "Яма", &one, 100, &Default::default());
+        let t = scene["tiles"].as_array().unwrap();
+        assert!(t.iter().all(|t| t["elevation"].as_f64() == Some(0.0)), "ниже нуля тайл в 2D пропал бы под полом");
+        assert_eq!(t[0]["flags"][OWN_MODULE]["sunk"].as_f64(), Some(-5.0));
+        assert_eq!(t[1]["flags"][CANVAS3D]["offset"]["y"].as_f64(), Some(-100.0));
+        assert!(t[1]["flags"].get(OWN_MODULE).is_none() && t[2]["flags"].get(OWN_MODULE).is_none());
+        // Дирижабль над ямой летит на своей высоте — картинкой и моделью.
+        let ship = |model: Option<(String, f32)>| RoofTile { above: true, model, ..spade(-5.0) };
+        let one = [SceneLevel { name: "Яма".into(), image_src: "k/a.webp".into(), layout: &lay, roofs: vec![ship(None), ship(Some(("k/ship.glb".into(), 2.0)))] }];
+        let scene = foundry_levels(&m, "Яма", &one, 100, &Default::default());
+        for t in scene["tiles"].as_array().unwrap() {
+            assert!(t["flags"].get(OWN_MODULE).is_none() && t["flags"][CANVAS3D].get("offset").is_none(), "{t}");
+        }
     }
 }

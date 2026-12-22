@@ -378,8 +378,10 @@ fn row_of(s: &mut Stage, side: i32, deep: i32, run: (i32, i32), wide: &[i32], fl
             let (x, y) = tile(s, side, beyond, *v);
             s.c.has(x, y)
         };
-        if let Some(v) = (0..deep).find(open) {
-            partition(s, side, [edge, v], [edge, deep], None);
+        // От самой стены: угловая клетка восьмиугольника срезана наискось и клеткой пола не
+        // считается, но пол в ней есть — торец со второй клетки оставлял обход за решётку.
+        if (0..deep).any(|v| open(&v)) {
+            partition(s, side, [edge, 0], [edge, deep], None);
         }
     }
     let mut cells = Vec::new();
@@ -2056,6 +2058,43 @@ mod tests {
         }
         println!("подкопов {dug} из {tried}");
         assert!(tried >= 6, "подкоп почти не встречается: {tried}");
+    }
+
+    #[test]
+    fn nobody_walks_around_the_bars() {
+        // Все двери закрыты: по обе стороны решётчатой двери — разные куски пола.
+        let turn = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let mut doors = 0;
+        for k in 0..40 {
+            let m = built(&plan(&format!("обход {k}"), 6 + k % 10));
+            let (w, h) = (m.rooms.w as i32, m.rooms.h as i32);
+            let at = |i: i32, j: i32| [(i as f32 + 0.5) / mask::RES as f32, (j as f32 + 0.5) / mask::RES as f32];
+            let walls: Vec<Segment> = m.walls.iter().flat_map(|w| w.segments()).chain(m.portals.iter().map(|p| (p.a, p.b))).collect();
+            let shut = |p: [f32; 2], q: [f32; 2]| {
+                walls.iter().any(|&(a, b)| {
+                    let near = a[0].min(b[0]) <= p[0].max(q[0]) && a[0].max(b[0]) >= p[0].min(q[0]) && a[1].min(b[1]) <= p[1].max(q[1]) && a[1].max(b[1]) >= p[1].min(q[1]);
+                    near && turn(a, b, p) * turn(a, b, q) <= 0.0 && turn(p, q, a) * turn(p, q, b) <= 0.0
+                })
+            };
+            for d in m.portals.iter().filter(|p| p.kind == PortalKind::Door && p.frame.is_none() && p.asset.as_deref().is_some_and(|a| a.contains("door_bars"))) {
+                doors += 1;
+                let mid = [(d.a[0] + d.b[0]) / 2.0, (d.a[1] + d.b[1]) / 2.0];
+                let n = [(d.b[1] - d.a[1]) * 0.4, (d.a[0] - d.b[0]) * 0.4];
+                let [from, to] = [1.0, -1.0].map(|s: f32| [0, 1].map(|c| ((mid[c] + n[c] * s) * mask::RES as f32).floor() as i32));
+                let mut seen = std::collections::HashSet::from([from]);
+                let mut todo = vec![from];
+                while let Some([i, j]) = todo.pop() {
+                    for q in [[i + 1, j], [i - 1, j], [i, j + 1], [i, j - 1]] {
+                        if q[0] >= 0 && q[1] >= 0 && q[0] < w && q[1] < h && m.rooms.get(q[0] as isize, q[1] as isize) > 127 && !seen.contains(&q) && !shut(at(i, j), at(q[0], q[1])) {
+                            seen.insert(q);
+                            todo.push(q);
+                        }
+                    }
+                }
+                assert!(!seen.contains(&to), "обход {k}: решётку у {mid:?} обходят");
+            }
+        }
+        assert!(doors > 60, "решётчатых дверей {doors}");
     }
 
     #[test]
