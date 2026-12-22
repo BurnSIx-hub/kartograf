@@ -719,7 +719,7 @@ impl App {
             }
             laps.lap("roofs");
             // Кроны — один файл на вид дерева, выше токенов, как крыши.
-            for prop in map.props.iter().filter(|p| e.canopies && (p.is_canopy() || map::bush_by_name(&p.asset) || map::awning_by_name(&p.asset) || map::line_by_name(&p.asset))) {
+            for prop in map.props.iter().filter(|p| e.canopies && !p.in_ground() && (p.is_canopy() || map::bush_by_name(&p.asset) || map::awning_by_name(&p.asset) || map::line_by_name(&p.asset))) {
                 // Подкрашенная крона — свой файл: та же картинка в другом цвете. В мире Boundless
                 // отражённая — тоже свой файл: отражать тайлы он не умеет.
                 let mirror = chunk && prop.flip;

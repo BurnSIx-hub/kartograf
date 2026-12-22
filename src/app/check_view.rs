@@ -91,6 +91,7 @@ impl App {
             .props
             .iter()
             .enumerate()
+            .filter(|(_, p)| !p.ground)
             .map(|(i, p)| check::Obj {
                 index: i,
                 name: library::label(&p.asset),
@@ -106,7 +107,7 @@ impl App {
                 game: norm(&p.asset).starts_with(&shelf) || norm(&p.asset).starts_with(&floors),
             })
             .collect();
-        let keys = m.props.iter().map(|p| (p.asset.clone(), [p.size[0] * p.scale, p.size[1] * p.scale])).collect();
+        let keys = m.props.iter().filter(|p| !p.ground).map(|p| (p.asset.clone(), [p.size[0] * p.scale, p.size[1] * p.scale])).collect();
         let inp = check::Input {
             width: m.width as f64,
             height: m.height as f64,

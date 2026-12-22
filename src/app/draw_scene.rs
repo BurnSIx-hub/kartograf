@@ -381,7 +381,7 @@ impl App {
                 continue;
             }
             let up = exporting && self.export.as_ref().is_some_and(|e| e.canopies);
-            if up && !prop.is_canopy() && !prop.with_walls() && (map::bush_by_name(&prop.asset) || map::awning_by_name(&prop.asset) || map::line_by_name(&prop.asset) || prop.own_tile()) {
+            if up && !prop.is_canopy() && !prop.with_walls() && !prop.in_ground() && (map::bush_by_name(&prop.asset) || map::awning_by_name(&prop.asset) || map::line_by_name(&prop.asset) || prop.own_tile()) {
                 // Куст, навес, бельё и всякий предмет уйдут в свой тайл целиком; тень — в фоне.
                 // У предмета в воде в тайл уходит сухой верх, низ — здесь, под водой «Wild Canvas».
                 if prop.sunk() > 0.0 {

@@ -40,6 +40,7 @@ fn tools() -> Value {
     let light_animation = json!({"type": ["string", "null"], "description": "Own Foundry light animation: none (steady), auto or null (the kind's), or flame, torch, revolving, siren, pulse, reactivepulse, chroma, wave, fog, sunburst, dome, emanation, hexa, ghost, energy, vortex, witchwave, rainbowswirl, radialrainbow, fairy, grid, starlight, smokepatch"});
     let light_speed = json!({"type": ["integer", "null"], "description": "Own animation speed 0..10 (revolving: speed/5 rad per second, 7 — a turn in 4.5 s; siren is 50 times faster; pulse: a period of 12.6/speed s); null — the kind's"});
     let light_intensity = json!({"type": ["integer", "null"], "description": "Own animation intensity 1..10 (revolving: the beam width); null — the kind's"});
+    let ground = json!({"type": "boolean", "description": "Part of the ground: scree, grass tufts, snowdrifts. In Foundry it stays in the map picture (no tile of its own) and check_map skips it. Default false"});
     let sunk = json!({"type": ["number", "null"], "description": "How much of the object is under water, 0..1 counted from the bottom of its picture (the front): 0.6 — a seat in water up to its backrest, 1 — it lies on the bottom. The part under the waterline is drawn in the colour of the water below it and stays in the map picture, so Wild Canvas runs its water over it; the dry part above goes to Foundry as the object's own tile. One object, no separate sunken picture needed. No shadow. null — all above water"});
     let layer = json!({"type": "string", "enum": ["auto", "floor", "low", "normal", "high", "above_walls", "on_roof", "above_roofs"], "description": "What covers what: floor (rugs), low, normal, high (trees, wardrobes), above_walls, on_roof (chimneys, vents, hatches: part of the roof, gone with it when players enter), above_roofs (airships, birds flying over everything); auto — by its name"});
     let roofs = json!({"type": "string", "enum": ["solid", "ghost", "hidden"], "description": "Roofs: solid as players see them (default), ghost — see-through to check inside, hidden"});
@@ -100,15 +101,19 @@ fn tools() -> Value {
         tool("add_object", "Place an object (furniture, tree, prop) by asset key. Returns its index.", json!({
             "asset": text("Asset key from find_assets"), "x": num("Centre x, cells"), "y": num("Centre y, cells"),
             "rotation": num("Degrees clockwise, default 0"), "scale": num("Default 1"), "light": light, "layer": layer, "shadow": shadow, "canopy": canopy.clone(), "flip": {"type": "boolean", "description": "Mirror the picture left to right (Dungeondraft: hold A while placing); rotation applies after"},  "tint": tint, "recolor": recolor,
-            "light_radius": light_radius.clone(), "light_color": light_color.clone(), "light_animation": light_animation.clone(), "light_speed": light_speed.clone(), "light_intensity": light_intensity.clone(), "sunk": sunk.clone(),
+            "light_radius": light_radius.clone(), "light_color": light_color.clone(), "light_animation": light_animation.clone(), "light_speed": light_speed.clone(), "light_intensity": light_intensity.clone(), "sunk": sunk.clone(), "ground": ground.clone(),
             "front": front.clone(), "look_at": look_at.clone(), "against_wall": against_wall.clone(), "inset": inset.clone(), "inspect": inspect.clone()
         }), &["asset", "x", "y"]),
-        tool("edit_object", "Move, rotate, scale, light, shade, tint or swap the picture of an object by index (see describe).", json!({
+        tool("edit_object", "Move, rotate, scale, light, shade, tint or swap the picture of an object by index (see describe).", {
+            let mut p = json!({
             "index": int("Object index"), "x": num("New centre x"), "y": num("New centre y"),
             "rotation": num("Degrees clockwise"), "scale": num("Scale"), "asset": text("New asset key"), "light": light, "layer": layer, "shadow": shadow, "canopy": canopy, "flip": {"type": "boolean", "description": "Mirror the picture left to right (Dungeondraft: hold A while placing); rotation applies after"},  "tint": tint, "recolor": recolor,
             "light_radius": light_radius, "light_color": light_color, "light_animation": light_animation, "light_speed": light_speed, "light_intensity": light_intensity, "sunk": sunk,
             "front": front, "look_at": look_at, "against_wall": against_wall, "inset": inset, "inspect": inspect
-        }), &["index"]),
+            });
+            p["ground"] = ground;
+            p
+        }, &["index"]),
         tool("add_inspect_zone", "Draw an inspect zone (🔥 Cinema «Осмотр предметов») that is a place, not an object: a stain on a wall, a loose floorboard, writing on a stone. In Foundry a player clicks it and a plaque with the GM's text appears. Give area or points. Returns its index (see describe, section inspect_zones). For an object, use inspect in add_object / edit_object instead.", {
             let mut p = inspect_fields.clone();
             p["area"] = json!({"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Rectangle [x0, y0, x1, y1] in cells"});
@@ -286,9 +291,11 @@ fn tools() -> Value {
             "grid": {"type": "boolean", "description": "Cell lines and coordinates on the margins, as in view"}
         }), &["path"]),
         tool("generate", "Replace the map with a procedural one.", json!({
-            "kind": {"type": "string", "enum": ["dungeon", "cave", "forest", "town", "walls", "house", "tavern", "jarl", "church", "arena", "cyberpunk"]},
+            "kind": {"type": "string", "enum": ["dungeon", "cave", "forest", "town", "walls", "house", "tavern", "jarl", "church", "arena", "ruins", "cyberpunk"]},
             "width": int("Map width in cells (keeps the current size if omitted)"), "height": int("Map height in cells"),
-            "seed": text("Same seed — same map"), "density": num("0..1, how full"), "rooms": int("Dungeon: number of rooms")
+            "seed": text("Same seed — same map"), "density": num("0..1, how full; ruins: how badly destroyed"), "rooms": int("Dungeon: number of rooms"),
+            "place": {"type": "string", "enum": ["meadow", "snow", "desert"], "description": "Ruins: where they stand (default meadow)"},
+            "building": {"type": "string", "enum": ["auto", "monastery", "outpost", "temple"], "description": "Ruins: what they once were (default auto)"}
         }), &["kind"]),
         tool("build_plan", "Build the map from a JSON plan: rooms, corridors, doors, furniture, terrain. Format: plans/README.md in the Kartograf repository.", json!({"plan": {"type": "object", "description": "The plan"}}), &["plan"]),
         tool("terrain_from_place", "Build real terrain from OpenStreetMap and satellite imagery around a point: buildings with roofs, roads, water, trees. Takes from seconds to a minute.", json!({
@@ -434,6 +441,16 @@ mod tests {
         assert!(roof["inputSchema"]["required"].as_array().is_none_or(|r| r.is_empty()), "add_roof: area не обязательна");
         let add = list.as_array().unwrap().iter().find(|t| t["name"] == "add_object").unwrap();
         assert!(add["inputSchema"]["properties"]["light"]["enum"].as_array().unwrap().iter().any(|v| v == "arcane"));
+    }
+
+    /// Осыпь землёй можно и поставить, и сделать потом.
+    #[test]
+    fn a_prop_can_be_made_ground_when_placed_and_later() {
+        let all = tools();
+        for name in ["add_object", "edit_object"] {
+            let t = all.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("нет {name}"));
+            assert_eq!(t["inputSchema"]["properties"]["ground"]["type"], "boolean", "{name}");
+        }
     }
 
     #[test]

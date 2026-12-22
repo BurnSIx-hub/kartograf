@@ -801,6 +801,9 @@ pub fn roof_scene(r: &Roof3) -> Option<(Scene3d, [[f32; 3]; 2])> {
 
 /// Круча рельефа: треугольник сетки высот круче этого (косинус наклона) — бок обрыва.
 const STEEP: f32 = 0.6;
+/// Треугольник рядом с кручей с таким перепадом (в клетках) — тоже круча: иначе в борту обрыва
+/// оставались бы вырезы с картинкой пола.
+const STEEP_EDGE: f32 = 0.15;
 /// Картинка кручи повторяется по высоте через столько клеток.
 const CLIFF_PERIOD: f32 = 1.0;
 
@@ -819,27 +822,41 @@ fn field_mesh(f: &Field, size: [f32; 2], y0: f32, cliff: Option<f32>) -> (Mesh, 
             m.v.push(Vertex { p: [x, y0 + h(ii, jj), z], n, uv: [x / size[0].max(1e-6), z / size[1].max(1e-6)] });
         }
     }
+    // Треугольники сетки и нормаль каждого.
+    let mut tris: Vec<([u32; 3], [f32; 3])> = Vec::with_capacity(f.w * f.h * 2);
     for j in 0..f.h.saturating_sub(1) {
         for i in 0..f.w.saturating_sub(1) {
             let a = (j * f.w + i) as u32;
             let (b, c, d) = (a + 1, a + 1 + f.w as u32, a + f.w as u32);
-            // Лицом вверх: x — вправо, z — на юг.
-            for t in [[a, d, c], [a, c, b]] {
+            // Лицом вверх: x — вправо, z — на юг. Клетка режется по той диагонали, где высоты ближе:
+            // по одной и той же край ямы на двух бортах из четырёх шёл бы пилой.
+            let y = |k: u32| m.v[k as usize].p[1];
+            let halves = if (y(a) - y(c)).abs() <= (y(b) - y(d)).abs() { [[a, d, c], [a, c, b]] } else { [[a, d, b], [d, c, b]] };
+            for t in halves {
                 let p = t.map(|i| m.v[i as usize].p);
                 let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
                 let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
                 let n = norm3([e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]);
-                let n = if n[1] < 0.0 { n.map(|v| -v) } else { n };
-                match cliff.filter(|_| n[1] < STEEP) {
-                    // Круча: по ширине — по той оси карты, вдоль которой склон тянется.
-                    Some(aspect) => {
-                        let along = |q: [f32; 3]| if n[0].abs() > n[2].abs() { q[2] } else { q[0] };
-                        let uv = p.map(|q| [along(q) / (CLIFF_PERIOD * aspect), -(q[1] - y0) / CLIFF_PERIOD]);
-                        tri(&mut steep, p, n, uv);
-                    }
-                    None => m.idx.extend(t),
-                }
+                tris.push((t, if n[1] < 0.0 { n.map(|v| -v) } else { n }));
             }
+        }
+    }
+    let edges = |t: &[u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].map(|(a, b)| (a.min(b), a.max(b)));
+    let rim: std::collections::HashSet<(u32, u32)> = match cliff {
+        Some(_) => tris.iter().filter(|(_, n)| n[1] < STEEP).flat_map(|(t, _)| edges(t)).collect(),
+        None => Default::default(),
+    };
+    for (t, n) in tris {
+        let p = t.map(|i| m.v[i as usize].p);
+        let drop = p.iter().fold(f32::MIN, |h, q| h.max(q[1])) - p.iter().fold(f32::MAX, |l, q| l.min(q[1]));
+        match cliff.filter(|_| n[1] < STEEP || drop > STEEP_EDGE && edges(&t).iter().any(|e| rim.contains(e))) {
+            // Круча: по ширине — по той оси карты, вдоль которой склон тянется.
+            Some(aspect) => {
+                let along = |q: [f32; 3]| if n[0].abs() > n[2].abs() { q[2] } else { q[0] };
+                let uv = p.map(|q| [along(q) / (CLIFF_PERIOD * aspect), -(q[1] - y0) / CLIFF_PERIOD]);
+                tri(&mut steep, p, n, uv);
+            }
+            None => m.idx.extend(t),
         }
     }
     (m, steep)
@@ -1566,6 +1583,20 @@ mod tests {
         let mut plain = storey(Vec::new(), Vec::new());
         plain.ground.relief = Some(Field { w: 9, h: 3, step: 0.5, data: (0..27).map(|k| if k % 9 >= 5 { 1.0 } else { 0.0 }).collect() });
         assert_eq!(build([4.0, 1.0], &[plain]).nodes.iter().find(|n| n.name == "floor_1").unwrap().prims.len(), 1);
+    }
+
+    #[test]
+    fn a_slanting_edge_of_a_pit_is_cut_along_it_both_ways() {
+        // Край ямы наискосок, в одну сторону и в другую: круча — ровная полоса, без зубцов,
+        // то есть у обеих карт одинаковая.
+        let steep = |mirror: bool| {
+            let h = |i: usize, j: usize| if (if mirror { 8 - i } else { i }) + j > 8 { -1.0 } else { 0.0 };
+            let f = Field { w: 9, h: 9, step: 0.5, data: (0..81).map(|k| h(k % 9, k / 9)).collect() };
+            let (_, m) = field_mesh(&f, [4.0, 4.0], 0.0, Some(4.0));
+            assert!(faces_follow_normals(&m));
+            m.idx.len() / 3
+        };
+        assert_eq!(steep(false), steep(true));
     }
 
     #[test]

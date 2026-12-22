@@ -538,6 +538,10 @@ pub struct Prop {
     /// Предмет можно осмотреть (🔥 Cinema): зона — по контуру его картинки.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspect: Option<Inspect>,
+    /// Часть земли: камешек осыпи, пучок травы, намёт. Своего тайла в Foundry нет — лежит
+    /// в картинке карты вместе с тенью; для «Проверки» это земля, а не вещь.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ground: bool,
 }
 
 /// Проверка навыка у зоны осмотра (`checkMode` поведения «🔥 Осмотр»).
@@ -1104,6 +1108,18 @@ pub fn has_trunk(key: &str) -> bool {
     key == crate::library::TREE || lower.contains("tree") || lower.contains("дерев") || model_tree(key)
 }
 
+/// Ель, сосна, пихта: крона начинается у самой земли и сходится к вершине.
+pub fn conifer(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    lower.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "fir" | "spruce" | "pine" | "conifer" | "ель" | "сосна" | "пихта"))
+}
+
+/// Пальма: листья веером, тень от них — звёздочкой.
+pub fn palm(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    lower.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "palm" | "пальма"))
+}
+
 /// Куст: в Foundry уходит тайлом, который качает ветер «Wild Canvas», как крону.
 pub fn bush_by_name(key: &str) -> bool {
     // Ключ своей папки — путь Windows с `\`: папку `bushes` иначе не узнать.
@@ -1490,6 +1506,12 @@ impl Prop {
         self.canopy.unwrap_or_else(|| name_traits(&self.asset).canopy)
     }
 
+    /// Часть земли ([`Prop::ground`]) в картинке карты. Крона и кладка над стенами ею не бывают:
+    /// у них своё место в Foundry.
+    pub fn in_ground(&self) -> bool {
+        self.ground && !self.is_canopy() && !self.with_walls()
+    }
+
     /// В Foundry — своим тайлом в родном разрешении картинки, а не в фоне:
     /// в фоне масштаба сцены (часто 100 точек на клетку) предмет мылится.
     /// Кроме крон, кустов, навесов и белья (у них свой тайл) и плоского на полу
@@ -1506,7 +1528,7 @@ impl Prop {
         // Целиком под водой — лежит на дне, в картинке карты: вода «Wild Canvas» идёт поверх.
         // Наполовину в воде — тайлом идёт сухой верх, низ остаётся в фоне.
         let on_bottom = self.sunk() >= 1.0;
-        !on_bottom && !self.is_canopy() && !t.bush && !t.awning && !t.line && !t.bridge && (!t.flat || over_stairs || alive)
+        !on_bottom && !self.in_ground() && !self.is_canopy() && !t.bush && !t.awning && !t.line && !t.bridge && (!t.flat || over_stairs || alive)
     }
 
     /// Слой «над стенами» — колонны, столбики перил: в Foundry они в тайле стен
@@ -3266,14 +3288,14 @@ mod tests {
         // за край и возвращается, — двумя кусками.
         m.walls.push(Wall { points: vec![[1.0, 0.5], [1.0, 8.0]], closed: false, bends: vec![0.0], low: true, style: None });
         m.walls.push(Wall { points: vec![[3.0, 7.0], [3.0, 2.0], [5.0, 2.0], [5.0, 7.0]], closed: false, bends: vec![0.0, 0.3, 0.0], low: false, style: None });
-        m.props.push(Prop { asset: "x".into(), pos: [2.5, 6.5], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+        m.props.push(Prop { asset: "x".into(), pos: [2.5, 6.5], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
         m.roofs.push(Roof::new([1.0, 1.0], [3.0, 2.0], RoofShape::Flat, "r".into()));
         let mut deck = m.new_level();
         deck.props.push(m.props[0].clone());
         m.levels.push(deck);
         // Верёвка для белья серединой выше полосы — уходит, фонарь серединой в полосе — остаётся.
-        m.props.push(Prop { asset: "line".into(), pos: [4.0, 4.6], size: [1.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
-        m.props.push(Prop { asset: "lamp".into(), pos: [4.0, 5.3], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+        m.props.push(Prop { asset: "line".into(), pos: [4.0, 4.6], size: [1.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
+        m.props.push(Prop { asset: "lamp".into(), pos: [4.0, 5.3], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
         let c = m.crop_all(0, 5, 6, 3);
         assert_eq!((c.width, c.height), (6, 3));
         assert_eq!(c.props.iter().map(|p| (p.asset.as_str(), (p.pos[1] * 10.0).round())).collect::<Vec<_>>(), vec![("x", 15.0), ("lamp", 3.0)]);
@@ -3296,7 +3318,7 @@ mod tests {
         m.rooms.set(crate::mask::RES + 1, crate::mask::RES * 1 + 1, 255);
         m.walls.push(Wall { points: vec![[0.0, 0.0], [4.0, 0.0]], closed: false, bends: Vec::new(), low: false, style: None });
         m.portals.push(Portal { a: [1.0, 3.0], b: [2.0, 3.0], kind: PortalKind::Door, asset: None, frame: None });
-        m.props.push(Prop { asset: "x".into(), pos: [3.5, 1.5], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+        m.props.push(Prop { asset: "x".into(), pos: [3.5, 1.5], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
         m.roofs.push(Roof::new([1.0, 1.0], [3.0, 2.0], RoofShape::Flat, "r".into()));
         m.edge_looks.insert((64, 0), 1);
         let mut deck = m.new_level();
@@ -3448,7 +3470,7 @@ mod tests {
         assert!(afloat_by_name("pack:fa|textures/objects/Paper_Sheet_A_White_1x1.webp") && !afloat_by_name("pack:fa|textures/objects/Barrel_Wood_Dark_A_1x1.webp"));
         // Вентилятор в полу плоский, но живой: своим тайлом (иначе «Wild Canvas» нечего
         // крутить), без своей тени. Ковёр — плоский и неживой: остаётся в картинке карты.
-        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [2.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [2.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         let fan = prop("set:cyberpunk/objects/Floor_Fan_Industrial_A_2x2.webp");
         assert!(flat_by_name(&fan.asset) && fan.own_tile() && !fan.carries_shadow());
         assert!(!prop("pack:fa|textures/objects/Rug_Rectangle_C1_Colorable_3x2.webp").own_tile());
@@ -3461,9 +3483,25 @@ mod tests {
         assert!(!crane.carries_shadow(), "кран над крышами — своей тени в тайле у него нет");
     }
 
+    /// Осыпь и трава под ногами — земля: своего тайла нет. Кроне и камню над стенами
+    /// землёй не быть: у них своё место в Foundry.
+    #[test]
+    fn ground_props_stay_in_the_picture() {
+        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: true };
+        let stone = prop("pack:fa|textures/objects/Rock_Slate_A1_1x1.webp");
+        assert!(stone.in_ground() && !stone.own_tile() && !stone.carries_shadow() && stone.casts_shadow());
+        assert!(Prop { ground: false, ..stone.clone() }.own_tile());
+        assert!(!Prop { canopy: Some(true), ..stone.clone() }.in_ground());
+        assert!(!Prop { layer: Some(ABOVE_WALLS), ..stone.clone() }.in_ground());
+        // В файл пишется только у земли: прежние карты не меняются.
+        let json = serde_json::to_string(&stone).unwrap();
+        assert!(json.contains(r#""ground":true"#) && serde_json::from_str::<Prop>(&json).unwrap().ground);
+        assert!(!serde_json::to_string(&Prop { ground: false, ..stone }).unwrap().contains("ground"));
+    }
+
     #[test]
     fn bridges_are_baked_under_walls_not_own_tiles() {
-        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [3.0, 4.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [3.0, 4.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         assert!(!prop("C:/a/objects/bridges/Bridge_Boardwalk_Platform_A_5x4.webp").own_tile());
         assert!(!prop("pack:fa|textures/objects/Log_Bridge_Wood_Dark_A1_11x4.webp").own_tile());
         // Мост тень бросает, как раньше.
@@ -3570,7 +3608,7 @@ mod tests {
 
     #[test]
     fn lights_and_canopies_by_name_and_by_hand() {
-        let prop = |asset: &str| Prop { asset: asset.into(), pos: [0.0, 0.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let prop = |asset: &str| Prop { asset: asset.into(), pos: [0.0, 0.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         assert_eq!(prop("builtin:campfire").light(), Some(Glow::Campfire));
         assert_eq!(prop("builtin:street_lamp").light(), Some(Glow::Lamp));
         assert_eq!(prop("pack:fa.dungeondraft_pack|textures/objects/Fire_Pit_Stone_A_1x1.webp").light(), Some(Glow::Campfire));
@@ -3785,7 +3823,7 @@ mod tests {
 
     #[test]
     fn rotated_prop_hit_test() {
-        let p = Prop { asset: "x".into(), pos: [5.0, 5.0], size: [4.0, 1.0], rot: 90.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let p = Prop { asset: "x".into(), pos: [5.0, 5.0], size: [4.0, 1.0], rot: 90.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         assert!(p.contains([5.0, 6.8]), "повёрнут на 90°: длинная сторона по вертикали");
         assert!(!p.contains([6.8, 5.0]));
         let c = p.corners();

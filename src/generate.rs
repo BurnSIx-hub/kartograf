@@ -67,10 +67,13 @@ pub enum Kind {
     /// Покои ярла: длинный дом с залом, очагом и троном.
     #[serde(alias = "ярл", alias = "покои", alias = "покои_ярла", alias = "longhouse", alias = "длинный_дом")]
     Jarl,
+    /// Руины под открытым небом: бывший монастырь, застава или храм на лугу, в снегу, в песках.
+    #[serde(alias = "руины", alias = "развалины")]
+    Ruins,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [Kind::Dungeon, Kind::Cave, Kind::Forest, Kind::Town, Kind::Walls, Kind::House, Kind::Tavern, Kind::Jarl, Kind::Church, Kind::Arena, Kind::Cyber];
+    pub const ALL: [Kind; 12] = [Kind::Dungeon, Kind::Cave, Kind::Forest, Kind::Ruins, Kind::Town, Kind::Walls, Kind::House, Kind::Tavern, Kind::Jarl, Kind::Church, Kind::Arena, Kind::Cyber];
 
     /// Растёт от входа комнатами и коридорами: подземелье и киберпанк.
     pub fn grows(self) -> bool {
@@ -84,6 +87,7 @@ impl Kind {
             Kind::Dungeon => "dungeon-1",
             Kind::Cave => o.cave.ambience(),
             Kind::Forest | Kind::House | Kind::Tavern | Kind::Church | Kind::Jarl => o.season.ambience(),
+            Kind::Ruins => o.ruin_place.ambience(),
             Kind::Town | Kind::Walls | Kind::Arena | Kind::Cyber => "town-1",
         }
     }
@@ -110,6 +114,7 @@ impl Kind {
             Kind::Church => "Церковь",
             Kind::Walls => "Городская стена",
             Kind::Jarl => "Покои ярла",
+            Kind::Ruins => "Руины",
         }
     }
 }
@@ -139,11 +144,14 @@ pub struct Options {
     pub dungeon: crate::plan::DungeonKind,
     /// Лес: ровно, холмы, обрыв.
     pub hills: crate::plan::Hills,
+    /// Руины: где стоят и что это было.
+    pub ruin_place: crate::plan::RuinPlace,
+    pub ruin: crate::plan::RuinKind,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { kind: Kind::Dungeon, fill: true, density: 0.5, rooms: 8, min_size: 5, max_size: 10, loops: 0.1, seed: String::new(), library: false, season: crate::plan::Season::Summer, cave: crate::plan::CaveKind::Stone, district: crate::plan::District::Mixed, dungeon: crate::plan::DungeonKind::Crypt, hills: crate::plan::Hills::Auto }
+        Self { kind: Kind::Dungeon, fill: true, density: 0.5, rooms: 8, min_size: 5, max_size: 10, loops: 0.1, seed: String::new(), library: false, season: crate::plan::Season::Summer, cave: crate::plan::CaveKind::Stone, district: crate::plan::District::Mixed, dungeon: crate::plan::DungeonKind::Crypt, hills: crate::plan::Hills::Auto, ruin_place: crate::plan::RuinPlace::Meadow, ruin: crate::plan::RuinKind::Auto }
     }
 }
 

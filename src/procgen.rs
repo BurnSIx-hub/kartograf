@@ -81,6 +81,8 @@ mod church;
 mod walls;
 #[path = "jarl.rs"]
 mod jarl;
+#[path = "ruins.rs"]
+mod ruins;
 #[path = "osm.rs"]
 pub mod osm;
 
@@ -411,7 +413,7 @@ fn tree_slot(season: Season) -> &'static str {
 
 fn drop_pick(m: &mut Map, p: &Pick, pos: [f32; 2], rot: f32, scale: f32) {
     let scale = natural(p, scale);
-    m.props.push(Prop { asset: p.key.clone(), pos, size: p.size, rot, scale, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+    m.props.push(Prop { asset: p.key.clone(), pos, size: p.size, rot, scale, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
 }
 
 /// Пролёт вниз из ступеней FA: сколько их, шаг между ними, длина и яркость самой нижней.
@@ -2983,6 +2985,7 @@ pub fn build(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result
         Kind::Church => church::church(m, p, &mut rng, &mut warnings),
         Kind::Walls => walls::town_wall(m, p, &mut rng, &mut warnings),
         Kind::Jarl => jarl::jarl(m, p, &mut rng, &mut warnings),
+        Kind::Ruins => ruins::ruins(m, p, &mut warnings),
     };
     wall_up_secrets(m);
     mood(m, p);
@@ -3278,7 +3281,7 @@ mod tests {
     /// Ключ `set:`, `pack:`, путь к файлу или несуществующий `builtin:` — дыра на карте.
     #[test]
     fn every_generator_uses_only_builtin_pictures() {
-        use crate::plan::{CaveKind, District, DungeonKind, Hills, Season};
+        use crate::plan::{CaveKind, District, DungeonKind, Hills, RuinKind, RuinPlace, Season};
         fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
             match v {
                 serde_json::Value::String(s) => {
@@ -3301,6 +3304,7 @@ mod tests {
                 Kind::Cave => variants.extend(CaveKind::ALL.map(|cave| Options { cave, ..base.clone() })),
                 Kind::Dungeon => variants.extend(DungeonKind::ALL.map(|dungeon| Options { dungeon, ..base.clone() })),
                 Kind::Town => variants.extend(District::ALL.into_iter().flat_map(|district| Season::ALL.map(|season| Options { district, season, ..base.clone() }))),
+                Kind::Ruins => variants.extend(RuinPlace::ALL.into_iter().flat_map(|ruin_place| RuinKind::ALL.map(|ruin| Options { ruin_place, ruin, ..base.clone() }))),
                 Kind::Forest => variants.extend(Season::ALL.into_iter().flat_map(|season| Hills::ALL.map(|hills| Options { season, hills, ..base.clone() }))),
                 _ => variants.extend(Season::ALL.map(|season| Options { season, ..base.clone() })),
             }

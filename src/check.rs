@@ -203,6 +203,7 @@ const SKIP: &[&str] = &[
 /// на столе, жилец и солома в клетке.
 const PARTS: &[(&str, &str)] = &[
     ("Cannon_Base", "Cannon_Metal"),
+    ("Pillar_Stone", "Rubble_Brick"),
     ("Mast_Wood", "Rigging_Mast"),
     ("Railing_", "Railing_"),
     ("Stairs_", "Stairs_Railing"),
@@ -226,14 +227,17 @@ const PARTS: &[(&str, &str)] = &[
     ("Cage_Metal", "Skeleton_"),
     ("Cage_Metal", "Hay_Pile"),
 ];
+/// Живое и дикое: растёт сквозь осыпь и друг на друге, а за краем карты продолжается, как лес.
+/// Сверяется с начала слова ([`Ctx::wild`]): `Redrock_` — камень алтаря, а не валун.
+const WILD: &[&str] = &["Bush", "Fern", "Grass", "Weed", "Flower", "Ivy", "Vine_", "Plant_", "Cactus", "Boulder", "Rock_", "Sage_", "Tumbleweed", "Валун", "Куст"];
 /// Завал: обломки камня, балки, лом и брёвна штабелем лежат грудой — так и задумано.
-const HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_", "Pillar_Broken", "Обломки"];
+const HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_", "Pillar_Broken", "Beam_Wood", "Обломки"];
 /// Завал, который сам себе стена: о проходе, перекрытом им, не говорится. Сломанная колонна и
 /// встроенные обломки — вещи помельче, и мимо них должно быть где пройти.
 const P_HEAP: &[&str] = &["Rubble_", "Debris_", "Scrap_Metal", "Beam_Metal", "IBeam_Metal", "Fir_Log_Snowy_B", "Crystal_"];
 /// Кладут поверх другого: сеть на груз, цепь на ящик, подстилку в клетку, саван на доску, покров на алтарь, крылья на статую (у FA они отдельной деталью);
 /// паутина затягивает коконы и камни.
-const ON_TOP: &[&str] = &["Net_01", "Chain_Metal", "Bedroll", "Shroud", "Bandage", "Candle", "Tang_Metal_Molten", "Altar_Runner", "Cobweb", "Spider_Web", "_Wings_"];
+const ON_TOP: &[&str] = &["Net_01", "Chain_Metal", "Bedroll", "Shroud", "Bandage", "Candle", "Tang_Metal_Molten", "Altar_Runner", "Cobweb", "Spider_Web", "_Wings_", "Snow_Edge", "Snow_Pile", "Sand_Yellow_Pile", "Arrow_Volley"];
 /// У двери не мешает: плоское на полу, брошенный инструмент, настенная лампа, нарисованная тень (тьма хода, тень под навесом).
 const DOOR_FLAT: &[&str] = &["Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Shadow_", "Blood_Splatter", "Pickaxe", "Shovel"];
 /// Крона над стеной — не предмет поперёк неё; труба входит в дом сквозь стену.
@@ -243,7 +247,7 @@ const P_FLAT: &[&str] = &[
     "Rug", "Door_Mat", "Steam", "Track_", "Manhole", "Floor_", "Landing_Pad", "Propeller_Wood", "Wall_Lamp", "Alarm_Light", "Decal_", "Shadow_", "Puddle", "Blood_Splatter", "Stairs",
     "Ladder", "Hatch", "Trapdoor", "Tree", "Дерево", "Bush", "Reeds_", "Cattail", "Lilypad", "Fern", "Grass", "Pipe_Brass", "Chandelier", "Net_01", "Rope",
     "Chain_Metal", "Cable", "Sunken", "Paper", "Clothes_Line", "Hammock", "Tarp", "Awning", "Banner", "Flag", "Rigging", "Windsock", "Sail_", "Cliff_Entrance",
-    "Cobweb", "Spider_Web", "Bedroll", "Pickaxe", "Shovel",
+    "Cobweb", "Spider_Web", "Bedroll", "Pickaxe", "Shovel", "Arrow_Volley", "Skeleton_Humanoid",
 ];
 /// Провал в полу: мимо него обходят.
 const PIT: &[&str] = &["Тень ямы"];
@@ -452,6 +456,12 @@ impl<'a> Ctx<'a> {
         words.iter().any(|w| self.low[k].contains(&w.to_lowercase()))
     }
 
+    /// Растение или валун: слово из [`WILD`] начинает слово имени.
+    fn wild(&self, k: usize) -> bool {
+        let name = &self.low[k];
+        WILD.iter().any(|w| name.match_indices(&w.to_lowercase()).any(|(i, _)| !name[..i].ends_with(char::is_alphabetic)))
+    }
+
     fn bridge(&self, k: usize) -> bool {
         is_bridge(&self.low[k])
     }
@@ -589,6 +599,12 @@ fn pipes(c: &mut Ctx) {
     }
 }
 
+/// Осыпь на осыпи, заросли на осыпи и заросли в зарослях.
+fn loose(c: &Ctx, a: usize, b: usize) -> bool {
+    let any = |k: usize| c.has(k, HEAP) || c.wild(k);
+    any(a) && any(b)
+}
+
 /// Знамя висит на стене, а осыпь лежит под ним на полу.
 fn hung(c: &Ctx, a: usize, b: usize) -> bool {
     let over = |x: usize, y: usize| c.has(x, &["Banner"]) && c.has(y, HEAP);
@@ -635,7 +651,7 @@ fn overlaps(c: &mut Ctx) {
             if PARTS.iter().any(|&(x, y)| c.has(a, &[x]) && c.has(b, &[y]) || c.has(a, &[y]) && c.has(b, &[x])) {
                 continue;
             }
-            if c.has(a, ON_TOP) || c.has(b, ON_TOP) || c.has(a, HEAP) && c.has(b, HEAP) || hung(c, a, b) || beam_run(c, a, b) {
+            if c.has(a, ON_TOP) || c.has(b, ON_TOP) || loose(c, a, b) || hung(c, a, b) || beam_run(c, a, b) {
                 continue;
             }
             // Мелочь на столе (книги, свечи, черепа, ступка, чашки) — так и задумано.
@@ -854,8 +870,8 @@ fn street_and_house(c: &mut Ctx, g: &Grid) {
 fn edge_and_labels(c: &mut Ctx) {
     let (w, h) = (c.inp.width, c.inp.height);
     for k in 0..c.inp.objs.len() {
-        // Крона за краем карты — нормально; рельсы и темнота штольни уходят за край — рудник там продолжается.
-        if c.has(k, &["Tree", "Дерево"]) || c.o(k).canopy || c.has(k, &["Track_", "Shadow_"]) {
+        // Крона, куст, валун за краем карты — нормально; рельсы и темнота штольни уходят за край — рудник там продолжается.
+        if c.has(k, &["Tree", "Дерево"]) || c.o(k).canopy || c.has(k, &["Track_", "Shadow_"]) || c.wild(k) {
             continue;
         }
         let b = bbox(c.o(k), 0.8, 0.0);
@@ -1614,6 +1630,22 @@ mod tests {
         let over = |under: &str| run(&inp(under)).iter().any(|i| i.kind == Kind::Overlap);
         assert!(!over("Rubble_Stone_A1_2x1"), "осыпь под знаменем — не наложение");
         assert!(over("Crate_Wood_A1_2x1"), "ящик на месте знамени — наложение");
+    }
+
+    #[test]
+    fn wild_growth_covers_a_heap_and_leaves_the_map() {
+        let pair = |a: &str, b: &str| Input { width: 20.0, height: 16.0, objs: vec![obj(0, a, 7.0, 8.0, 2.0, 2.0, 300), obj(1, b, 7.0, 8.1, 2.0, 2.0, 300)], ..Default::default() };
+        for (a, b) in [("Bush_Green_A1_2x2", "Rubble_Pile_Stone_A1_2x2"), ("Desert_Boulder_Stone_A1_2x2", "Bush_Green_A1_2x2"), ("Arctic_Snow_Pile_A8_2x2", "Crate_Wood_A1_2x2")] {
+            assert!(!kinds(&pair(a, b)).contains(&Kind::Overlap), "{a} и {b} — не наложение");
+        }
+        // Куст на ящике и кадка на кадке — по-прежнему наложение.
+        // Красный камень (`Redrock_`) — не валун, уборная (`Privy_`) — не плющ.
+        for (a, b) in [("Bush_Green_A1_2x2", "Crate_Wood_A1_2x2"), ("Planter_Box_A1_2x2", "Planter_Box_A2_2x2"), ("Altar_Stone_Redrock_A_2x2", "Sarcophagus_Stone_Redrock_A1_2x2"), ("Privy_Stone_Slate_A1_2x2", "Rubble_Pile_Stone_A1_2x2")] {
+            assert!(kinds(&pair(a, b)).contains(&Kind::Overlap), "{a} и {b} — наложение");
+        }
+        let edge = |name: &str| Input { width: 20.0, height: 16.0, objs: vec![obj(0, name, 19.9, 8.0, 2.0, 2.0, 300)], ..Default::default() };
+        assert!(!kinds(&edge("Rock_Stone_Mossy_A1_2x2")).contains(&Kind::Edge) && kinds(&edge("Crate_Wood_A1_2x2")).contains(&Kind::Edge));
+        assert!(kinds(&edge("Statue_Stone_Redrock_A1_2x2")).contains(&Kind::Edge) && !kinds(&edge("Tumbleweed_Wood_Light_A1_2x2")).contains(&Kind::Edge));
     }
 
     #[test]

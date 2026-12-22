@@ -1279,7 +1279,7 @@ pub(super) fn drawn(index: usize, p: &Prop) -> check::Obj {
 }
 
 /// Карта глазами окна «Проверка»: те же правила по тем же картинкам, только без подписей.
-pub(super) fn audit(m: &Map, room_walls: &[([f64; 2], [f64; 2])]) -> Vec<check::Issue> {
+pub(in crate::procgen) fn audit(m: &Map, room_walls: &[([f64; 2], [f64; 2])]) -> Vec<check::Issue> {
     check::run(&view(m, room_walls.iter().copied(), &|_| true))
 }
 
@@ -1287,7 +1287,7 @@ pub(super) fn audit(m: &Map, room_walls: &[([f64; 2], [f64; 2])]) -> Vec<check::
 fn view(m: &Map, room_walls: impl Iterator<Item = ([f64; 2], [f64; 2])>, there: &dyn Fn([f64; 2]) -> bool) -> check::Input {
     let pt = |q: [f32; 2]| [q[0] as f64, q[1] as f64];
     let edge = |q: [f64; 2]| q.map(|v| (v * 100.0).round() / 100.0);
-    let objs = m.props.iter().enumerate().filter(|(_, p)| there(pt(p.pos))).map(|(i, p)| drawn(i, p)).collect();
+    let objs = m.props.iter().enumerate().filter(|(_, p)| !p.ground && there(pt(p.pos))).map(|(i, p)| drawn(i, p)).collect();
     check::Input {
         width: m.width as f64,
         height: m.height as f64,

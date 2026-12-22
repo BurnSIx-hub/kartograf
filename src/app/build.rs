@@ -54,16 +54,23 @@ impl App {
                 self.map.seed = plan.seed.clone();
                 // Время года — у всего, что под открытым небом, кроме пещеры и подземелья.
                 let outdoor = matches!(plan.kind, generate::Kind::Forest | generate::Kind::Town | generate::Kind::Walls | generate::Kind::House | generate::Kind::Tavern | generate::Kind::Arena | generate::Kind::Church | generate::Kind::Jarl);
+                let ruins = (plan.kind == generate::Kind::Ruins).then_some(plan.options.ruin_place);
                 self.map.particles = match plan.kind {
                     _ if outdoor => plan.options.season.particles(),
                     generate::Kind::Cave => plan.options.cave.particles(),
                     _ => "",
                 }
                 .to_owned();
-                self.map.weather = if outdoor { plan.options.season.weather().to_owned() } else { String::new() };
+                self.map.weather = match ruins {
+                    Some(place) => place.weather().to_owned(),
+                    None if outdoor => plan.options.season.weather().to_owned(),
+                    None => String::new(),
+                };
                 self.map.ambience = plan.kind.ambience(&plan.options).to_owned();
                 self.map.indoor = plan.kind.indoor().to_owned();
-                self.notice = (!r.warnings.is_empty()).then(|| format!("Построено, но: {}", r.warnings.join("; ")));
+                // Руины и покои ярла, которым не хватило места, не построены вовсе.
+                let lead = if matches!(plan.kind, generate::Kind::Ruins | generate::Kind::Jarl) && r.count == 0 { "Не построено" } else { "Построено, но" };
+                self.notice = (!r.warnings.is_empty()).then(|| format!("{lead}: {}", r.warnings.join("; ")));
                 self.edges_dirty = true;
                 Some(r)
             }
@@ -109,6 +116,7 @@ impl App {
                 generate::Kind::Church => "частей",
                 generate::Kind::Walls => "построек",
                 generate::Kind::Jarl => "комнат",
+                generate::Kind::Ruins => "помещений",
             }));
         }
         true

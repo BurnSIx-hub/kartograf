@@ -942,7 +942,31 @@ pub fn tree_shade(m: &map::Map, solid: bool) -> Option<crate::mask::Mask> {
         let c = [p.pos[0] + dir[0] * reach, p.pos[1] + dir[1] * reach];
         let (r, soft) = (d * 0.42, d * 0.16);
         let o = r + soft;
-        paint([c[0] - o, c[1] - o], [c[0] + o, c[1] + o], &|q| dark * ((o - dist(q, c)) / (2.0 * soft)).clamp(0.0, 1.0));
+        // У ели ветви от самой земли: тень — клин от дерева к вершине, а не круг на ножке.
+        if map::conifer(&p.asset) {
+            let tip = [p.pos[0] + dir[0] * reach * 0.8, p.pos[1] + dir[1] * reach * 0.8];
+            let ab = [tip[0] - p.pos[0], tip[1] - p.pos[1]];
+            let (lo, hi) = ([p.pos[0].min(tip[0]) - o, p.pos[1].min(tip[1]) - o], [p.pos[0].max(tip[0]) + o, p.pos[1].max(tip[1]) + o]);
+            paint(lo, hi, &|q| {
+                let t = (((q[0] - p.pos[0]) * ab[0] + (q[1] - p.pos[1]) * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-6)).clamp(0.0, 1.0);
+                let e = dist(q, [p.pos[0] + ab[0] * t, p.pos[1] + ab[1] * t]);
+                let (r, soft) = (r * (1.0 - 0.9 * t), soft * (1.0 - 0.5 * t));
+                dark * ((r + soft - e) / (2.0 * soft)).clamp(0.0, 1.0)
+            });
+            continue;
+        }
+        // Пальма — веер листьев: тень звёздочкой, а не сплошным кругом.
+        let fan = map::palm(&p.asset);
+        let turn = p.rot.to_radians();
+        paint([c[0] - o, c[1] - o], [c[0] + o, c[1] + o], &|q| {
+            let (o, soft) = if fan {
+                let leaf = (3.5 * ((q[1] - c[1]).atan2(q[0] - c[0]) - turn)).cos().abs();
+                (o * (0.4 + 0.6 * leaf), soft * 0.7)
+            } else {
+                (o, soft)
+            };
+            dark * ((o - dist(q, c)) / (2.0 * soft)).clamp(0.0, 1.0)
+        });
         // Ствол: полоска от дерева до тени кроны, к кроне тает в неё.
         let half = (d * 0.04).max(0.08);
         let (a, b) = (p.pos, [c[0] - dir[0] * r * 0.5, c[1] - dir[1] * r * 0.5]);
@@ -2186,7 +2210,7 @@ mod tests {
     #[test]
     fn tree_shadow_lies_beside_the_crown_and_not_under_roofs() {
         let mut m = map::Map::new(30, 30);
-        let tree = |pos: [f32; 2]| map::Prop { asset: crate::library::TREE.into(), pos, size: [4.0, 4.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let tree = |pos: [f32; 2]| map::Prop { asset: crate::library::TREE.into(), pos, size: [4.0, 4.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         m.props.push(tree([6.0, 6.0]));
         m.props.push(tree([18.0, 6.0]));
         // Дом с плоской крышей там, куда легла бы тень второго дерева.
@@ -2204,6 +2228,21 @@ mod tests {
         let mut shaded = m.clone();
         shaded.shade = Some(crate::mask::Mask::filled(m.rooms.w, m.rooms.h, 200));
         assert_eq!(tree_shade(&shaded, false).map_or(0, |s| s.values().max().unwrap_or(0)), 0);
+        // У ели тень начинается у ствола и сходится к вершине.
+        let mut m2 = map::Map::new(30, 30);
+        m2.props.push(map::Prop { asset: "pack:x|textures/objects/Arctic_Fir_Tree_Snow_Large_A1_4x4.webp".into(), canopy: Some(true), ..tree([6.0, 6.0]) });
+        let s = tree_shade(&m2, false).expect("тени ели нет");
+        let at = |k: f32, side: f32| s.get(((6.0 + dir[0] * k - dir[1] * side) * res) as isize, ((6.0 + dir[1] * k + dir[0] * side) * res) as isize);
+        assert!(at(1.0, 1.0) > 40 && at(2.6, 0.0) > 40, "клин тени: {} {}", at(1.0, 1.0), at(2.6, 0.0));
+        assert_eq!((at(2.9, 1.3), at(5.0, 0.0)), (0, 0), "к вершине тень не сошлась");
+        // У пальмы между листьями светло: тень меньше круга той же кроны.
+        let dark = |asset: &str| {
+            let mut m = map::Map::new(30, 30);
+            m.props.push(map::Prop { asset: asset.into(), canopy: Some(true), ..tree([6.0, 6.0]) });
+            tree_shade(&m, false).expect("тени нет").values().map(|v| v as u64).sum::<u64>()
+        };
+        let (palm, oak) = (dark("pack:x|textures/objects/Palm_Tree_Green1_A1_4x4.webp"), dark("pack:x|textures/objects/Tree_Green_A1_4x4.webp"));
+        assert!(palm * 10 < oak * 8 && palm * 10 > oak * 3, "тень пальмы {palm}, дуба {oak}");
         m.shadows.on = false;
         assert!(tree_shade(&m, false).is_none());
     }

@@ -27,6 +27,7 @@ use crate::plan::DungeonKind;
 mod crypt;
 #[path = "staging.rs"]
 mod staging;
+pub(super) use staging::audit;
 #[path = "prison.rs"]
 mod prison;
 #[path = "temple.rs"]

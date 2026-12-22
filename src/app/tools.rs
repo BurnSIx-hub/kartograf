@@ -586,7 +586,7 @@ impl App {
         if inspect.is_some() {
             self.ensure_inspect_file();
         }
-        self.map.props.push(Prop { asset, pos, size, rot, scale, shadow, light, canopy, layer, tint, open: None, glow, sunk, flip: a["flip"].as_bool().unwrap_or(false), inspect });
+        self.map.props.push(Prop { asset, pos, size, rot, scale, shadow, light, canopy, layer, tint, open: None, glow, sunk, flip: a["flip"].as_bool().unwrap_or(false), inspect, ground: a["ground"].as_bool().unwrap_or(false) });
         let i = self.map.props.len() - 1;
         self.sel = Some(Sel::Prop(i));
         let p = &self.map.props[i];
@@ -642,6 +642,9 @@ impl App {
         }
         if let Some(f) = a.get("flip").and_then(Value::as_bool) {
             p.flip = f;
+        }
+        if let Some(g) = a.get("ground").and_then(Value::as_bool) {
+            p.ground = g;
         }
         if let Some(s) = shadow {
             p.shadow = s;
@@ -1738,17 +1741,27 @@ impl App {
         }
     }
 
-    fn tool_generate(&mut self, a: &Value) -> Res {
+    pub(crate) fn tool_generate(&mut self, a: &Value) -> Res {
         let kind: generate::Kind = serde_json::from_value(a["kind"].clone()).map_err(|_| format!("kind: {}", generate::Kind::ALL.iter().map(|k| serde_json::to_string(k).unwrap_or_default()).collect::<Vec<_>>().join(", ")))?;
-        if let (Some(w), Some(h)) = (a["width"].as_u64(), a["height"].as_u64()) {
-            self.new_map(w as u32, h as u32);
-        }
         let mut o = generate::Options { kind, seed: a["seed"].as_str().map_or_else(generate::new_seed, str::to_owned), library: self.settings.gen_library, ..Default::default() };
         if let Some(d) = f(a, "density") {
             o.density = d.clamp(0.0, 1.0);
         }
         if let Some(r) = a["rooms"].as_u64() {
             o.rooms = r.clamp(1, 60) as u32;
+        }
+        if !a["place"].is_null() {
+            o.ruin_place = serde_json::from_value(a["place"].clone()).map_err(|_| "place: meadow, snow или desert")?;
+        }
+        if !a["building"].is_null() {
+            o.ruin = serde_json::from_value(a["building"].clone()).map_err(|_| "building: auto, monastery, outpost или temple")?;
+        }
+        // Новая карта — последней: ошибка в просьбе не должна стереть открытую.
+        if let (Some(w), Some(h)) = (a["width"].as_u64(), a["height"].as_u64()) {
+            let side = |v: u64| v.min(u32::MAX as u64) as u32;
+            let size = [side(w), side(h)];
+            Plan::random(&o, size).validate(size)?;
+            self.new_map(size[0], size[1]);
         }
         let n = self.generate(&o);
         Ok(json!({"built": n, "seed": o.seed, "width": self.map.width, "height": self.map.height, "note": self.notice.clone()}))
@@ -2296,7 +2309,7 @@ fn object_row(i: usize, p: &map::Prop) -> Value {
 }
 
 fn object_row_base(i: usize, p: &map::Prop, r2: impl Fn(f32) -> f32) -> Value {
-    json!({"index": i, "asset": p.asset, "name": library::label(&p.asset), "x": r2(p.pos[0]), "y": r2(p.pos[1]), "w": r2(p.size[0] * p.scale), "h": r2(p.size[1] * p.scale), "rotation": p.rot, "layer": p.layer(), "light": glow_name(p.light()), "shadow": p.casts_shadow(), "canopy": p.is_canopy(), "tint": p.tint, "recolor": library::untint(&p.asset).0, "flip": p.flip})
+    json!({"index": i, "asset": p.asset, "name": library::label(&p.asset), "x": r2(p.pos[0]), "y": r2(p.pos[1]), "w": r2(p.size[0] * p.scale), "h": r2(p.size[1] * p.scale), "rotation": p.rot, "layer": p.layer(), "light": glow_name(p.light()), "shadow": p.casts_shadow(), "canopy": p.is_canopy(), "tint": p.tint, "recolor": library::untint(&p.asset).0, "flip": p.flip, "ground": p.in_ground()})
 }
 
 /// Видимая часть предмета в клетках от его центра, до поворота: лево, верх, право, низ
@@ -2450,7 +2463,7 @@ mod tests {
 
     #[test]
     fn describe_tells_canopies_and_low_walls() {
-        let prop = |asset: &str, canopy: Option<bool>| map::Prop { asset: asset.into(), pos: [1.0, 1.0], size: [14.0, 3.0], rot: 180.0, scale: 1.0, shadow: None, light: None, canopy, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let prop = |asset: &str, canopy: Option<bool>| map::Prop { asset: asset.into(), pos: [1.0, 1.0], size: [14.0, 3.0], rot: 180.0, scale: 1.0, shadow: None, light: None, canopy, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         assert_eq!(object_row(0, &prop("objects/Sail_Yard_Light_Tan_A1_14x3.webp", Some(true)))["canopy"], json!(true), "парус, отмеченный кроной");
         assert_eq!(object_row(1, &prop("objects/Crate_Wood_Dark_A_1x1.webp", None))["canopy"], json!(false));
         // Видимая часть — в клетках: холст 2×1 в масштабе 1,5, картинка занимает его середину.

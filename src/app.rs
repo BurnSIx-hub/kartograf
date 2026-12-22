@@ -835,6 +835,7 @@ pub struct App {
     gen_cave: crate::plan::CaveKind,
     gen_district: crate::plan::District,
     gen_dungeon: crate::plan::DungeonKind,
+    gen_ruin: (crate::plan::RuinPlace, crate::plan::RuinKind),
     pub door_asset: Option<String>,
     pub door_kind: PortalKind,
     pub door_width: f32,
@@ -1109,6 +1110,7 @@ impl App {
             gen_cave: crate::plan::CaveKind::Stone,
             gen_district: crate::plan::District::Mixed,
             gen_dungeon: crate::plan::DungeonKind::Crypt,
+            gen_ruin: Default::default(),
             first_thumb: Rect::NOTHING,
             pending_plan: None,
             pending_osm: None,
@@ -1724,7 +1726,7 @@ mod tests {
     fn baked_prop_lands_rotated_where_the_map_shows_it() {
         // Картинка 2×1 клетки: левая половина красная, правая синяя.
         let img = image::RgbaImage::from_fn(64, 32, |x, _| if x < 32 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) });
-        let p = Prop { asset: String::new(), pos: [1.0, 1.0], size: [2.0, 1.0], rot: 90.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let p = Prop { asset: String::new(), pos: [1.0, 1.0], size: [2.0, 1.0], rot: 90.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         let mut out = image::RgbaImage::new(64, 64);
         bake_prop(&mut out, &img, &p, [0.0, 0.0], 32.0);
         // Поворот по часовой на 90°: левый (красный) конец уходит вверх.

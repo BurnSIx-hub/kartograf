@@ -400,8 +400,24 @@ impl App {
                         });
                         ui.end_row();
                     }
+                    if opt.kind == generate::Kind::Ruins {
+                        ui.label("Место");
+                        ui.horizontal(|ui| {
+                            for k in crate::plan::RuinPlace::ALL {
+                                ui.selectable_value(&mut opt.ruin_place, k, k.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Постройка");
+                        ui.horizontal(|ui| {
+                            for k in crate::plan::RuinKind::ALL {
+                                ui.selectable_value(&mut opt.ruin, k, k.label());
+                            }
+                        });
+                        ui.end_row();
+                    }
                     if !dungeon {
-                        ui.label("Густота");
+                        ui.label(if opt.kind == generate::Kind::Ruins { "Разрушение" } else { "Густота" });
                         ui.add(egui::Slider::new(&mut opt.density, 0.0..=1.0));
                         ui.end_row();
                         seed_rows(ui, &mut opt.seed, &map_seed);
@@ -448,6 +464,7 @@ impl App {
                 self.gen_cave = opt.cave;
                 self.gen_district = opt.district;
                 self.gen_dungeon = opt.dungeon;
+                self.gen_ruin = (opt.ruin_place, opt.ruin);
                 self.generate(&opt);
                 // Карта построена — окно уходит; откроют снова — с новым сидом.
                 open = false;

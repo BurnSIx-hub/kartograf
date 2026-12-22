@@ -135,6 +135,20 @@ impl SelfTest {
         self.frames.push_back((Modifiers::NONE, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]));
     }
 
+    /// Клавиша в окне 3D зажата: ждать, пока фишка не придёт (`there` — место и высота ступней), но
+    /// не дольше `deadline`. За кадр она проходит не больше, чем за 0,05 с, и на занятом компьютере
+    /// по часам не успела бы. `true` — ещё идёт, шаг сценария повторится.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn walking(&mut self, app: &App, now: f64, there: impl Fn([f32; 2], f32) -> bool) -> bool {
+        let arrived = app.view3d_probe().is_none_or(|p| p.token.is_some_and(|t| there(t, p.feet)));
+        if arrived || now >= self.deadline {
+            return false;
+        }
+        self.step -= 1;
+        self.resume_at = now + 0.1;
+        true
+    }
+
     fn drag(&mut self, from: Pos2, to: Pos2, button: PointerButton) {
         self.drag_with(from, to, button, Modifiers::NONE);
     }
@@ -961,6 +975,7 @@ impl SelfTest {
                     sunk: None,
                     flip: false,
                     inspect: None,
+                    ground: false,
                 });
                 app.sel = Some(Sel::Prop(app.map.props.len() - 1));
                 self.resume_at = now + 0.3;
@@ -1277,7 +1292,7 @@ impl SelfTest {
             123 => {
                 self.key(Key::Escape, Modifiers::NONE);
                 // L — свет поверх вида.
-                app.map.props.push(crate::map::Prop { asset: format!("{}campfire", crate::library::BUILTIN), pos: [12.0, 6.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+                app.map.props.push(crate::map::Prop { asset: format!("{}campfire", crate::library::BUILTIN), pos: [12.0, 6.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
                 app.touch();
                 self.key(Key::L, Modifiers::NONE);
                 self.resume_at = now + 0.5;
@@ -1331,7 +1346,7 @@ impl SelfTest {
                 // «Проверка»: бочка за краем карты попадает в список, щелчок по строке ведёт к ней.
                 let barrel = app.library.assets[app.library.filter(Kind::Object, "barrel test")[0]].key.clone();
                 let w = app.map.width as f32;
-                app.map.props.push(crate::map::Prop { asset: barrel, pos: [w - 0.1, 4.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+                app.map.props.push(crate::map::Prop { asset: barrel, pos: [w - 0.1, 4.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
                 app.touch();
                 app.set_tool(Tool::Wall);
                 app.check.open = true;
@@ -1530,7 +1545,7 @@ impl SelfTest {
                 match test_crate(&app.data_dir.join("cc0").join("Проба")) {
                     Ok((png, size)) => {
                         app.library.set_cc0(&app.data_dir.join("cc0"));
-                        map.props.push(map::Prop { asset: png.to_string_lossy().into_owned(), pos: [3.5, 6.5], size, rot: 30.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+                        map.props.push(map::Prop { asset: png.to_string_lossy().into_owned(), pos: [3.5, 6.5], size, rot: 30.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
                     }
                     Err(e) => self.check("ящик CC0 для 3D собрался", false, &e),
                 }
@@ -1579,10 +1594,17 @@ impl SelfTest {
                 let at = p.token.unwrap_or([-1.0, -1.0]);
                 self.check("двойной щелчок поставил фишку посреди комнаты", (at[0] - 6.0).abs() < 0.3 && (at[1] - 5.0).abs() < 0.3, &format!("{:?}", p.token));
                 self.hold(Key::W, true);
+                self.world = at;
+                self.deadline = now + 10.0;
                 self.resume_at = now + 1.2;
             }
             #[cfg(not(target_arch = "wasm32"))]
             154 => {
+                // Упёрлась: дошла до двери и больше не движется.
+                let last = std::mem::replace(&mut self.world, app.view3d_probe().and_then(|p| p.token).unwrap_or_default());
+                if self.walking(app, now, |t, _| t[1] < 3.0 && t == last) {
+                    return true;
+                }
                 self.hold(Key::W, false);
                 self.frames.push_back((Modifiers::NONE, vec![]));
             }
@@ -1598,10 +1620,14 @@ impl SelfTest {
                 let Some(p) = app.view3d_probe() else { return false };
                 self.check("E открыла дверь у фишки", p.open == 1, &format!("открыто {}", p.open));
                 self.hold(Key::W, true);
+                self.deadline = now + 10.0;
                 self.resume_at = now + 0.8;
             }
             #[cfg(not(target_arch = "wasm32"))]
             157 => {
+                if self.walking(app, now, |t, _| t[1] < 1.7) {
+                    return true;
+                }
                 self.hold(Key::W, false);
                 self.frames.push_back((Modifiers::NONE, vec![]));
                 self.resume_at = now + 0.6;
@@ -1674,10 +1700,14 @@ impl SelfTest {
                 let rise = 0.4 * crate::ground3d::RISE;
                 self.check("двойной щелчок поставил фишку на помост", p.storey == 0 && (p.feet - rise).abs() < 1e-3 && p.token.is_some_and(|t| t[0] > 6.0), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.hold(Key::A, true);
+                self.deadline = now + 10.0;
                 self.resume_at = now + 1.4;
             }
             #[cfg(not(target_arch = "wasm32"))]
             164 => {
+                if self.walking(app, now, |t, feet| t[0] < 4.7 && feet.abs() < 1e-3) {
+                    return true;
+                }
                 self.hold(Key::A, false);
                 self.frames.push_back((Modifiers::NONE, vec![]));
             }
@@ -1687,10 +1717,14 @@ impl SelfTest {
                 // Фишки нет — не «на полу»: иначе [0, 0] и ступни 0 сошли бы за спуск.
                 self.check("A свела фишку с помоста по ступеням на пол", p.feet.abs() < 1e-3 && p.token.is_some_and(|t| t[0] < 4.8), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.hold(Key::D, true);
+                self.deadline = now + 10.0;
                 self.resume_at = now + 1.4;
             }
             #[cfg(not(target_arch = "wasm32"))]
             166 => {
+                if self.walking(app, now, |t, _| t[0] > 6.1) {
+                    return true;
+                }
                 self.hold(Key::D, false);
                 self.frames.push_back((Modifiers::NONE, vec![]));
                 self.resume_at = now + 0.3;
@@ -1712,7 +1746,7 @@ impl SelfTest {
                 match test_crate(&app.data_dir.join("cc0").join("Проба")) {
                     Ok((png, size)) => {
                         app.library.set_cc0(&app.data_dir.join("cc0"));
-                        map.props.push(map::Prop { asset: png.to_string_lossy().into_owned(), pos: [6.0, 5.0], size, rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+                        map.props.push(map::Prop { asset: png.to_string_lossy().into_owned(), pos: [6.0, 5.0], size, rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
                     }
                     Err(e) => self.check("ящик CC0 для правки в 3D собрался", false, &e),
                 }
@@ -1803,7 +1837,7 @@ impl SelfTest {
                 app.set_tool(Tool::Select);
                 app.close_view3d();
                 let mut map = Map::new(12, 10);
-                map.props.push(map::Prop { asset: crate::library::TREE.into(), pos: [8.0, 5.0], size: [2.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: Some(false), layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+                map.props.push(map::Prop { asset: crate::library::TREE.into(), pos: [8.0, 5.0], size: [2.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: Some(false), layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
                 app.reset_doc(map, None);
                 app.set_tool(Tool::Inspect);
                 self.resume_at = now + 0.4;
@@ -1859,6 +1893,36 @@ impl SelfTest {
                 self.check("Ctrl+Z вернул зону на новое место", app.map.inspects.len() == 1 && (back - 3.5).abs() < 0.3, &format!("зон {}, левый край {back}", app.map.inspects.len()));
                 app.set_tool(Tool::Select);
             }
+            186 => {
+                // Руины: своё место и постройка в окне, то же зерно — та же карта.
+                app.reset_doc(Map::new(36, 28), None);
+                let opt = Options { kind: crate::generate::Kind::Ruins, ruin_place: crate::plan::RuinPlace::Desert, ruin: crate::plan::RuinKind::Temple, seed: "руины".into(), density: 0.5, ..Default::default() };
+                app.generate(&opt);
+                let first = (app.map.props.clone(), app.map.walls.clone());
+                self.check("руины встали", !first.0.is_empty() && !first.1.is_empty(), &format!("предметов {}, стен {}", first.0.len(), first.1.len()));
+                app.generate(&opt);
+                self.check("то же зерно — те же руины", app.map.props == first.0 && app.map.walls == first.1, "карта другая");
+                // Просьба с ошибкой открытую карту не стирает.
+                #[cfg(not(target_arch = "wasm32"))]
+                for (key, wrong) in [("place", serde_json::json!("forest")), ("building", serde_json::json!("mill")), ("width", serde_json::json!(5000))] {
+                    let mut ask = serde_json::json!({"kind": "ruins", "width": 20, "height": 20});
+                    ask[key] = wrong;
+                    let refused = app.tool_generate(&ask).is_err();
+                    self.check("просьба с ошибкой карту не тронула", refused && app.map.width == 36 && app.map.props == first.0, key);
+                }
+                app.generator = Some(opt);
+                self.resume_at = now + 0.5;
+            }
+            187 => self.snap(ctx, "руины"),
+            188 => {
+                // Осыпь — часть земли: отметка видна в панели предмета.
+                app.generator = None;
+                let i = app.map.props.iter().position(|p| p.in_ground());
+                self.check("у руин есть предметы-земля", i.is_some(), "ни одного");
+                app.sel = i.map(Sel::Prop);
+                self.resume_at = now + 0.3;
+            }
+            189 => self.snap(ctx, "часть земли"),
             _ => return false,
         }
         true

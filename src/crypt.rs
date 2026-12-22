@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn the_crypt_is_checked_by_the_drawing_not_by_the_frame() {
-        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.333, 4.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None };
+        let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.333, 4.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         let o = drawn(0, &prop("builtin:chest"));
         assert!(o.mask.is_some() && o.vis.is_some(), "встроенная картинка меряется без подбора");
         assert!((o.x - 3.33).abs() < 1e-5, "округление — как у окна: {}", o.x);

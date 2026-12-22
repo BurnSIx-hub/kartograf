@@ -100,7 +100,7 @@ impl App {
                         if kind == generate::Kind::Dungeon {
                             self.material = crate::procgen::dungeon_look(&mut self.map);
                         }
-                        let mut o = Options { kind, seed: generate::new_seed(), library: self.settings.gen_library, season: self.gen_season, hills: self.gen_hills, cave: self.gen_cave, district: self.gen_district, dungeon: self.gen_dungeon, ..Default::default() };
+                        let mut o = Options { kind, seed: generate::new_seed(), library: self.settings.gen_library, season: self.gen_season, hills: self.gen_hills, cave: self.gen_cave, district: self.gen_district, dungeon: self.gen_dungeon, ruin_place: self.gen_ruin.0, ruin: self.gen_ruin.1, ..Default::default() };
                         // Подземелье и киберпанк растут от входа: комнат побольше, колец заметно.
                         if kind.grows() {
                             (o.rooms, o.loops) = (10, 0.4);
@@ -1083,6 +1083,11 @@ impl App {
                     if ui.checkbox(&mut canopy, "Крона над токенами").on_hover_text("В Foundry уходит тайлом выше токенов, в картинке карты на его месте пень. Авто — по имени: деревья.").changed() {
                         self.checkpoint();
                         self.map.props[i].canopy = Some(canopy);
+                    }
+                    let mut ground = self.map.props[i].ground;
+                    if ui.checkbox(&mut ground, "Часть земли").on_hover_text("Осыпь, трава, намёты: в Foundry лежит в картинке карты, без своего тайла; «Проверка» его пропускает.").changed() {
+                        self.checkpoint();
+                        self.map.props[i].ground = ground;
                     }
                     // Осмотр (🔥 Cinema): игрок щёлкает предмет в Foundry — плашка с текстом ГМа.
                     let mut on = self.map.props[i].inspect.is_some();

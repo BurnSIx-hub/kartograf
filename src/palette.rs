@@ -15,6 +15,7 @@
 
 use crate::generate::Rng;
 use crate::library::{self, Asset, Kind, PX_PER_CELL};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -150,6 +151,26 @@ const FLOORS: &[Slot] = &[
     ("arena_walk_sand", &[&["flagstone", "large", "sandstone"]], &[]),
     ("arena_walk_slate", &[&["flagstone", "large", "slate"]], &[]),
     ("arena_marble", &[&["marble", "tiles", "white"]], &["cracked"]),
+    // Руины под открытым небом: плиты и брусчатка в тоне камня, земля места.
+    ("ruin_flags", &[&["flagstone", "b"]], &[]),
+    ("ruin_cobble", &[&["cobblestone", "a"]], &["square", "rotated", "dirt1", "dirt2"]),
+    ("ruin_tiles_hall", &[&["stone", "tiles", "cracked", "c1"]], &[]),
+    ("ruin_tiles_inner", &[&["stone", "tiles", "cracked", "b1"]], &[]),
+    ("ruin_meadow", &[&["grass", "short", "a", "01"]], &[]),
+    ("ruin_grass", &[&["grass", "e", "01"]], &[]),
+    ("ruin_grass_rough", &[&["grass", "rough", "a", "01"], &["grass", "d", "01"]], &[]),
+    ("ruin_dirt", &[&["dirt", "d", "01"]], &[]),
+    ("ruin_snow", &[&["snow", "c1", "01"]], &["sand"]),
+    ("ruin_snow_fresh", &[&["snow", "a1", "01"]], &["sand", "disturbed"]),
+    ("ruin_snow_trod", &[&["snow", "disturbed", "a1"]], &[]),
+    ("ruin_snow_grassy", &[&["grassy", "snow", "a1"]], &[]),
+    ("ruin_snow_rocky", &[&["rocky", "snow", "a1"]], &[]),
+    ("ruin_ice", &[&["ice", "a1", "01"]], &["cave", "cracked"]),
+    ("ruin_sand", &[&["sand", "01", "a"]], &[]),
+    ("ruin_sand_b", &[&["sand", "01", "f"]], &[]),
+    ("ruin_cracked", &[&["cracked", "dirt", "a", "04"]], &[]),
+    ("ruin_pit", &[&["desert", "cracked", "sand", "yellow"]], &[]),
+    ("ruin_water", &[&["water", "still", "a", "01"]], &[]),
 ];
 
 /// Полы комнат: сквозь них не должно быть видно двора (см. [`Palette::solid`]).
@@ -558,6 +579,98 @@ const OBJECTS: &[Slot] = &[
     ("mushroom", &[&["mushroom", "brown"], &["mushroom", "tan"], &["mushroom", "white"], &["гриб"]], &["stalk"]),
     ("mushroom_glow", &[&["underdark", "mushroom"]], &["stalk"]),
     ("cattail", &[&["cattail", "brown"], &["cattail", "yellow"], &["рогоз"]], &[]),
+    // Руины под открытым небом (`ruins.rs`): кладка камень к камню, осыпь, упавшие колонны.
+    ("ruin_block", &[&["rubble", "brick", "stone"]], &["broken", "pile"]),
+    ("ruin_block_broken", &[&["rubble", "brick", "stone", "broken"]], &["pile"]),
+    ("ruin_bit", &[&["rubble", "stone"]], &["brick", "pile", "broken", "slab"]),
+    ("ruin_pile", &[&["rubble", "pile", "stone"]], &["straight", "wood", "corner", "brick", "a17", "a23", "a33", "a34", "b8", "b9"]),
+    ("ruin_column", &[&["pillar", "stone", "g1"]], &["broken"]),
+    ("ruin_column_slim", &[&["pillar", "stone", "c1"]], &["broken"]),
+    ("ruin_stub", &[&["pillar", "stone", "k1"]], &["broken"]),
+    ("ruin_drum", &[&["pillar", "broken", "stone", "a20"], &["pillar", "broken", "stone", "a21"], &["pillar", "broken", "stone", "a22"], &["pillar", "broken", "stone", "a23"], &["pillar", "broken", "stone", "b20"], &["pillar", "broken", "stone", "b21"], &["pillar", "broken", "stone", "b22"], &["pillar", "broken", "stone", "b23"], &["pillar", "broken", "stone", "c21"], &["pillar", "broken", "stone", "c22"], &["pillar", "broken", "stone", "c23"], &["pillar", "broken", "stone", "d14"], &["pillar", "broken", "stone", "d19"], &["pillar", "broken", "stone", "d20"], &["pillar", "broken", "stone", "d21"], &["pillar", "broken", "stone", "d22"], &["pillar", "broken", "stone", "d23"], &["pillar", "broken", "stone", "d24"]], &["headstone", "piece"]),
+    ("ruin_altar", &[&["altar", "stone"]], &[]),
+    ("ruin_statue", &[&["statue", "stone", "hooded"]], &["pointing", "broken", "fallen"]),
+    ("ruin_goddess", &[&["statue", "stone", "pitcher"]], &["broken", "fallen"]),
+    ("ruin_obelisk", &[&["statue", "stone", "obelisk"]], &["broken", "fallen"]),
+    ("ruin_well", &[&["well", "stone"]], &["c2", "d2", "d3"]),
+    ("ruin_tomb", &[&["tombstone", "stone"]], &["broken", "fallen", "a5", "a6", "b5", "b6"]),
+    ("ruin_bench", &[&["bench", "stone", "a2"]], &["damaged", "fallen", "wall"]),
+    ("ruin_bench_damaged", &[&["bench", "stone", "damaged", "a2"]], &["wall"]),
+    ("ruin_bench_fallen", &[&["bench", "stone", "fallen"]], &["wall"]),
+    ("ruin_sarcophagus", &[&["sarcophagus", "stone", "a1"]], &[]),
+    ("ruin_brazier", &[&["brazier", "a", "empty"], &["brazier", "b", "empty"]], &[]),
+    ("ruin_urn", &[&["urn", "clay", "red", "open"]], &[]),
+    // Кто пришёл после: костёр путников, искатели, след осады.
+    ("ruin_fire", &[&["campfire", "stone", "a1", "lit"]], &["wood"]),
+    ("ruin_fire_cold", &[&["campfire", "stone", "a1"]], &["wood", "lit", "spit"]),
+    ("ruin_bedroll", &[&["bedroll", "cloth", "green", "1x2"]], &["blanket", "pillow", "fur"]),
+    ("ruin_bedroll_other", &[&["bedroll", "cloth", "beige", "1x2"]], &["blanket", "pillow", "fur"]),
+    ("ruin_backpack", &[&["backpack", "leather"]], &[]),
+    ("ruin_firewood", &[&["firewood", "pile", "wood"]], &["log", "snowy", "frosty"]),
+    ("ruin_beam", &[&["beam", "wood", "ashen", "broken"]], &[]),
+    ("ruin_debris", &[&["debris", "pile", "wood", "ashen"], &["debris", "pile", "wood", "dark"]], &["snowy", "frosty"]),
+    ("ruin_tent", &[&["tent", "cloth", "tan", "a1"], &["tent", "cloth", "tan", "a2"], &["tent", "cloth", "tan", "b1"], &["tent", "cloth", "tan", "b2"]], &["cutout", "modular", "canvas", "ending", "stripped", "entrance"]),
+    ("ruin_crate", &[&["crate", "wood", "ashen", "a"], &["crate", "wood", "ashen", "b"], &["crate", "wood", "ashen", "c"]], &["misc"]),
+    ("ruin_basket", &[&["basket", "wood", "ashen", "a"]], &[]),
+    ("ruin_bucket", &[&["bucket", "wood", "ashen", "a1"], &["bucket", "wood", "ashen", "a2"]], &["filled"]),
+    ("ruin_shovel", &[&["shovel", "wood", "ashen"]], &[]),
+    ("ruin_pick", &[&["pickaxe", "wood", "ashen"]], &[]),
+    ("ruin_barrow", &[&["wheelbarrow", "wood", "ashen", "a"]], &["filled"]),
+    ("ruin_ladder", &[&["ladder", "wood", "ashen", "leaned", "a3"]], &[]),
+    ("ruin_bones", &[&["skeleton", "humanoid", "white"]], &["arranged", "bloody"]),
+    ("ruin_bones_old", &[&["skeleton", "humanoid", "yellowed"]], &["arranged", "bloody"]),
+    ("ruin_camel", &[&["skeleton", "yellowed", "camel", "a1"]], &["jaw", "ribcage", "skull", "spine"]),
+    ("ruin_catapult", &[&["catapult", "wood", "ashen"]], &[]),
+    ("ruin_ammo", &[&["catapult", "ammo", "rock"]], &[]),
+    ("ruin_ballista", &[&["ballista", "wood", "ashen"]], &["bolt"]),
+    ("ruin_arrows", &[&["arrow", "volley"]], &[]),
+    ("ruin_shield", &[&["broken", "shield", "wood", "ashen"]], &["bloody"]),
+    ("ruin_weapon", &[&["sword", "metal", "rusty"], &["spear", "metal", "rusty"]], &["shamshir", "khopesh", "chain", "sickle"]),
+    ("ruin_cart_snow", &[&["cart", "wood", "snowy"]], &[]),
+    ("ruin_barrel_snow", &[&["barrel", "wood", "snowy"]], &["broken"]),
+    ("ruin_barrel_broken", &[&["barrel", "broken", "side", "wood", "snowy"]], &[]),
+    ("ruin_box_snow", &[&["box", "broken", "wood", "snowy"]], &[]),
+    ("ruin_debris_snow", &[&["debris", "pile", "wood", "snowy"]], &[]),
+    ("ruin_sled", &[&["sled", "wood", "snowy", "a1"]], &[]),
+    ("ruin_log_snow", &[&["arctic", "fir", "log", "snowy"]], &["stump"]),
+    ("ruin_hole", &[&["ice", "fishing", "hole", "a1"]], &[]),
+    ("ruin_crack", &[&["arctic", "cracked", "ice", "clear"]], &[]),
+    ("ruin_tracks", &[&["arctic", "snow", "tracks", "human"]], &[]),
+    // Снег и песок у стен: кромки прямой стороной к кладке, шапки, намёты.
+    ("ruin_snow_edge", &[&["arctic", "snow", "edge", "a2"], &["arctic", "snow", "edge", "a3"], &["arctic", "snow", "edge", "a5"]], &[]),
+    ("ruin_snow_cap", &[&["arctic", "snow", "pile", "a1"], &["arctic", "snow", "pile", "a2"], &["arctic", "snow", "pile", "a3"], &["arctic", "snow", "pile", "a4"], &["arctic", "snow", "pile", "a5"], &["arctic", "snow", "pile", "a6"]], &[]),
+    ("ruin_snow_heap", &[&["arctic", "snow", "pile", "a8"], &["arctic", "snow", "pile", "a9"], &["arctic", "snow", "pile", "a10"], &["arctic", "snow", "pile", "a11"]], &[]),
+    ("ruin_sand_edge", &[&["desert", "sand", "yellow", "edge", "a1"], &["desert", "sand", "yellow", "edge", "a3"], &["desert", "sand", "yellow", "edge", "a9"]], &[]),
+    ("ruin_sand_heap", &[&["desert", "sand", "yellow", "pile", "a5"], &["desert", "sand", "yellow", "pile", "a7"], &["desert", "sand", "yellow", "pile", "a9"], &["desert", "sand", "yellow", "pile", "a10"]], &[]),
+    ("ruin_sand_mound", &[&["desert", "sand", "yellow", "pile", "a1"], &["desert", "sand", "yellow", "pile", "a2"], &["desert", "sand", "yellow", "pile", "a4"], &["desert", "sand", "yellow", "pile", "a8"]], &[]),
+    // Что растёт на лугу, в снегу и в песках.
+    ("ruin_tuft", &[&["grass", "patch", "green1"], &["grass", "patch", "green2"]], &[]),
+    ("ruin_weed", &[&["weed", "green1"], &["weed", "green2"]], &["edge", "a21", "a22", "a23", "a24", "a25", "a26", "a27", "a28", "a29", "a30", "a31", "a32", "a33", "a34", "a35", "a36", "a37", "a38", "a39"]),
+    ("ruin_long_grass", &[&["long", "grass", "green"]], &["a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20"]),
+    ("ruin_fern", &[&["fern", "green"]], &[]),
+    ("ruin_flower_white", &[&["flower", "white", "a1"], &["flower", "white", "a2"], &["flower", "white", "a3"], &["flower", "white", "a4"], &["flower", "white", "a5"], &["flower", "white", "a6"], &["flower", "white", "a7"], &["flower", "white", "a8"]], &["large"]),
+    ("ruin_flower_yellow", &[&["flower", "yellow", "a1"], &["flower", "yellow", "a2"], &["flower", "yellow", "a3"], &["flower", "yellow", "a4"], &["flower", "yellow", "a5"], &["flower", "yellow", "a6"], &["flower", "yellow", "a7"], &["flower", "yellow", "a8"]], &["large"]),
+    ("ruin_ivy", &[&["ivy", "green1"]], &["leafless", "edge"]),
+    ("ruin_vine", &[&["vine", "green"]], &[]),
+    ("ruin_rock", &[&["rock", "stone", "mossy", "c1"], &["rock", "stone", "mossy", "c13"], &["rock", "stone", "mossy", "c17"]], &[]),
+    ("ruin_rock_small", &[&["rock", "stone", "mossy"], &["stone", "mossy"]], &[]),
+    ("ruin_bush", &[&["bush", "green"]], &[]),
+    ("ruin_tree", &[&["tree", "green"]], &[]),
+    ("ruin_fir_large", &[&["arctic", "fir", "tree", "snow", "large"]], &["stump"]),
+    ("ruin_fir_medium", &[&["arctic", "fir", "tree", "snow", "medium"]], &["stump"]),
+    ("ruin_fir_small", &[&["arctic", "fir", "tree", "snow", "small"]], &["stump"]),
+    ("ruin_boulder_snow", &[&["arctic", "boulder", "stone", "snowy"]], &[]),
+    ("ruin_rock_snow", &[&["arctic", "rock", "stone", "snowy"]], &[]),
+    ("ruin_bush_snow", &[&["arctic", "bush", "snow"]], &[]),
+    ("ruin_plant_snow", &[&["arctic", "plant", "snow", "dead"]], &[]),
+    ("ruin_grass_snow", &[&["arctic", "snowy", "grass"]], &[]),
+    ("ruin_palm", &[&["palm", "tree", "green1"]], &[]),
+    ("ruin_boulder_sand", &[&["desert", "boulder", "sandstone"]], &[]),
+    ("ruin_rock_sand", &[&["desert", "rock", "sandstone"]], &[]),
+    ("ruin_rock_buried", &[&["desert", "buried", "rock", "sandstone"]], &[]),
+    ("ruin_grass_sand", &[&["desert", "grass", "dry", "patch"]], &[]),
+    ("ruin_sage", &[&["sage", "brush", "dry"]], &[]),
+    ("ruin_cactus", &[&["cactus", "green", "a1"], &["cactus", "green", "a2"], &["cactus", "green", "a3"], &["cactus", "green", "a4"], &["cactus", "green", "a5"]], &["chunky", "saguaro"]),
 ];
 
 const WALLS: &[Slot] = &[
@@ -598,6 +711,9 @@ const WALLS: &[Slot] = &[
     ("cy_pipe2", &[&["pipe", "double"]], &[]),
     ("wall_dwarven", &[&["dwarven"], &["dwarf"], &["гномья"]], &[]),
     ("wall_drow", &[&["drow"], &["obsidian"], &["обсидиан"]], &[]),
+    // Под кладкой руин: лента, по которой в Foundry встают стены; бок раскопа.
+    ("ruin_wall", &[&["stone", "a"]], &["brick"]),
+    ("ruin_pit_face", &[&["cliff", "sandy", "01", "h1"]], &[]),
 ];
 
 const PORTALS: &[Slot] = &[
@@ -813,6 +929,66 @@ const NEAR: &[(&str, &str)] = &[
     ("arena_marble", "marble"),
     ("arena_brazier", "brazier"),
     ("arena_statue", "statue"),
+    // Руины: у кого нет камней по одному — обычные вещи и земля.
+    ("ruin_pile", "rubble"),
+    ("ruin_column", "pillar_stone"),
+    ("ruin_column_slim", "pillar_stone"),
+    ("ruin_stub", "pillar_broken"),
+    ("ruin_drum", "pillar_broken"),
+    ("ruin_altar", "altar"),
+    ("ruin_statue", "statue"),
+    ("ruin_goddess", "statue"),
+    ("ruin_obelisk", "statue"),
+    ("ruin_well", "well"),
+    ("ruin_tomb", "tombstone"),
+    ("ruin_bench", "bench"),
+    ("ruin_bench_damaged", "bench"),
+    ("ruin_bench_fallen", "bench"),
+    ("ruin_brazier", "brazier"),
+    ("ruin_fire", "campfire"),
+    ("ruin_fire_cold", "campfire"),
+    ("ruin_bedroll", "bedroll"),
+    ("ruin_bedroll_other", "bedroll"),
+    ("ruin_crate", "crate"),
+    ("ruin_ammo", "boulder"),
+    ("ruin_debris", "rubble"),
+    ("ruin_debris_snow", "rubble"),
+    ("ruin_cart_snow", "cart"),
+    ("ruin_barrel_snow", "barrel"),
+    ("ruin_rock", "boulder"),
+    ("ruin_rock_small", "boulder"),
+    ("ruin_boulder_snow", "boulder"),
+    ("ruin_rock_snow", "boulder"),
+    ("ruin_boulder_sand", "boulder"),
+    ("ruin_rock_sand", "boulder"),
+    ("ruin_bush", "bush"),
+    ("ruin_bush_snow", "bush"),
+    ("ruin_tree", "tree_green"),
+    ("ruin_fir_large", "tree_winter"),
+    ("ruin_fir_medium", "tree_winter"),
+    ("ruin_fir_small", "tree_winter"),
+    ("ruin_palm", "tree"),
+    ("ruin_flags", "flagstones"),
+    ("ruin_cobble", "cobblestone"),
+    ("ruin_tiles_hall", "stone_tiles"),
+    ("ruin_tiles_inner", "stone_tiles"),
+    ("ruin_meadow", "meadow"),
+    ("ruin_grass", "grass_dry"),
+    ("ruin_grass_rough", "rough_grass"),
+    ("ruin_dirt", "dirt"),
+    ("ruin_snow", "snow"),
+    ("ruin_snow_fresh", "snow"),
+    ("ruin_snow_trod", "snow"),
+    ("ruin_snow_grassy", "grass_frost"),
+    ("ruin_snow_rocky", "rocky_ground"),
+    ("ruin_ice", "ice"),
+    ("ruin_sand", "sand"),
+    ("ruin_sand_b", "sand"),
+    ("ruin_cracked", "earth_dry"),
+    ("ruin_pit", "sand"),
+    ("ruin_water", "water_shallow"),
+    ("ruin_wall", "wall_stone_blocks"),
+    ("ruin_pit_face", "wall_cave_sand"),
 ];
 
 /// Слова имени файла, строчными.
@@ -1084,20 +1260,54 @@ impl Palette {
         self.pick_toned(slot, "")
     }
 
-    /// Как [`Palette::pick`], но из своих — только те, в имени которых есть слово
-    /// `tone` (камень: `slate`, `sandstone`…): так подземелье держит один камень.
-    /// Таких нет — из всех.
-    pub fn pick_toned(&self, slot: &str, tone: &str) -> Pick {
-        let near = NEAR.iter().find(|n| n.0 == slot).map(|n| n.1);
-        let indoor = INDOOR_FLOORS.contains(&slot);
+    /// Свои ассеты слота в тоне `tone`; нет — близкого к нему слота, нет в тоне — все.
+    fn found(&self, slot: &str, tone: &str) -> Option<Cow<'_, [(String, String)]>> {
         let own = |s: &str| self.sorted.slots.get(s).filter(|v| !v.is_empty());
-        let far = near.and_then(|n| NEAR.iter().find(|f| f.0 == n)).map(|f| f.1);
-        let Some(all) = own(slot).or_else(|| near.and_then(own)).or_else(|| far.and_then(own)) else { return Self::builtin_pick(slot) };
+        let near = |s: &str| NEAR.iter().find(|n| n.0 == s).map(|n| n.1);
+        let all = own(slot).or_else(|| near(slot).and_then(own)).or_else(|| near(slot).and_then(near).and_then(own))?;
         let tone = tone.to_lowercase();
         // У части FA красный камень зовётся `Red`, а не `Redrock` (ступени).
         let alias = if tone == "redrock" { "red".to_string() } else { tone.clone() };
         let toned: Vec<(String, String)> = if tone.is_empty() { Vec::new() } else { all.iter().filter(|(_, n)| { let w = file_words(n); w.contains(&tone) || w.contains(&alias) }).cloned().collect() };
-        let found = if toned.is_empty() { all } else { &toned };
+        Some(if toned.is_empty() { Cow::Borrowed(all.as_slice()) } else { Cow::Owned(toned) })
+    }
+
+    /// Земля под слот для больших площадей. У FA одна текстура лежит дважды: в `terrain` —
+    /// с высотой в альфе, под смешивание, в `patterns` — сплошная. Поверх тёмного фона
+    /// первая гасит снег и песок до серого, поэтому из близнецов берётся вторая.
+    pub fn ground_toned(&self, slot: &str, tone: &str) -> String {
+        let p = self.pick_toned(slot, tone);
+        let stem = |key: &str| library::label(key).to_lowercase();
+        if p.own
+            && p.key.contains("/terrain/")
+            && let Some(found) = self.found(slot, tone)
+            && let Some((twin, _)) = found.iter().find(|(k, _)| k.contains("/patterns/") && stem(k) == stem(&p.key))
+        {
+            return twin.clone();
+        }
+        p.key
+    }
+
+    /// Все варианты слота разом: камни кладки и осыпи берутся сотнями и по размеру, а не по
+    /// одному наугад. Размер — самой картинки: мелочь FA обрезана по рисунку, и клетка из
+    /// имени её растянула бы. Своих нет ни в слоте, ни рядом — пусто.
+    pub fn family(&self, slot: &str, tone: &str) -> Vec<Pick> {
+        let Some(found) = self.found(slot, tone) else { return Vec::new() };
+        found
+            .iter()
+            .map(|(key, name)| {
+                let size = (self.measure)(key).map(|px| library::picture_size(key, px)).or_else(|| library::size_from_name(name)).unwrap_or([1.0, 1.0]);
+                Pick { key: key.to_owned(), size, own: true, visible: None, turn: 0.0 }
+            })
+            .collect()
+    }
+
+    /// Как [`Palette::pick`], но из своих — только те, в имени которых есть слово
+    /// `tone` (камень: `slate`, `sandstone`…): так подземелье держит один камень.
+    /// Таких нет — из всех.
+    pub fn pick_toned(&self, slot: &str, tone: &str) -> Pick {
+        let indoor = INDOOR_FLOORS.contains(&slot);
+        let Some(found) = self.found(slot, tone) else { return Self::builtin_pick(slot) };
         let mut i = if found.len() > 1 {
             let base = self.base.borrow().clone();
             let mut rngs = self.rngs.borrow_mut();
@@ -1363,6 +1573,21 @@ mod tests {
         assert_eq!(p.pick("tree_spring").key, assets[0].key);
         assert_eq!(Palette::builtin_pick("tree_autumn").key, "builtin:tree");
         assert_eq!(Palette::builtin_pick("tree_bare").key, "builtin:tree");
+    }
+
+    /// Большой земле — сплошной близнец текстуры: у того, что в `terrain`, в альфе высота.
+    #[test]
+    fn wide_ground_takes_the_solid_twin() {
+        let height = asset("textures/terrain/Snow_C1_01.webp", Kind::Floor);
+        let solid = asset("textures/patterns/normal/Snow_C1_01.webp", Kind::Floor);
+        let other = asset("textures/patterns/normal/Snow_C1_01_B.webp", Kind::Floor);
+        let ground = |assets: &[Asset]| Palette::from_library(assets, Box::new(|_| None)).ground_toned("ruin_snow", "");
+        assert_eq!(ground(&[height.clone(), solid.clone()]), solid.key);
+        assert_eq!(ground(&[solid.clone(), height.clone()]), solid.key);
+        // Близнеца нет — то, что есть: похожая по имени чужая сюда не годится.
+        assert_eq!(ground(std::slice::from_ref(&height)), height.key);
+        assert!([&height.key, &other.key].contains(&&ground(&[height.clone(), other.clone()])));
+        assert_eq!(Palette::builtin().ground_toned("ruin_snow", ""), Palette::builtin_pick("ruin_snow").key);
     }
 
     #[test]

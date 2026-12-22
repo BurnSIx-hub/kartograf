@@ -1905,6 +1905,7 @@ pub fn build(client: &Client, path: &str, out_tiles: &Path, out_wow: &Path, opt:
             sunk: None,
             flip: false,
             inspect: None,
+            ground: false,
         });
     }
     // Карта материалов каждого этажа (4 точки на клетку) и подписи номеров — по ним пол можно
@@ -2010,6 +2011,7 @@ pub fn build(client: &Client, path: &str, out_tiles: &Path, out_wow: &Path, opt:
                 sunk: None,
                 flip: false,
                 inspect: None,
+                ground: false,
             });
             lights += 1;
             continue;
@@ -2035,6 +2037,7 @@ pub fn build(client: &Client, path: &str, out_tiles: &Path, out_wow: &Path, opt:
             sunk: None,
             flip: false,
             inspect: None,
+            ground: false,
         });
         objects += 1;
     }
@@ -2068,6 +2071,7 @@ pub fn build(client: &Client, path: &str, out_tiles: &Path, out_wow: &Path, opt:
                     sunk: None,
                     flip: false,
                     inspect: None,
+                    ground: false,
                 });
             }
         }

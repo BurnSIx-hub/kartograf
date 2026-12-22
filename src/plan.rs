@@ -575,6 +575,85 @@ impl DungeonKind {
     }
 }
 
+/// Руины: где стоят. От места — камень, земля, растения и что засыпало стены.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuinPlace {
+    #[default]
+    #[serde(alias = "луг", alias = "поле")]
+    Meadow,
+    #[serde(alias = "снег", alias = "зима", alias = "равнина")]
+    Snow,
+    #[serde(alias = "пустыня", alias = "пески", alias = "песок")]
+    Desert,
+}
+
+impl RuinPlace {
+    pub const ALL: [RuinPlace; 3] = [RuinPlace::Meadow, RuinPlace::Snow, RuinPlace::Desert];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RuinPlace::Meadow => "Луг",
+            RuinPlace::Snow => "Снег",
+            RuinPlace::Desert => "Пустыня",
+        }
+    }
+
+    pub fn is_meadow(&self) -> bool {
+        *self == RuinPlace::Meadow
+    }
+
+    /// Звук места в «Wild Canvas»; у пустыни своего нет.
+    pub fn ambience(self) -> &'static str {
+        match self {
+            RuinPlace::Meadow => "forest-summer",
+            RuinPlace::Snow => "forest-winter",
+            RuinPlace::Desert => "",
+        }
+    }
+
+    /// Погода сцены Foundry.
+    pub fn weather(self) -> &'static str {
+        if self == RuinPlace::Snow { "snow" } else { "" }
+    }
+}
+
+/// Чем руины были.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuinKind {
+    /// По месту и зерну: на лугу чаще монастырь, в снегу — застава, в пустыне — храм.
+    #[default]
+    #[serde(alias = "любая", alias = "любые")]
+    Auto,
+    /// Церковь с апсидой и башней, двор с галереей, трапезная, погост.
+    #[serde(alias = "монастырь", alias = "аббатство", alias = "abbey")]
+    Monastery,
+    /// Стена с башнями, ворота, донжон, казарма, конюшня.
+    #[serde(alias = "застава", alias = "крепость", alias = "форт", alias = "fort")]
+    Outpost,
+    /// Пилоны, двор с бассейном, колонный зал, святилище.
+    #[serde(alias = "храм", alias = "святилище")]
+    Temple,
+}
+
+impl RuinKind {
+    pub const ALL: [RuinKind; 4] = [RuinKind::Auto, RuinKind::Monastery, RuinKind::Outpost, RuinKind::Temple];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RuinKind::Auto => "Любая",
+            RuinKind::Monastery => "Монастырь",
+            RuinKind::Outpost => "Застава",
+            RuinKind::Temple => "Храм",
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        *self == RuinKind::Auto
+    }
+}
+
 /// Городской квартал: что стоит вдоль улиц.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -637,6 +716,12 @@ pub struct Opts {
     /// Подземелье: склеп, темница, храм, руины.
     #[serde(default, skip_serializing_if = "DungeonKind::is_crypt")]
     pub dungeon: DungeonKind,
+    /// Руины: на лугу, в снегу, в пустыне.
+    #[serde(default, skip_serializing_if = "RuinPlace::is_meadow")]
+    pub ruin_place: RuinPlace,
+    /// Руины: монастырь, застава, храм; не названо — по месту и зерну.
+    #[serde(default, skip_serializing_if = "RuinKind::is_auto")]
+    pub ruin: RuinKind,
 }
 
 fn half() -> f32 {
@@ -657,7 +742,7 @@ fn room_size() -> [u32; 2] {
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { density: 0.5, loops: 0.1, fill: true, room_size: [5, 10], season: Season::Summer, cave: CaveKind::Stone, district: District::Mixed, dungeon: DungeonKind::Crypt }
+        Self { density: 0.5, loops: 0.1, fill: true, room_size: [5, 10], season: Season::Summer, cave: CaveKind::Stone, district: District::Mixed, dungeon: DungeonKind::Crypt, ruin_place: RuinPlace::Meadow, ruin: RuinKind::Auto }
     }
 }
 
@@ -752,7 +837,7 @@ impl Plan {
         plan.hills = opt.hills;
         let least = size[0].min(size[1]).saturating_sub(2).max(2);
         let lo = opt.min_size.clamp(2, least);
-        plan.options = Opts { density: opt.density, loops: opt.loops, fill: opt.fill, room_size: [lo, opt.max_size.clamp(lo, least)], season: opt.season, cave: opt.cave, district: opt.district, dungeon: opt.dungeon };
+        plan.options = Opts { density: opt.density, loops: opt.loops, fill: opt.fill, room_size: [lo, opt.max_size.clamp(lo, least)], season: opt.season, cave: opt.cave, district: opt.district, dungeon: opt.dungeon, ruin_place: opt.ruin_place, ruin: opt.ruin };
         match opt.kind {
             Kind::Dungeon | Kind::Cyber => plan.rooms = (1..=opt.rooms.max(1)).map(|i| RoomSpec::new(format!("r{i}"), Role::Auto)).collect(),
             Kind::House | Kind::Tavern => {
@@ -769,7 +854,7 @@ impl Plan {
                     plan.rooms.push(RoomSpec::new(format!("{}{}", role_id(role), k + 1), role));
                 }
             }
-            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl => {}
+            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
         }
         // На крошечной карте столько комнат не поместится: лишние отпадают с конца.
         while plan.rooms.len() > 1 && plan.validate(size).is_err() {
@@ -948,7 +1033,7 @@ impl Plan {
                     errors.push(format!("комнаты не помещаются: им нужно хотя бы {need} клеток, на карте {w}×{h} их {}", w * h));
                 }
             }
-            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl => {}
+            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
     }
@@ -958,7 +1043,7 @@ impl Plan {
         let mut out = Vec::new();
         let kind = self.kind.label();
         match self.kind {
-            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl => {
+            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {
                 if !self.rooms.is_empty() {
                     out.push(format!("{kind}: комнаты не используются ({} шт. пропущено)", self.rooms.len()));
                 }
