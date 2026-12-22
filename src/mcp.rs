@@ -282,6 +282,7 @@ fn tools() -> Value {
         }), &[]),
         tool("render_picture", "Write a picture of the map with all objects to a file (PNG, JPEG or WebP by the extension) — for a preview or to share. Nothing is returned but the file.", json!({
             "path": text("File path"), "px": int("Pixels per cell, 10..300, default 70"), "area": area, "roofs": roofs, "lighting": lighting,
+            "secrets": {"type": "boolean", "description": "Mark secret doors with a dashed line and an S (default true, for the GM); false for a picture the players will see"},
             "grid": {"type": "boolean", "description": "Cell lines and coordinates on the margins, as in view"}
         }), &["path"]),
         tool("generate", "Replace the map with a procedural one.", json!({

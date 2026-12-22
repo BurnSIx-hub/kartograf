@@ -418,6 +418,9 @@ struct Ctx<'a> {
     rooms: Vec<(String, Vec<P>)>,
     rooms_grid: crate::grid::Grid,
     houses_grid: crate::grid::Grid,
+    /// Лестницы, набранные из отдельных ступеней, и какой из них принадлежит предмет.
+    flights: Vec<crate::map::StepFlight>,
+    flight_of: std::collections::HashMap<usize, usize>,
     issues: Vec<Issue>,
 }
 
@@ -434,7 +437,11 @@ impl<'a> Ctx<'a> {
                 _ => [f64::MAX, f64::MAX, f64::MAX, f64::MAX],
             })
             .collect();
-        Ctx { inp, low: inp.objs.iter().map(|o| o.name.to_lowercase()).collect(), rooms, rooms_grid, houses_grid: grid_of(&houses), issues: Vec::new() }
+        let step = |(index, o): (usize, &'a Obj)| crate::map::Step { index, name: &o.name, pos: [o.x as f32, o.y as f32], size: [o.w as f32, o.h as f32], rot: o.rot as f32 };
+        let steps: Vec<_> = inp.objs.iter().enumerate().filter(|(_, o)| crate::map::passage_by_name(&o.name)).map(step).collect();
+        let flights = crate::map::step_flights(&steps);
+        let flight_of = flights.iter().enumerate().flat_map(|(f, s)| s.parts.iter().map(move |&k| (k, f))).collect();
+        Ctx { inp, low: inp.objs.iter().map(|o| o.name.to_lowercase()).collect(), rooms, rooms_grid, houses_grid: grid_of(&houses), flights, flight_of, issues: Vec::new() }
     }
 
     fn o(&self, k: usize) -> &'a Obj {
@@ -621,6 +628,10 @@ fn overlaps(c: &mut Ctx) {
             if c.bridge(a) != c.bridge(b) {
                 continue;
             }
+            // Ступени одного пролёта: каждая лежит на тени предыдущей.
+            if c.flight_of.get(&a).is_some_and(|f| c.flight_of.get(&b) == Some(f)) {
+                continue;
+            }
             if PARTS.iter().any(|&(x, y)| c.has(a, &[x]) && c.has(b, &[y]) || c.has(a, &[y]) && c.has(b, &[x])) {
                 continue;
             }
@@ -708,7 +719,17 @@ fn doors(c: &mut Ctx) {
 // 6. Предмет через стену дома: углы видимой части по разные стороны стены
 fn across_walls(c: &mut Ctx) {
     for k in 0..c.inp.objs.len() {
-        let o = c.o(k);
+        // Пролёт из ступеней — одна вещь: у ступени под камнем пустая тень, и по одной они
+        // «стояли» бы поперёк стенки, у которой кончаются.
+        let whole;
+        let o = match c.flight_of.get(&k).map(|&f| &c.flights[f]) {
+            Some(f) if f.parts[0] != k => continue,
+            Some(f) => {
+                whole = Obj { x: f.pos[0] as f64, y: f.pos[1] as f64, w: f.size[0] as f64, h: f.size[1] as f64, vis: None, mask: None, ..c.o(k).clone() };
+                &whole
+            }
+            None => c.o(k),
+        };
         if o.layer >= 800 || o.canopy || c.bridge(k) || c.has(k, ACROSS_OK) {
             continue;
         }
@@ -850,7 +871,8 @@ fn edge_and_labels(c: &mut Ctx) {
         let lb = [l.x - hw, l.y - hh, l.x + hw, l.y + hh];
         for k in near(&grid, lb) {
             let o = c.o(k);
-            if o.layer >= 800 || c.has(k, &["Track_", "Steam", "Pipe_Brass"]) {
+            // Каменный пролёт — это сам пол: подпись на нём читается.
+            if o.layer >= 800 || c.flight_of.contains_key(&k) || c.has(k, &["Track_", "Steam", "Pipe_Brass"]) {
                 continue;
             }
             if corners(o, 0.8).iter().any(|&q| inside_box(q, lb, 0.0)) && o.w * o.h >= 1.0 {
@@ -1650,6 +1672,21 @@ mod tests {
         assert!(kinds(&wrong).contains(&Kind::Overlap), "бочка на алтаре — наложение");
         let wrong = pile("Barrel_Wood_A_1x1", "Body_Mummified_Arranged_A2_1x2");
         assert!(kinds(&wrong).contains(&Kind::Overlap), "тело на бочке — наложение");
+    }
+
+    #[test]
+    fn a_flight_of_steps_is_one_thing_and_two_stairs_in_one_place_are_not() {
+        let step = |i: usize, y: f64| obj(i, "Stairs_Stone_Slate_Wide_F_2x1", 5.0, y, 2.0, 1.0, 0);
+        let flight = |y: f64| (0..12).map(|i| step(i, y + 0.19 * i as f64)).collect::<Vec<_>>();
+        // Пролёт кончается у стены дома: тень нижних ступеней за ней — не «поперёк стены».
+        let inp = |objs: Vec<Obj>| Input { width: 14.0, height: 14.0, objs, houses: vec![house(0, [2.0, 2.0, 9.0, 7.0])], ..Default::default() };
+        let near_wall = inp(flight(5.2));
+        assert!(!kinds(&near_wall).iter().any(|k| matches!(k, Kind::Overlap | Kind::Wall)), "{:?}", run(&near_wall));
+        // Пролёт сквозь стену — одно замечание, а не дюжина.
+        assert_eq!(kinds(&inp(flight(6.0))).iter().filter(|k| **k == Kind::Wall).count(), 1);
+        // Две лестницы одна на другой и лестница поперёк стены — ошибки, как у любой вещи.
+        assert!(kinds(&inp(vec![step(0, 4.0), step(1, 4.1)])).contains(&Kind::Overlap));
+        assert!(kinds(&inp(vec![obj(0, "Stairs_Stone_Slate_A_1x2", 5.0, 7.0, 1.0, 2.0, 0)])).contains(&Kind::Wall));
     }
 
     #[test]

@@ -187,14 +187,14 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
     let seat = [f(hx1) - 1.3, f(axis)];
     if pelt {
         let p = asset_toned("fur_pelt", "gray");
-        let s = 2.6 / p.size[0].max(p.size[1]).max(0.5);
+        let s = (2.6 / p.size[0].max(p.size[1]).max(0.5)).min(1.1);
         drop_pick(m, &p, [seat[0] - 0.3, seat[1]], 90.0, s);
     } else {
         drop(m, "rug", [seat[0] - 0.3, seat[1]], 90.0, 0.8);
     }
     let throne = asset_toned(if missing("throne_any") { "throne" } else { "throne_any" }, "blue");
     if !missing("throne_any") || !missing("throne") {
-        // Высокое сиденье — крупное: картинка FA на клетку, а сиденье ярла — на полторы.
+        // Сиденье ярла крупное, но не великанское: из пака — не больше 1,1 своего размера.
         let s = 1.6 / throne.size[0].max(throne.size[1]).max(0.5);
         drop_pick(m, &throne, seat, 90.0, s);
     } else {
@@ -217,7 +217,7 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
     if !missing("trophy") {
         let t = asset_toned("trophy", "wolf");
         for y in [f(axis) - 1.4, f(axis) + 1.4] {
-            hang(m, &t, y, 1.3);
+            hang(m, &t, y, 1.0);
         }
     }
     if !missing("banner") {

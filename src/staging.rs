@@ -663,18 +663,19 @@ impl<'a, G: Things> Stage<'a, G> {
         None
     }
 
-    pub(super) fn mark(&self) -> [usize; 3] {
-        [self.m.props.len(), self.solids.len(), self.flats.len()]
+    pub(super) fn mark(&self) -> [usize; 4] {
+        [self.m.props.len(), self.solids.len(), self.flats.len(), self.m.walls.len()]
     }
 
-    pub(super) fn undo(&mut self, to: [usize; 3]) {
+    pub(super) fn undo(&mut self, to: [usize; 4]) {
         self.m.props.truncate(to[0]);
         self.solids.truncate(to[1]);
         self.flats.truncate(to[2]);
+        self.m.walls.truncate(to[3]);
     }
 
     /// Пути сходятся и мимо поставленного после `to`; нет — оно убирается.
-    pub(super) fn ways_past(&mut self, to: [usize; 3]) -> bool {
+    pub(super) fn ways_past(&mut self, to: [usize; 4]) -> bool {
         let (kept, missed) = (self.kept.len(), self.missed);
         if self.ways() {
             return true;

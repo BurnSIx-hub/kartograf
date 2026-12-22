@@ -1337,7 +1337,7 @@ fn build_yard(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &Plot, houses: &
         }
     }
     if !missing("clothes_line") && area >= 12 && rng.chance(0.45) {
-        clothes_line(m, rng, y, face);
+        clothes_line(m, sp, rng, y, face);
     }
     let stuff: &[&str] = match plot.trade {
         Trade::Smith => &["cart", "sacks", "sacks", "barrel", "crate"],
@@ -1366,17 +1366,20 @@ fn build_yard(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &Plot, houses: &
 /// Верёвка с бельём поперёк двора — от забора до забора (или стены соседа),
 /// параллельно задней стене дома. Из вариантов — тот, что ближе по длине; концы
 /// тянутся до столбов.
-fn clothes_line(m: &mut Map, rng: &mut Rng, y: Room, face: i32) {
+fn clothes_line(m: &mut Map, sp: &mut Spots, rng: &mut Rng, y: Room, face: i32) {
     let width = along(y, face) as f32;
     let depth = deep(y, face);
     if depth < 3 {
         return;
     }
+    // Растянутая верёвка — прищепки с бочку: широкий двор берётся в несколько пролётов.
+    let spans_of = |len: f32| (width / (len * 1.1)).ceil().max(1.0);
     let mut best: Option<(f32, Pick)> = None;
     for _ in 0..8 {
         let p = asset("clothes_line");
         let len = p.size[0].max(p.size[1]);
-        let off = (len - width).abs();
+        // Насколько пролёт выйдет не своего размера.
+        let off = (width / spans_of(len) / len).ln().abs();
         if best.as_ref().is_none_or(|b| off < b.0) {
             best = Some((off, p));
         }
@@ -1395,7 +1398,18 @@ fn clothes_line(m: &mut Map, rng: &mut Rng, y: Room, face: i32) {
     };
     let along_x = face % 2 == 0;
     let rot = if along_x == long_x { 0.0 } else { 90.0 };
-    drop_pick(m, &p, pos, rot, width / len);
+    let spans = spans_of(len);
+    let span = width / spans;
+    for i in 0..spans as i32 {
+        let off = (i as f32 + 0.5) * span - width / 2.0;
+        let at = if along_x { [pos[0] + off, pos[1]] } else { [pos[0], pos[1] + off] };
+        drop_pick(m, &p, at, rot, span / len);
+    }
+    // Под верёвкой кустам и вещам не место.
+    for k in 0..width as i32 {
+        let (x, yy) = if along_x { (c.x + k, pos[1].floor() as i32) } else { (pos[0].floor() as i32, c.y + k) };
+        sp.block(x, yy, 1, 1);
+    }
 }
 
 /// Забор отрезками: соседние края на одной линии сливаются.

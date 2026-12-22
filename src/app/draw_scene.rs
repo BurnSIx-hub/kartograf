@@ -426,15 +426,16 @@ impl App {
         self.prof.add("props", started);
     }
 
-    pub(super) fn draw_walls(&mut self, painter: &egui::Painter, canvas: Rect, style: &map::WallStyle, segs: &[Segment]) {
-        self.draw_wall_lines(painter, canvas, style, &mask::join(segs.to_vec()));
+    pub(super) fn draw_walls(&mut self, painter: &egui::Painter, canvas: Rect, style: &map::WallStyle, segs: &[Segment], free: Option<[f32; 2]>) {
+        self.draw_wall_lines(painter, canvas, style, &mask::join(segs.to_vec()), free);
     }
 
     /// Стены готовыми ломаными. Рисунок отсчитывается от начала ломаной (у замкнутой
     /// ещё и подгоняется под её длину), поэтому ломаные — целые, склеенные по всей
     /// карте, а не по окну: иначе кирпич сдвигался бы при прокрутке и на стыках
     /// плиток выгрузки.
-    pub(super) fn draw_wall_lines(&mut self, painter: &egui::Painter, canvas: Rect, style: &map::WallStyle, lines: &[Vec<[f32; 2]>]) {
+    /// `free` — свободный конец стенки, другим упёртой в стену: он кончается целым камнем.
+    pub(super) fn draw_wall_lines(&mut self, painter: &egui::Painter, canvas: Rect, style: &map::WallStyle, lines: &[Vec<[f32; 2]>], free: Option<[f32; 2]>) {
         if style.width <= 0.0 {
             return;
         }
@@ -460,6 +461,34 @@ impl App {
         };
         // Заливка ляжет под обводку: место под неё занято заранее.
         let slot = painter.add(Shape::Noop);
+        // Прямые углы — готовыми кусками пака поверх обрезанной полосы.
+        // Куски заказываются вместе с картинкой стены: закажи после — выгрузка успела бы
+        // снять кусок карты со скошенными углами.
+        let corners = match &style.paint {
+            Paint::Texture(key) => self.wall_corners(key),
+            _ => None,
+        };
+        let mut turned: Vec<egui::Mesh> = Vec::new();
+        // Кусок под каждую сторону полосы: картинка, длина под ним, занятая часть холста
+        // (в клетках от угла и в долях картинки). Пока она грузится — обычный скос.
+        struct Piece {
+            id: egui::TextureId,
+            reach: f32,
+            from: f32,
+            to: f32,
+            uv: [f32; 2],
+        }
+        let mut pieces: [Option<Piece>; 2] = [None, None];
+        if let Some(c) = &corners {
+            // Точек картинки стены — на клетку: кусок в том же масштабе, что полоса.
+            let cell = style.width / c.height.max(1.0);
+            for (slot, corner) in pieces.iter_mut().zip(&c.pieces) {
+                let Some(corner) = corner else { continue };
+                let Some((t, _)) = self.textures.get(&corner.key, false) else { continue };
+                let (from, to, mid) = (corner.lo, corner.side - 0.5, corner.side / 2.0);
+                *slot = Some(Piece { id: t.id(), reach: (corner.arm - 2.0).max(0.0) * cell, from: (from - mid) * cell, to: (to - mid) * cell, uv: [from / corner.side, to / corner.side] });
+            }
+        }
         for line in lines {
             let closed = line.len() > 3 && (line[0][0] - line[line.len() - 1][0]).abs() < 1e-3 && (line[0][1] - line[line.len() - 1][1]).abs() < 1e-3;
             let rows = ribbon(&line, closed, hw);
@@ -471,26 +500,82 @@ impl App {
             if closed {
                 repeat = total / (total / repeat).round().max(1.0);
             }
+            let mid = |l: [f32; 2], r: [f32; 2]| [(l[0] + r[0]) / 2.0, (l[1] + r[1]) / 2.0];
+            let turns = if pieces.iter().any(Option::is_some) {
+                let spine: Vec<([f32; 2], f32)> = rows.iter().map(|&(l, r, d)| (mid(l, r), d)).collect();
+                corners::turns(&spine, closed, |outer| pieces[usize::from(!outer)].as_ref().map(|p| p.reach))
+            } else {
+                Vec::new()
+            };
+            let gaps = corners::under_pieces(&turns, closed, total);
+            // У стен «камень через один» кладка у угла начинается с низкого камня.
+            let laid = corners.as_ref().map_or_else(Vec::new, |c| corners::runs(&turns, closed, total, repeat, &c.cuts));
+            // Начало и шаг рисунка у стенки со свободным концом: там целый камень, а под
+            // стену, в которую она упёрта, уходит низкий (рисунок чуть тянется).
+            let anchor = free.filter(|_| !closed && turns.is_empty()).and_then(|p| {
+                let c = corners.as_ref()?;
+                let (from, to) = c.block?;
+                let near = |q: [f32; 2]| (q[0] - p[0]).abs() < 1e-3 && (q[1] - p[1]).abs() < 1e-3;
+                let first = near(line[0]);
+                if !first && !near(line[line.len() - 1]) {
+                    return None;
+                }
+                let seen = (total - hw).max(hw);
+                let per = c
+                    .cuts
+                    .iter()
+                    .map(|&cut| {
+                        let part = if first { cut - from } else { to - cut }.rem_euclid(1.0);
+                        (part + (seen / repeat - part).round().max(0.0)) / seen
+                    })
+                    .filter(|per| (1.0 / corners::STRETCH..=corners::STRETCH).contains(&(per * repeat)))
+                    .min_by(|a, b| (a - 1.0 / repeat).abs().total_cmp(&(b - 1.0 / repeat).abs()))?;
+                Some(if first { (from, per) } else { (to - total * per, per) })
+            });
+            let (u0, per) = anchor.unwrap_or((0.0, 1.0 / repeat));
+            for turn in &turns {
+                let Some(piece) = &pieces[usize::from(!turn.outer)] else { continue };
+                let mut m = egui::Mesh::with_texture(piece.id);
+                let [a, b] = piece.uv;
+                for (p, uv) in corners::quad(turn, piece.from, piece.to).into_iter().zip([pos2(a, a), pos2(b, a), pos2(b, b), pos2(a, b)]) {
+                    m.vertices.push(egui::epaint::Vertex { pos: cam.to_screen(canvas, p), uv, color: fill });
+                }
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                turned.push(m);
+            }
             // У каждого участка свои вершины. На скосе угла внешняя и внутренняя точки
             // ряда не напротив друг друга: с общей координатой по длине участок —
             // трапеция из двух треугольников, и текстура в ней ломалась ёлочкой.
             // Координата — проекция точки на направление участка: внутри участка
             // рисунок лежит ровно, а на углу срезается по скосу, как в Dungeondraft.
             for k in 0..rows.len() - 1 {
-                let ((l0, r0, d0), (l1, r1, _)) = (rows[k], rows[k + 1]);
-                let mid = |l: [f32; 2], r: [f32; 2]| [(l[0] + r[0]) / 2.0, (l[1] + r[1]) / 2.0];
+                let ((l0, r0, d0), (l1, r1, d1)) = (rows[k], rows[k + 1]);
                 let (c0, c1) = (mid(l0, r0), mid(l1, r1));
                 let (dx, dy) = (c1[0] - c0[0], c1[1] - c0[1]);
                 let len = (dx * dx + dy * dy).sqrt().max(1e-6);
                 let t = [dx / len, dy / len];
                 let along = |p: [f32; 2]| d0 + (p[0] - c0[0]) * t[0] + (p[1] - c0[1]) * t[1];
-                let base = mesh.vertices.len() as u32;
-                for (p, v) in [(l0, 0.0), (r0, 1.0), (l1, 0.0), (r1, 1.0)] {
-                    let uv = if tex.is_some() { pos2(along(p) / repeat, v) } else { egui::epaint::WHITE_UV };
-                    mesh.vertices.push(egui::epaint::Vertex { pos: cam.to_screen(canvas, p), uv, color: fill });
+                // Под угловыми кусками полосы нет: её обрезанный край — поперёк участка.
+                let cross = |d: f32| {
+                    let p = [c0[0] + t[0] * (d - d0), c0[1] + t[1] * (d - d0)];
+                    ([p[0] - t[1] * hw, p[1] + t[0] * hw], [p[0] + t[1] * hw, p[1] - t[0] * hw])
+                };
+                let spans = if turns.is_empty() { vec![(d0, d1)] } else { corners::outside(d0, d1, &gaps) };
+                for (s, e) in spans {
+                    let (sl, sr) = if s - d0 < 1e-4 { (l0, r0) } else { cross(s) };
+                    let (el, er) = if d1 - e < 1e-4 { (l1, r1) } else { cross(e) };
+                    // Подогнанный участок кладки, в который попал кусок ленты.
+                    let run = corners::run_at(&laid, (s + e) / 2.0, total);
+                    let u = |p: [f32; 2]| run.map_or_else(|| u0 + along(p) * per, |(r, k)| r.u0 + (along(p) + k - r.from) * r.per);
+                    let base = mesh.vertices.len() as u32;
+                    for (p, v) in [(sl, 0.0), (sr, 1.0), (el, 0.0), (er, 1.0)] {
+                        let uv = if tex.is_some() { pos2(u(p), v) } else { egui::epaint::WHITE_UV };
+                        mesh.vertices.push(egui::epaint::Vertex { pos: cam.to_screen(canvas, p), uv, color: fill });
+                    }
+                    mesh.add_triangle(base, base + 1, base + 3);
+                    mesh.add_triangle(base, base + 3, base + 2);
                 }
-                mesh.add_triangle(base, base + 1, base + 3);
-                mesh.add_triangle(base, base + 3, base + 2);
             }
             // У текстурной стены обводка нарисована в самой полосе (как в паках FA),
             // и у рваной кромки прямая линия поверх только мешает.
@@ -511,6 +596,9 @@ impl App {
         }
         if !mesh.is_empty() {
             painter.set(slot, Shape::mesh(mesh));
+        }
+        for m in turned {
+            painter.add(Shape::mesh(m));
         }
     }
 

@@ -1004,62 +1004,36 @@ pub(super) fn grave(m: &mut Map, rng: &mut Rng, q: [f32; 2], library: bool, dirt
     }
 }
 
-/// Спуск в крипту — пролёт ступеней FA, как в подземелье: нижняя ступень у стены,
-/// низ темнеет, по бокам перила, две клетки перед сходом свободны. Своих ступеней
-/// нет — встроенная лестница вниз.
+/// Спуск в крипту — пролёт вниз, как в подземелье ([`flight_down`]): нижняя ступень у стены,
+/// две клетки перед сходом свободны. Своих ступеней нет — встроенная лестница вниз.
 fn crypt_stairs(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room) {
-    let flight = !missing("stairs_down");
-    let p = if flight { asset("stairs_down") } else { way_down() };
-    let slot = if flight { "stairs_down" } else { "stairs" };
-    // Пролёт — две полосы рядом: место размечается по удвоенной ширине.
-    let mut place = p.clone();
-    if let Some(v) = place.visible.as_mut().filter(|_| flight) {
-        // Две полосы ступеней и перила по бокам — перила не лезут на стену.
-        v[1] = -1.5;
-        v[3] = 1.5;
-    }
+    let flight = !missing("stair_step");
+    let p = if flight { asset("stair_step") } else { way_down() };
+    let slot = if flight { "stair_step" } else { "stairs" };
+    // Под пролёт со стенками размечается всё его место, а не одна ступень.
+    let place = if flight { Pick { size: [FLIGHT_LEN, 2.4], visible: None, turn: 90.0, ..p.clone() } } else { p.clone() };
     // К восточной стене (дверь ризницы — в южной), иначе к северной.
     let n0 = m.props.len();
     let Some(side) = [1, 0].into_iter().find(|&s| by_side_pick(m, sp, rng, r, &place, slot, 1.0, false, &[s])) else { return };
     if m.props.len() != n0 + 1 {
         return;
     }
-    let mut st = m.props.pop().unwrap_or_else(|| unreachable!());
+    let st = m.props.pop().unwrap_or_else(|| unreachable!());
     let away: [f32; 2] = [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]][side as usize];
     let across = [-away[1], away[0]];
+    let mut mid = st.pos;
     if flight {
-        st.pos = [st.pos[0] - away[0] * WALL_GAP, st.pos[1] - away[1] * WALL_GAP];
-    }
-    let lanes: &[f32] = if flight && place.visible.is_some() { &[-0.5, 0.5] } else { &[0.0] };
-    let at = |k: f32| [st.pos[0] + across[0] * k * st.scale, st.pos[1] + across[1] * k * st.scale];
-    for &k in lanes {
-        m.props.push(Prop { pos: at(k), ..st.clone() });
-    }
-    if flight {
-        // Низ пролёта (у стены) темнеет: лестница ведёт вниз.
-        for &k in lanes {
-            drop_pick(m, &Palette::builtin_pick("stairs_shade"), at(k), st.rot, st.scale);
-            if let Some(shade) = m.props.last_mut() {
-                shade.layer = Some(crate::map::LAYER_DEFAULT);
-            }
-        }
-        if !missing("stair_rail") {
-            let rail = asset("stair_rail");
-            let edge = lanes.iter().cloned().fold(0.0f32, f32::max) + 0.5;
-            for k in [-edge, edge] {
-                drop_pick(m, &rail, at(k), st.rot, st.scale);
-            }
-        }
+        mid = [mid[0] - away[0] * WALL_GAP, mid[1] - away[1] * WALL_GAP];
+        flight_down(m, &p, mid, away, st.scale);
+    } else {
+        m.props.push(st.clone());
     }
     // Перед сходом две клетки свободны.
-    let half_len = 1.5 * st.scale;
+    let (half_len, lanes): (f32, &[f32]) = if flight { (FLIGHT_LEN / 2.0 * st.scale, &[-0.75, -0.25, 0.25, 0.75]) } else { (1.5 * st.scale, &[-0.25, 0.25]) };
     for d in [0.5, 1.5] {
         for &k in lanes {
-            for o in [-0.25, 0.25] {
-                let q = at(k + o);
-                let q = [q[0] + away[0] * (half_len + d), q[1] + away[1] * (half_len + d)];
-                sp.block(q[0].floor() as i32, q[1].floor() as i32, 1, 1);
-            }
+            let q = [mid[0] + away[0] * (half_len + d) + across[0] * k * st.scale, mid[1] + away[1] * (half_len + d) + across[1] * k * st.scale];
+            sp.block(q[0].floor() as i32, q[1].floor() as i32, 1, 1);
         }
     }
 }

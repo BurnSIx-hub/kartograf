@@ -968,12 +968,16 @@ pub fn glow_by_name(key: &str) -> Option<Glow> {
     let words = name_words(key);
     let has = |ws: &[&str]| ws.iter().any(|w| words.iter().any(|x| x == w));
     let pair = |a: &str, b: &str| words.iter().any(|x| x == a) && words.iter().any(|x| x == b);
+    // Пустая жаровня или бра (FA `Brazier_A_Empty`) не горит, что бы ни говорило остальное имя.
+    if has(&["empty", "unlit"]) {
+        return None;
+    }
     if has(&["campfire", "bonfire", "firepit", "костёр", "костер"]) || pair("fire", "pit") || pair("camp", "fire") {
         // Зола, холодное кострище и вертел без огня не светят; тлеющие угли — слабо.
         // В паках FA костры и очаги парами: `Campfire_A` — сложенные дрова, `Campfire_A_Lit` —
         // огонь (так же `Firepit_Stone_…` и `…_Lit`): без `Lit` огня нет.
         let fa_pair = key.starts_with("pack:") && ["campfire", "firepit"].contains(&words.first().map_or("", |w| w.as_str()));
-        if has(&["cold", "ash", "ashes", "unlit", "spit"]) {
+        if has(&["cold", "ash", "ashes", "spit"]) {
             None
         } else if words.iter().any(|w| w.starts_with("ember")) {
             Some(Glow::Brazier)
@@ -1180,6 +1184,91 @@ pub fn passage_by_name(key: &str) -> bool {
     let k = crate::library::label(key).to_lowercase();
     ["stairs", "staircase", "ladder", "hatch", "trapdoor", "лестниц", "люк", "трап"].iter().any(|w| k.contains(w))
         && !["shade", "overlay", "railing", "fallen", "aframe", "bed_ladder", "broken"].iter().any(|w| k.contains(w))
+}
+
+/// Предмет для [`step_flights`]: номер, имя, середина, стороны на карте и поворот.
+pub struct Step<'a> {
+    pub index: usize,
+    pub name: &'a str,
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub rot: f32,
+}
+
+/// Пролёт, набранный из отдельных ступеней: место и стороны целиком (вдоль высоты картинки —
+/// ход) и номера ступеней. Поворот — как у любой из них.
+pub struct StepFlight {
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub parts: Vec<usize>,
+}
+
+/// Пролёты из отдельных ступеней. Ступень — одинаковая картинка с тем же поворотом, лежащая на
+/// предыдущей внахлёст вдоль своей высоты; в ряду их может быть несколько бок о бок. Пролёт —
+/// от трёх рядов. Готовые лестницы, поставленные вплотную, — не ступени: каждая сама себе марш.
+pub fn step_flights(items: &[Step]) -> Vec<StepFlight> {
+    // Шаг ступени — не больше этой доли её высоты.
+    const PITCH: f32 = 0.7;
+    // Середина в осях картинки и половины сторон.
+    let local = |p: &Step| {
+        let (s, c) = p.rot.to_radians().sin_cos();
+        ([p.pos[0] * c + p.pos[1] * s, p.pos[1] * c - p.pos[0] * s], [p.size[0] / 2.0, p.size[1] / 2.0])
+    };
+    let joins = |a: &Step, b: &Step| {
+        let ((ca, ha), (cb, hb)) = (local(a), local(b));
+        let aside = ha[0] + hb[0] - (ca[0] - cb[0]).abs();
+        a.name == b.name && (a.rot - b.rot).abs() < 0.5 && aside > -0.05 && (ca[1] - cb[1]).abs() <= PITCH * ha[1].min(hb[1]) * 2.0
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, p) in items.iter().enumerate() {
+        let (mine, rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g.iter().any(|&k| joins(&items[k], p)));
+        let mut joined: Vec<usize> = mine.into_iter().flatten().collect();
+        joined.push(i);
+        groups = rest;
+        groups.push(joined);
+    }
+    groups
+        .into_iter()
+        .filter_map(|mut g| {
+            g.sort_unstable();
+            let parts: Vec<_> = g.iter().map(|&k| local(&items[k])).collect();
+            let mut tops: Vec<f32> = parts.iter().map(|(c, h)| c[1] - h[1]).collect();
+            tops.sort_by(f32::total_cmp);
+            tops.dedup_by(|a, b| (*a - *b).abs() < 0.02);
+            if tops.len() < 3 {
+                return None;
+            }
+            let lo = |axis: usize| parts.iter().map(|(c, h)| c[axis] - h[axis]).fold(f32::MAX, f32::min);
+            let hi = |axis: usize| parts.iter().map(|(c, h)| c[axis] + h[axis]).fold(f32::MIN, f32::max);
+            // Ступень занимает только верх своей клетки: пролёт кончается через один шаг
+            // после верха нижней.
+            let (top, last) = (tops[0], tops[tops.len() - 1]);
+            let bottom = (last + (last - top) / (tops.len() - 1) as f32).min(hi(1));
+            let (u, v) = ((lo(0) + hi(0)) / 2.0, (top + bottom) / 2.0);
+            let (s, c) = items[g[0]].rot.to_radians().sin_cos();
+            Some(StepFlight { pos: [u * c - v * s, u * s + v * c], size: [hi(0) - lo(0), bottom - top], parts: g.iter().map(|&k| items[k].index).collect() })
+        })
+        .collect()
+}
+
+/// Переходы по одному: пролёт из отдельных ступеней ([`step_flights`]) — один переход, а не
+/// дюжина. `keep` отбирает предметы. Возвращает общий предмет и номера сложившихся: больше
+/// одного — пролёт из ступеней, его ход — вдоль высоты картинки.
+pub fn passages(props: &[Prop], keep: &dyn Fn(&Prop) -> bool) -> Vec<(Prop, Vec<usize>)> {
+    let steps: Vec<Step> = props
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| passage_by_name(&p.asset) && keep(p))
+        .map(|(index, p)| Step { index, name: &p.asset, pos: p.pos, size: [p.size[0] * p.scale, p.size[1] * p.scale], rot: p.rot })
+        .collect();
+    let mut out: Vec<(Prop, Vec<usize>)> = step_flights(&steps)
+        .into_iter()
+        .map(|f| (Prop { pos: f.pos, size: f.size, scale: 1.0, ..props[f.parts[0]].clone() }, f.parts))
+        .collect();
+    let taken: std::collections::HashSet<usize> = out.iter().flat_map(|(_, parts)| parts.iter().copied()).collect();
+    out.extend(steps.iter().filter(|s| !taken.contains(&s.index)).map(|s| (props[s.index].clone(), vec![s.index])));
+    out.sort_by_key(|(_, parts)| parts[0]);
+    out
 }
 
 /// Лестница или трап, по которым поднимаются: у края плоской крыши они
@@ -2970,7 +3059,12 @@ impl Map {
         }
     }
 
-    /// После правки комнат: стоявшие отрезки хранят свой вид, новые берут вид новых стен.
+    /// Текстуры всех стен карты: общей, краёв комнат и нарисованных.
+    pub fn wall_textures(&self) -> std::collections::BTreeSet<String> {
+        let looks = std::iter::once(&self.wall_style).chain(&self.wall_looks).chain(self.walls.iter().filter_map(|w| w.style.as_ref()));
+        looks.filter_map(|w| if let Paint::Texture(k) = &w.paint { Some(k.clone()) } else { None }).collect()
+    }
+
     /// Ключи всех картинок, что стоят на карте: пол, стены, проёмы, объекты, крыши.
     pub fn used_assets(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
@@ -2980,9 +3074,7 @@ impl Map {
             }
         };
         self.materials.iter().for_each(|m| paint(&m.paint));
-        paint(&self.wall_style.paint);
-        self.wall_looks.iter().for_each(|w| paint(&w.paint));
-        self.walls.iter().filter_map(|w| w.style.as_ref()).for_each(|w| paint(&w.paint));
+        out.extend(self.wall_textures());
         for p in &self.portals {
             out.extend(p.asset.iter().chain(p.frame.iter()).cloned());
         }
@@ -2991,6 +3083,7 @@ impl Map {
         out
     }
 
+    /// После правки комнат: стоявшие отрезки хранят свой вид, новые берут вид новых стен.
     pub fn sync_edge_looks(&mut self, edges: &[Segment]) {
         let fresh = self.wall_style.clone();
         let id = self.look_id(&fresh);
@@ -3488,6 +3581,12 @@ mod tests {
         assert_eq!(fa("Campfire_Spit_Pig_01_A1_1x2"), None);
         assert_eq!(fa("Firepit_Stone_Earthy_A1_1x1"), None);
         assert_eq!(fa("Firepit_Stone_Earthy_A1_Lit_1x1"), Some(Glow::Campfire));
+        // Пустая жаровня и пустое бра не светят, полные — светят.
+        assert_eq!(fa("Brazier_A_Empty_1x1"), None);
+        assert_eq!(fa("Brazier_Small_Metal_Gray_Fallen_A1_Empty_1x2"), None);
+        assert_eq!(fa("Sconce_A_Empty_1x1"), None);
+        assert_eq!(fa("Brazier_A_Lit_1x1"), Some(Glow::Brazier));
+        assert_eq!(fa("Campfire_A_Unlit_1x1"), None);
         // Свой костёр без пары горит, как раньше.
         assert_eq!(prop("C:\\assets\\objects\\Campfire_Big_A_2x2.webp").light(), Some(Glow::Campfire));
         assert_eq!(prop("C:\\assets\\objects\\Chandelier_Iron_2x2.webp").light(), Some(Glow::Candle));

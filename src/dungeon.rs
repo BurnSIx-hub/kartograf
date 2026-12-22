@@ -110,6 +110,34 @@ struct Hall {
     secret: bool,
 }
 
+/// Ход в комнату `t` — все её ходы, кроме тех, что ведут из неё дальше.
+fn leads_into(hall: &Hall, rooms: &[Chamber], t: usize) -> bool {
+    hall.b != usize::MAX && (hall.a == t || hall.b == t) && rooms[if hall.a == t { hall.b } else { hall.a }].parent != Some(t)
+}
+
+/// Не попасть ли в тайник `vault` открытыми ходами: от входа (а с открытым лазом — и от
+/// него), не проходя ни тайных ходов, ни тех, что закроет тайная дверь тайника.
+fn sealed(halls: &[Hall], rooms: &[Chamber], vault: usize, open_crawl: bool) -> bool {
+    let mut seen = vec![false; rooms.len()];
+    let mut next = vec![0];
+    if open_crawl {
+        next.extend(halls.iter().filter(|h| h.b == usize::MAX && h.a != vault).map(|h| h.a));
+    }
+    while let Some(i) = next.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        for h in halls.iter().filter(|h| !h.secret && h.b != usize::MAX && !leads_into(h, rooms, vault)) {
+            if h.a == i {
+                next.push(h.b);
+            } else if h.b == i {
+                next.push(h.a);
+            }
+        }
+    }
+    !seen[vault]
+}
+
 /// Чем стала комната.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Part {
@@ -669,6 +697,11 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
     }
     dark_outside(m, if p.mood == Mood::Gloomy { 0.95 } else { 0.85 });
 
+    // Тайник прячется за тайной дверью — через раз. У тематических видов это решает замысел.
+    let hidden = if staged { None } else { parts.iter().position(|p| *p == Part::Treasure).filter(|_| rng.chance(0.5)) };
+    // Ход из тайника дальше открыт: вернулись бы по нему петлёй — прятать нечего.
+    let hidden = hidden.filter(|&t| sealed(&lay.halls, rooms, t, kind == DungeonKind::Ruins));
+
     // Ворота, второй вход, двери коридоров.
     let gate_kind = p.links.iter().find(|l| l.touches(OUTSIDE)).map_or(LinkKind::DoubleDoor, |l| l.kind);
     let (ga, gb) = lay.gate.0;
@@ -678,7 +711,9 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
         _ => door(m, ga, gb, PortalKind::DoubleDoor, &kit),
     });
     if let Some((a, b)) = lay.back_door {
-        m.portals.push(if kind == DungeonKind::Ruins { opening(a, b) } else { portal(a, b, PortalKind::Secret, false) });
+        // Открытый лаз с края карты прямо в тайник выдавал бы его.
+        let into_hidden = lay.halls.iter().any(|h| h.b == usize::MAX && Some(h.a) == hidden);
+        m.portals.push(if kind == DungeonKind::Ruins && !into_hidden { opening(a, b) } else { portal(a, b, PortalKind::Secret, false) });
     }
     match kind {
         DungeonKind::Crypt => staging::build::<crypt::Crypt>(m, p, &lay, &kit, tone, warn),
@@ -689,11 +724,9 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
     if staged {
         return rooms.len();
     }
-    // Тайник прячется за тайной дверью — через раз.
-    let hidden = parts.iter().position(|p| *p == Part::Treasure).filter(|_| rng.chance(0.5));
     let mut sp = Spots::new(m);
     for hall in &lay.halls {
-        let to_hidden = hidden.is_some_and(|t| hall.b == t && rooms[t].parent == Some(hall.a));
+        let to_hidden = hidden.is_some_and(|t| leads_into(hall, rooms, t));
         let ends: [(Segment, usize); 2] = [(hall.door_a, hall.a), (hall.door_b, hall.b)];
         for (k, (seg, room)) in ends.into_iter().enumerate() {
             if room == usize::MAX {
@@ -701,8 +734,9 @@ pub(super) fn dungeon(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<Strin
             }
             block_door(&mut sp, &rooms[room], seg);
             let kind_here = if hall.secret || to_hidden {
-                // Тайная — с одной стороны; с другой коридор виден.
-                if k == 1 { Some(PortalKind::Secret) } else { None }
+                // Тайная — с одной стороны; с другой коридор виден. У тайника — с его стороны.
+                let side = usize::from(!(to_hidden && Some(hall.a) == hidden));
+                if k == side { Some(PortalKind::Secret) } else { None }
             } else {
                 let doors = match kind {
                     DungeonKind::Cyber => 0.8,
@@ -999,9 +1033,7 @@ struct Kit {
     frame2: Pick,
     /// Одна дверь на всё подземелье: окованная, иначе деревянная.
     door: Pick,
-    /// Перила лестницы FA в тон, если есть.
-    rail: Option<Pick>,
-    /// Слот спуска: лестница FA, у киберпанка — люк в полу.
+    /// Слот спуска: ступень лестницы FA, у киберпанка — люк в полу.
     descent: &'static str,
 }
 
@@ -1024,7 +1056,6 @@ impl Kit {
             let mut k = Kit::new(DungeonKind::Crypt, tone);
             k.stairs = asset("cy_hatch");
             k.descent = "cy_hatch";
-            k.rail = None;
             k.frame1 = asset("frame_door_metal");
             k.frame2 = asset("frame_double_metal");
             k.door = asset(or("door_metal", "door_wood"));
@@ -1034,12 +1065,11 @@ impl Kit {
             return k;
         }
         Kit {
-            descent: "stairs_down",
-            stairs: if missing("stairs_down") { way_down() } else { t("stairs_down") },
+            descent: "stair_step",
+            stairs: if missing("stair_step") { way_down() } else { t("stair_step") },
             frame1: t("frame_door_stone"),
             frame2: t("frame_double_stone"),
             door: asset(if missing("door_wood_iron") { "door_wood" } else { "door_wood_iron" }),
-            rail: (!missing("stair_rail")).then(|| t("stair_rail")),
             pillar: t(or("pillar_stone", "pillar")),
             broken: t(or("pillar_broken", "rubble")),
             altar: t("altar"),
@@ -2048,25 +2078,20 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, kit: &Kit, kind: DungeonKin
     }
 }
 
-/// Спуск на нижний ярус — встроенная «Лестница вниз», у стены напротив входа: лестницы
-/// FA деревянные и ведут наверх, в подземелье они читаются как чужие.
+/// Спуск на нижний ярус у стены напротив входа. Из паков — пролёт вниз в две клетки
+/// ([`flight_down`]), без паков — встроенная «Лестница вниз».
 fn stairs_down(m: &mut Map, sp: &mut Spots, rng: &mut Rng, kit: &Kit, c: &Chamber, far_wall: bool) {
     let p = kit.stairs.clone();
     let slot = if p.own { kit.descent } else { "stairs" };
-    let flight = slot == "stairs_down";
-    // Ступени FA — полоса в клетку; пролёт из двух полос рядом, в две клетки
-    // шириной: место под него размечается по удвоенной ширине.
-    let mut place = p.clone();
-    if let Some(v) = place.visible.as_mut().filter(|_| flight) {
-        v[1] = -1.0;
-        v[3] = 1.0;
-    }
+    let flight = slot == "stair_step";
+    // Под пролёт размечается всё его место, а не одна ступень.
+    let place = if flight { Pick { size: [FLIGHT_LEN, 2.0], visible: None, turn: 90.0, ..p.clone() } } else { p.clone() };
     let far = (c.entry + 2) % 4;
     let sides = if far_wall { [far, (far + 1) % 4, (far + 3) % 4] } else { [(far + 1) % 4, (far + 3) % 4, far] };
     let n0 = m.props.len();
     let placed = (far_wall && far_mid(m, sp, c, &place, slot, 1.0).is_some()) || sides.iter().any(|&s| spread(m, sp, c, &place, slot, 1, &[s]) == 1);
-    if !placed && !by_side_pick(m, sp, rng, c.r, &p, slot, 0.7, false, &[0, 1, 2, 3]) {
-        drop_pick(m, &p, [c.r.x as f32 + c.r.w as f32 / 2.0, c.r.y as f32 + c.r.h as f32 / 2.0], 0.0, 0.6);
+    if !placed && !by_side_pick(m, sp, rng, c.r, &place, slot, 0.7, false, &[0, 1, 2, 3]) {
+        drop_pick(m, &place, [c.r.x as f32 + c.r.w as f32 / 2.0, c.r.y as f32 + c.r.h as f32 / 2.0], 0.0, 0.6);
     }
     if m.props.len() != n0 + 1 {
         return;
@@ -2087,41 +2112,19 @@ fn stairs_down(m: &mut Map, sp: &mut Spots, rng: &mut Rng, kit: &Kit, c: &Chambe
         }
         return;
     }
-    let mut st = m.props.pop().unwrap_or_else(|| unreachable!());
-    // Пролёт уходит под стену: нижняя ступень у её середины, а не в зазоре.
+    let st = m.props.pop().unwrap_or_else(|| unreachable!());
     let a = st.rot.to_radians();
+    // `up` — от стены в комнату.
     let (up, across) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
-    st.pos = [st.pos[0] - up[0] * WALL_GAP, st.pos[1] - up[1] * WALL_GAP];
-    let wide = place.visible.is_some();
-    let lanes: &[f32] = if wide { &[-0.5, 0.5] } else { &[0.0] };
-    let at = |k: f32| [st.pos[0] + across[0] * k * st.scale, st.pos[1] + across[1] * k * st.scale];
-    for &k in lanes {
-        m.props.push(crate::map::Prop { pos: at(k), ..st.clone() });
-    }
-    // Низ пролёта (к стене) темнеет — видно, что лестница ведёт вниз. Слой — как у
-    // ступеней, иначе «тень» по имени ложится под них.
-    for &k in lanes {
-        drop_pick(m, &Palette::builtin_pick("stairs_shade"), at(k), st.rot, st.scale);
-        if let Some(shade) = m.props.last_mut() {
-            shade.layer = Some(crate::map::LAYER_DEFAULT);
-        }
-    }
-    // Перила по обеим внешним сторонам.
-    if let Some(rail) = kit.rail.as_ref() {
-        let edge = lanes.iter().cloned().fold(0.0f32, f32::max) + 0.5;
-        for k in [-edge, edge] {
-            drop_pick(m, rail, at(k), st.rot, st.scale);
-        }
-    }
+    // Пролёт уходит под стену: нижняя ступень у её середины, а не в зазоре.
+    let mid = [st.pos[0] - up[0] * WALL_GAP, st.pos[1] - up[1] * WALL_GAP];
+    flight_down(m, &p, mid, up, st.scale);
     // Перед пролётом две клетки свободны: костёр и мебель не встают на сход.
-    let half_len = 1.5 * st.scale;
+    let half_len = FLIGHT_LEN / 2.0 * st.scale;
     for d in [0.5, 1.5] {
-        for &k in lanes {
-            for o in [-0.25, 0.25] {
-                let q = at(k + o);
-                let q = [q[0] + up[0] * (half_len + d), q[1] + up[1] * (half_len + d)];
-                sp.block(q[0].floor() as i32, q[1].floor() as i32, 1, 1);
-            }
+        for side in [-0.75, -0.25, 0.25, 0.75] {
+            let q = [mid[0] + up[0] * (half_len + d) + across[0] * side * st.scale, mid[1] + up[1] * (half_len + d) + across[1] * side * st.scale];
+            sp.block(q[0].floor() as i32, q[1].floor() as i32, 1, 1);
         }
     }
 }
@@ -2177,6 +2180,25 @@ fn cobwebs(m: &mut Map, rng: &mut Rng, c: &Chamber, n: i32) {
 mod tests {
     use super::*;
     use crate::generate::Options;
+
+    #[test]
+    fn a_vault_open_from_behind_is_not_hidden() {
+        // Вход 0 — коридор — 1 — тайник 2 — дальняя комната 3.
+        let room = |parent| Chamber { r: Room { x: 0, y: 0, w: 5, h: 5 }, shape: Shape::Rect, parent, entry: 0, big: false };
+        let rooms = [room(None), room(Some(0)), room(Some(1)), room(Some(2))];
+        let hall = |a, b, secret| Hall { a, b, cells: Vec::new(), door_a: ([0.0; 2], [0.0; 2]), door_b: ([0.0; 2], [0.0; 2]), secret };
+        let mut halls = vec![hall(0, 1, false), hall(1, 2, false), hall(2, 3, false)];
+        assert!(sealed(&halls, &rooms, 2, false), "тупик с комнатой за тайником");
+        // Петля из дальней комнаты назад: тайной — прячется, открытой — нет.
+        halls.push(hall(1, 3, true));
+        assert!(sealed(&halls, &rooms, 2, false));
+        halls[3].secret = false;
+        assert!(!sealed(&halls, &rooms, 2, false));
+        // Лаз снаружи в дальнюю комнату выдаёт тайник, только когда он открыт.
+        halls[3] = hall(3, usize::MAX, false);
+        assert!(!sealed(&halls, &rooms, 2, true));
+        assert!(sealed(&halls, &rooms, 2, false));
+    }
 
     #[test]
     fn every_kind_takes_one_draw_for_its_walls() {

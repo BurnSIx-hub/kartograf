@@ -582,7 +582,7 @@ fn cells(s: &mut Stage, hole: Option<Segment>, loot: i32) -> bool {
     let ways: &[&'static [i32]] = if hole.is_some() { &[&[0], &[0, 2]] } else { &[&[0], &[1, 3], &[0, 2], &[1], &[3]] };
     let b = lay_rows(s, ways, hole).or_else(|| {
         // Угол с лазом заняли стражи у двери в главный зал — уступают они.
-        s.undo([s.from[0], 0, 0]);
+        s.undo([s.from[0], 0, 0, s.m.walls.len()]);
         s.missed += 1.0;
         lay_rows(s, ways, hole).or_else(|| lay_rows(s, ways, None))
     });
@@ -1041,7 +1041,7 @@ fn warden(s: &mut Stage) -> bool {
     }).map(|q| q.1);
     // Стол и кресло: между ними и вещью у стены проходит фишка.
     let middle: Vec<[f32; 4]> = if at.is_some() { s.solids[before..].to_vec() } else { Vec::new() };
-    let clear = |s: &mut Stage, to: [usize; 3], ok: bool| {
+    let clear = |s: &mut Stage, to: [usize; 4], ok: bool| {
         let ok = ok && middle.iter().all(|b| apart(s, *b, 1.15));
         if !ok {
             s.undo(to);

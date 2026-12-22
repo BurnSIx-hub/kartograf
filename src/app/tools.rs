@@ -301,13 +301,19 @@ impl App {
                     Ok(t) => t,
                     Err(e) => return Out::Done(Err(e)),
                 };
+                // Не `true` и не `false` — отказ: иначе `"false"` отметил бы тайные ходы на картинке игрокам.
+                let secrets = match a.get("secrets").filter(|v| !v.is_null()).map(|v| v.as_bool()) {
+                    None => true,
+                    Some(Some(v)) => v,
+                    Some(None) => return Out::Done(Err("secrets: true или false".into())),
+                };
                 // Вечер и ночь: огни, стены и окна — те же, что уйдут в Foundry.
                 let light = (time != crate::lighting::Time::Day).then(|| {
                     let lay = crate::export::layout(&self.map, &self.map.room_edges());
                     let covers = if roofs >= 1.0 { self.roof_outlines() } else { Vec::new() };
                     Box::new((crate::lighting::Scene::new(&lay, self.map.rooms.clone(), covers), time))
                 });
-                self.start_picture(area, px, roofs);
+                self.start_picture(area, px, roofs, secrets);
                 let grid = a["grid"].as_bool().unwrap_or(false);
                 return Out::Wait(Waiting::Picture { reply: dummy(), area, max_px, path, image, grid, light });
             }

@@ -44,10 +44,13 @@ pub fn flight_by_name(key: &str) -> bool {
     crate::map::passage_by_name(key) && ["stair", "лестниц"].iter().any(|w| k.contains(w)) && !["ladder", "стремян"].iter().any(|w| k.contains(w))
 }
 
-/// Та же лестница на этаже выше, над маршем этажа `below` (на карте переход рисуют на обоих
-/// этажах): в 3D её место — сам марш снизу, видный в дыру. `skip` — как у [`ground`].
-pub fn over_flight(p: &Prop, below: &Map, skip: &dyn Fn(&Prop) -> bool) -> bool {
-    flight_by_name(&p.asset) && below.props.iter().any(|q| flight_by_name(&q.asset) && !skip(q) && (q.pos[0] - p.pos[0]).hypot(q.pos[1] - p.pos[1]) < 1.0)
+/// Номера предметов этажа `map`, стоящих над маршем этажа `below` (на карте переход рисуют на
+/// обоих этажах): в 3D их место — сам марш снизу, видный в дыру. Пролёт из ступеней — целиком,
+/// по его середине. `skip` — как у [`ground`].
+pub fn over_flight(map: &Map, below: &Map, skip: &dyn Fn(&Prop) -> bool) -> std::collections::HashSet<usize> {
+    let under = crate::map::passages(&below.props, &|q| flight_by_name(&q.asset) && !skip(q));
+    let above = crate::map::passages(&map.props, &|p| flight_by_name(&p.asset));
+    above.into_iter().filter(|(p, _)| under.iter().any(|(q, _)| (q.pos[0] - p.pos[0]).hypot(q.pos[1] - p.pos[1]) < 1.0)).flat_map(|(_, parts)| parts).collect()
 }
 
 /// Земля этажа `map` и номера предметов, ставших маршами. `upper` — где пол у этажа выше
@@ -79,15 +82,15 @@ pub fn ground(map: &Map, upper: Option<&Cover>, picture: &dyn Fn(&str) -> Option
     }
     let mut flights = Vec::new();
     if let Some(up) = upper {
-        for (i, p) in map.props.iter().enumerate() {
-            if !flight_by_name(&p.asset) || skip(p) {
-                continue;
-            }
-            if let Some(blocks) = flight(p, &g, up, picture(&p.asset)) {
+        for (p, parts) in crate::map::passages(&map.props, &|p| flight_by_name(&p.asset) && !skip(p)) {
+            // Сложенный из ступеней: картинка одной — на каждую ступень марша.
+            let cell = (parts.len() > 1).then(|| map.props[parts[0]].size[1] * map.props[parts[0]].scale);
+            if let Some(blocks) = flight(&p, &g, up, picture(&p.asset), cell) {
                 g.blocks.extend(blocks);
-                flights.push(i);
+                flights.extend(parts);
             }
         }
+        flights.sort_unstable();
     }
     (g, flights)
 }
@@ -135,7 +138,9 @@ impl Run {
 
 /// Марш лестницы-предмета: вдоль длинной стороны картинки, наверх — к концу, за которым наверху
 /// пол (не понять — к верху картинки).
-fn run(p: &Prop, up: &Cover) -> Option<Run> {
+/// `steps` — пролёт из ступеней ([`crate::map::passages`]): ход у него вдоль высоты картинки, даже
+/// когда он шире, чем длинный.
+fn run(p: &Prop, steps: bool, up: &Cover) -> Option<Run> {
     let (w, h) = (p.size[0] * p.scale, p.size[1] * p.scale);
     if w.min(h) < 0.1 {
         return None;
@@ -143,7 +148,7 @@ fn run(p: &Prop, up: &Cover) -> Option<Run> {
     let (s, c) = p.rot.to_radians().sin_cos();
     // Оси картинки на карте: x — вправо по ней, y — вниз (как у `map::prop_rect`).
     let (ux, uy) = ([c, s], [-s, c]);
-    let (along, len, wide, across) = if h >= w { (uy, h, w, ux) } else { (ux, w, h, uy) };
+    let (along, len, wide, across) = if steps || h >= w { (uy, h, w, ux) } else { (ux, w, h, uy) };
     let end = |sgn: f32| [p.pos[0] + along[0] * sgn * (len / 2.0 + FLIGHT_PROBE), p.pos[1] + along[1] * sgn * (len / 2.0 + FLIGHT_PROBE)];
     // Куда подъём: к концу с полом наверху; у картинки «вдоль x» без подсказки — вправо.
     let dir = match (up.has(end(-1.0)), up.has(end(1.0))) {
@@ -160,8 +165,8 @@ fn run(p: &Prop, up: &Cover) -> Option<Run> {
 /// Марш лестницы-предмета до пола этажа выше. Ступени несут рисунок предмета. Между верхней
 /// ступенью и краем пола этажа выше (дыра обычно шире лестницы) — площадка: иначе в щель
 /// провалилась бы нога и фишка 3D Canvas.
-fn flight(p: &Prop, g: &Ground, up: &Cover, picture: Option<Picture>) -> Option<Vec<Block>> {
-    let r = run(p, up)?;
+fn flight(p: &Prop, g: &Ground, up: &Cover, picture: Option<Picture>, cell: Option<f32>) -> Option<Vec<Block>> {
+    let r = run(p, cell.is_some(), up)?;
     let (w, h) = (p.size[0] * p.scale, p.size[1] * p.scale);
     let (s, c) = p.rot.to_radians().sin_cos();
     let (ux, uy) = ([c, s], [-s, c]);
@@ -177,7 +182,12 @@ fn flight(p: &Prop, g: &Ground, up: &Cover, picture: Option<Picture>) -> Option<
     let mut blocks: Vec<Block> = (0..n)
         .map(|i| {
             let (t0, t1) = (i as f32 * tread, (i + 1) as f32 * tread);
-            Block { poly: vec![r.pt(t0, -hw), r.pt(t0, hw), r.pt(t1, hw), r.pt(t1, -hw)], base, top: Top::Flat(base.max(STOREY * (i + 1) as f32 / n as f32)), side: FLIGHT_SIDE, skin: skin.clone(), face: None }
+            // Камень ступени — у верха картинки: он ложится на верхний край проступи.
+            let skin = match (&skin, cell) {
+                (Some(s), Some(cell)) => Some(Skin { picture: s.picture.clone(), origin: r.pt(t1, -hw), u: [r.across[0] * hw * 2.0, r.across[1] * hw * 2.0], v: [-r.fwd[0] * cell, -r.fwd[1] * cell] }),
+                _ => skin.clone(),
+            };
+            Block { poly: vec![r.pt(t0, -hw), r.pt(t0, hw), r.pt(t1, hw), r.pt(t1, -hw)], base, top: Top::Flat(base.max(STOREY * (i + 1) as f32 / n as f32)), side: FLIGHT_SIDE, skin, face: None }
         })
         .collect();
     if let Some(gap) = (0..=(LANDING / 0.05) as usize).map(|k| k as f32 * 0.05).find(|&t| up.has(r.pt(r.len + t, 0.0)))
@@ -193,8 +203,9 @@ fn flight(p: &Prop, g: &Ground, up: &Cover, picture: Option<Picture>) -> Option<
 /// Выход с марша лестницы `p` на пол этажа выше: стена этажа выше (край дыры), в которую
 /// упирается верхний конец марша не дальше [`LANDING`], — её отрезок во всю ширину марша. Его
 /// выгрузка вырезает проёмом: поднявшись, фишка выходит на пол, а не стоит в запертой дыре.
-pub fn flight_exit(p: &Prop, up: &Cover, walls: &[Segment]) -> Option<Segment> {
-    let r = run(p, up)?;
+/// `steps` — как у [`run`].
+pub fn flight_exit(p: &Prop, steps: bool, up: &Cover, walls: &[Segment]) -> Option<Segment> {
+    let r = run(p, steps, up)?;
     let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
     // Где луч вдоль подъёма от верхнего конца (сдвинутый поперёк на `x`) встречает прямую стены.
     let meet = |x: f32, a: [f32; 2], e: [f32; 2]| -> Option<([f32; 2], f32, f32)> {
@@ -331,7 +342,7 @@ mod tests {
         assert!(feet > STOREY - 0.05, "у края пола — на высоте пола: {feet}");
         // Стены края дыры наверху: выход — восточная, во всю ширину марша.
         let walls = [([3.5, 3.0], [6.5, 3.0]), ([6.5, 3.0], [6.5, 7.0]), ([6.5, 7.0], [3.5, 7.0]), ([3.5, 7.0], [3.5, 3.0])];
-        let gap = flight_exit(&m.props[0], &cover, &walls).expect("выход");
+        let gap = flight_exit(&m.props[0], false, &cover, &walls).expect("выход");
         let (lo, hi) = (gap.0[1].min(gap.1[1]), gap.0[1].max(gap.1[1]));
         assert!((gap.0[0] - 6.5).abs() < 1e-4 && (gap.1[0] - 6.5).abs() < 1e-4 && (lo - 4.5).abs() < 1e-4 && (hi - 5.5).abs() < 1e-4, "{gap:?}");
         // Проём режет стену в раскладке выгрузки.
@@ -341,7 +352,59 @@ mod tests {
         let east: Vec<_> = lay.walls.iter().flat_map(|l| l.windows(2).map(|w| (w[0], w[1]))).filter(|(a, b)| (a[0] - 6.5).abs() < 1e-4 && (b[0] - 6.5).abs() < 1e-4).collect();
         assert!(east.iter().all(|(a, b)| a[1].max(b[1]) <= 4.5 + 1e-4 || a[1].min(b[1]) >= 5.5 - 1e-4) && east.len() == 2, "{east:?}");
         // Стена далеко от верхнего конца — не выход.
-        assert!(flight_exit(&m.props[0], &cover, &[([9.0, 3.0], [9.0, 7.0])]).is_none());
+        assert!(flight_exit(&m.props[0], false, &cover, &[([9.0, 3.0], [9.0, 7.0])]).is_none());
+    }
+
+    fn stairs(asset: &str, pos: [f32; 2], size: [f32; 2]) -> Prop {
+        Prop { asset: asset.into(), pos, size, rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None }
+    }
+
+    /// Пролёт из двенадцати ступеней вниз от `top`, в ряду — `lanes` бок о бок.
+    fn steps(top: [f32; 2], lanes: usize) -> Vec<Prop> {
+        (0..12).flat_map(|j| (0..lanes).map(move |i| stairs("Stairs_Stone_A_F_1x1", [top[0] + i as f32, top[1] + j as f32 * 0.19], [1.0, 1.0]))).collect()
+    }
+
+    #[test]
+    fn two_stairs_side_by_side_climb_the_way_each_of_them_does() {
+        // Две лестницы 2×1 вплотную, подъём на восток: вместе они квадрат, но марша — два.
+        let mut m = map(12, 10);
+        m.props = vec![stairs("Stairs_Stone_A_2x1", [5.0, 4.5], [2.0, 1.0]), stairs("Stairs_Stone_A_2x1", [5.0, 5.5], [2.0, 1.0])];
+        let cover = Cover { w: 48, h: 40, per: 4.0, data: (0..48 * 40).map(|k| !((14..26).contains(&(k % 48)) && (12..28).contains(&(k / 48)))).collect() };
+        let (g, flights) = ground(&m, Some(&cover), &none, &no);
+        assert_eq!(flights, vec![0, 1]);
+        for y in [4.5, 5.5] {
+            assert!(g.at([5.9, y]) > STOREY - 0.31 && g.at([4.1, y]) < 0.5, "{} {}", g.at([5.9, y]), g.at([4.1, y]));
+        }
+    }
+
+    #[test]
+    fn a_flight_wider_than_long_still_climbs_along_its_steps() {
+        let mut m = map(12, 12);
+        // Четыре ступени в ряд: пролёт 4 × 2,28 от y = 4 вниз, пол наверху — севернее.
+        m.props = steps([4.0, 4.5], 4);
+        let cover = Cover { w: 12, h: 12, per: 1.0, data: (0..144).map(|k| k / 12 < 4).collect() };
+        let (g, flights) = ground(&m, Some(&cover), &none, &no);
+        assert_eq!(flights.len(), 48);
+        for x in [3.7, 5.5, 7.3] {
+            assert!(g.at([x, 4.1]) > STOREY - 0.31 && g.at([x, 6.2]) < 0.31, "{x}: {} {}", g.at([x, 4.1]), g.at([x, 6.2]));
+        }
+        // Выход — в северной стене, во всю ширину.
+        let joined = crate::map::passages(&m.props, &|_| true);
+        assert_eq!(joined.len(), 1);
+        let gap = flight_exit(&joined[0].0, true, &cover, &[([2.0, 4.0], [10.0, 4.0]), ([8.0, 2.0], [8.0, 9.0])]).expect("выход");
+        assert!((gap.0[1] - 4.0).abs() < 1e-3 && ((gap.0[0] - gap.1[0]).abs() - 4.0).abs() < 1e-3, "{gap:?}");
+    }
+
+    #[test]
+    fn every_step_over_a_flight_below_hides() {
+        let (mut up, mut below) = (map(12, 12), map(12, 12));
+        up.props = steps([5.0, 4.5], 2);
+        up.props.push(stairs("Stairs_Stone_A_F_1x1", [10.0, 10.0], [1.0, 1.0]));
+        up.props.push(stairs("Barrel_A_1x1", [5.5, 5.0], [1.0, 1.0]));
+        below.props = vec![stairs("Stairs_Wood_A_2x3", [5.5, 5.3], [2.0, 3.0])];
+        // Весь пролёт, но не лестница в стороне и не бочка.
+        assert_eq!(over_flight(&up, &below, &no), (0..24).collect());
+        assert!(over_flight(&up, &below, &|_| true).is_empty(), "у нижней лестницы своя модель — марша нет");
     }
 
     #[test]

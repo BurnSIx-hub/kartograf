@@ -547,6 +547,8 @@ const OBJECTS: &[Slot] = &[
     ("stairs", &[&["stairs"], &["staircase"], &["stair"], &["лестница"]], &["spiral", "overlay", "railing", "rolling", "library", "pillar", "path"]),
     // Каменные ступени FA — «дорожка» в разделе paths: пролёт 3×1 в тон камня.
     ("stairs_down", &[&["stairs", "stone", "path"]], &["railing"]),
+    // Одна каменная ступень FA с тенью под нею: пролёт вниз набирается из таких.
+    ("stair_step", &[&["stairs", "stone", "f"]], &["railing", "path", "platform", "corner"]),
     // Перила к ним: тонкая полоса той же длины.
     ("stair_rail", &[&["stairs", "railing", "stone", "path"]], &[]),
     ("stump", &[&["stump"], &["пень"]], &[]),
@@ -695,7 +697,7 @@ fn fits_size(slot: &str, name: &str) -> bool {
 /// Из найденного под слот брать только с этим словом, если такие есть: у FA
 /// `Single_Bed_*` — голый матрас под одеяло, застеленные — `Arranged_Bed_*`.
 /// Окна FA: в деревянной стене — деревянный подоконник, в каменной — каменный.
-const PREFER: &[(&str, &str)] = &[("bed", "arranged"), ("bed_double", "arranged"), ("window_wood", "wood"), ("window_stone", "stone")];
+const PREFER: &[(&str, &str)] = &[("bed", "arranged"), ("bed_double", "arranged"), ("window_wood", "wood"), ("window_stone", "stone"), ("stair_step", "wide")];
 
 /// Близкие слоты: чем заменить, когда своего под слот нет.
 const NEAR: &[(&str, &str)] = &[

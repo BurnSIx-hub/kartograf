@@ -129,9 +129,36 @@ fn wall_toned(name: &str, tone: &str) -> WallStyle {
     WallStyle { paint: Paint::Texture(pick.key), width }
 }
 
+/// Вещи, у которых в жизни один размер: мебель, тара, каменная обстановка.
+const SIZED: [&str; 32] = [
+    "Altar", "Anvil", "Armchair", "Bag", "Barrel", "Bed", "Bench", "Bookcase", "Cabinet", "Cauldron", "Chair", "Chest", "Coffin", "Couch", "Crate", "Desk", "Firepit",
+    "Pillar", "Rack", "Sack", "Sarcophagus", "Shelf", "Stool", "Table", "Throne", "Wardrobe",
+    "Brazier", "Bucket", "Key_", "Tongs", "Torment", "Winch",
+];
+
+/// Такая вещь из пака нарисована по клетке, и крупнее она уже великанская: выше одной десятой
+/// не растягивается. То же всё, что ставят с мебельной прибавкой [`FURNITURE`]: прибавка нужна
+/// мелким встроенным картинкам. Деревья, верёвки, паутина и ковры растут как просят.
+fn natural(p: &Pick, scale: f32) -> f32 {
+    let name = library::label(&p.key);
+    let sized = scale == FURNITURE || SIZED.iter().any(|w| name.contains(w));
+    if p.own && sized { scale.min(1.1) } else { scale }
+}
+
 /// Видимый предмет от центра с учётом поворота на четверти: лево, верх, право, низ.
 /// У встроенных — по таблице, у своих — весь холст.
 fn bounds(p: &Pick, slot: &str, rot: f32, scale: f32) -> [f32; 4] {
+    extent(p, slot, rot, natural(p, scale))
+}
+
+/// Сколько клеток вещь занимает при расстановке — по запрошенному размеру: уменьшенная до
+/// своего (см. [`natural`]) не должна от этого вставать теснее и ближе к дверям.
+fn claim(p: &Pick, slot: &str, rot: f32, scale: f32) -> (i32, i32) {
+    let [l, t, r, u] = extent(p, slot, rot, scale);
+    (cells_of(r - l), cells_of(u - t))
+}
+
+fn extent(p: &Pick, slot: &str, rot: f32, scale: f32) -> [f32; 4] {
     let s = p.size;
     let whole = [-s[0] / 2.0, -s[1] / 2.0, s[0] / 2.0, s[1] / 2.0];
     let b = if p.own { p.visible.unwrap_or(whole) } else { BOUNDS.iter().find(|t| t.0 == slot).map_or(whole, |t| t.1) };
@@ -383,7 +410,49 @@ fn tree_slot(season: Season) -> &'static str {
 }
 
 fn drop_pick(m: &mut Map, p: &Pick, pos: [f32; 2], rot: f32, scale: f32) {
+    let scale = natural(p, scale);
     m.props.push(Prop { asset: p.key.clone(), pos, size: p.size, rot, scale, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None });
+}
+
+/// Пролёт вниз из ступеней FA: сколько их, шаг между ними, длина и яркость самой нижней.
+/// Камня в картинке ступени — пятая часть клетки: при шаге шире в щели проступает пол.
+const FLIGHT_STEPS: i32 = 12;
+const FLIGHT_PITCH: f32 = 0.19;
+const FLIGHT_LEN: f32 = FLIGHT_STEPS as f32 * FLIGHT_PITCH;
+const FLIGHT_DEPTHS: f32 = 18.0;
+
+/// Спуск вниз: ступени по одной, каждая темнее предыдущей, уходят в черноту между двумя
+/// низкими стенками. `mid` — середина пролёта, `up` — от нижнего конца к верхнему.
+fn flight_down(m: &mut Map, step: &Pick, mid: [f32; 2], up: [f32; 2], scale: f32) {
+    let across = [-up[1], up[0]];
+    let at = |along: f32, side: f32| [mid[0] + (up[0] * along + across[0] * side) * scale, mid[1] + (up[1] * along + across[1] * side) * scale];
+    // Верх картинки — к верхнему концу пролёта.
+    let rot = up[0].atan2(-up[1]).to_degrees().round().rem_euclid(360.0);
+    // Широкая ступень — в весь пролёт и без шва посередине, узких нужно две.
+    let lanes: &[f32] = if step.size[0] >= 1.5 { &[0.0] } else { &[-0.5, 0.5] };
+    // Сначала нижние: верхняя ложится поверх и тенью своей ложится на следующую.
+    for j in (0..FLIGHT_STEPS).rev() {
+        // Ступень нарисована у верхнего края своей клетки, под нею — её тень.
+        let along = FLIGHT_LEN / 2.0 - (j as f32 * FLIGHT_PITCH + 0.5);
+        let light = (255.0 - (255.0 - FLIGHT_DEPTHS) * (j as f32 / (FLIGHT_STEPS - 1) as f32).powf(0.8)) as u8;
+        for &side in lanes {
+            drop_pick(m, step, at(along, side), rot, scale);
+            if let Some(p) = m.props.last_mut() {
+                p.shadow = Some(false);
+                p.tint = Some([light; 3]);
+            }
+        }
+    }
+    // Стенки по бокам: сойти в пролёт можно только сверху.
+    for side in [-1.0, 1.0] {
+        // Лицом обе стенки от лестницы наружу: полоса стены несимметрична, и сторону
+        // задаёт направление обхода — по бокам оно встречное.
+        let mut points = vec![at(FLIGHT_LEN / 2.0, side), at(-FLIGHT_LEN / 2.0, side)];
+        if side > 0.0 {
+            points.reverse();
+        }
+        m.walls.push(Wall { points, closed: false, bends: Vec::new(), low: true, style: Some(m.wall_style.clone()) });
+    }
 }
 
 /// Объект в свободные клетки, `x`, `y` — левый верхний угол занятого места.
@@ -394,7 +463,7 @@ fn put(m: &mut Map, sp: &mut Spots, name: &str, x: i32, y: i32, rot: f32, scale:
 #[allow(clippy::too_many_arguments)]
 fn put_pick(m: &mut Map, sp: &mut Spots, p: &Pick, slot: &str, x: i32, y: i32, rot: f32, scale: f32) -> bool {
     let [l, t, r, u] = bounds(p, slot, rot, scale);
-    let (fw, fh) = (cells_of(r - l), cells_of(u - t));
+    let (fw, fh) = claim(p, slot, rot, scale);
     if !sp.free(x, y, fw, fh) {
         return false;
     }
@@ -424,7 +493,7 @@ fn by_side_pick(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, p: &Pick, n
         let side = sides[rng.int(0, sides.len() as i32 - 1) as usize];
         let rot = (side as f32 * 90.0 + p.turn) % 360.0;
         let [left, top, right, low] = bounds(p, name, rot, scale);
-        let (fw, fh) = (cells_of(right - left), cells_of(low - top));
+        let (fw, fh) = claim(p, name, rot, scale);
         if fw > r.w || fh > r.h {
             continue;
         }
@@ -462,8 +531,7 @@ fn by_side_pick(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, p: &Pick, n
 
 fn inside(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, name: &str, scale: f32) -> bool {
     let p = asset(name);
-    let [left, top, right, low] = bounds(&p, name, 0.0, scale);
-    let (fw, fh) = (cells_of(right - left), cells_of(low - top));
+    let (fw, fh) = claim(&p, name, 0.0, scale);
     if fw > r.w || fh > r.h {
         return false;
     }
@@ -2972,6 +3040,47 @@ mod tests {
     use crate::plan::{Link, RoomSpec};
     use std::collections::VecDeque;
 
+    #[test]
+    fn a_flight_of_steps_is_one_passage() {
+        // Двенадцать ступеней (узкие — в два ряда) — одна лестница: в выгрузке один переход,
+        // в 3D один марш вдоль стенок, а не поперёк.
+        for width in [1.0, 2.0] {
+            let step = Pick { key: "objects/Stairs_Stone_Slate_A1_F_1x1.webp".into(), size: [width, 1.0], own: true, visible: None, turn: 0.0 };
+            for up in [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]] {
+                let mut m = Map::new(20, 20);
+                flight_down(&mut m, &step, [10.0, 10.0], up, 1.0);
+                let joined = crate::map::passages(&m.props, &|_| true);
+                assert_eq!(joined.len(), 1, "{width} {up:?}");
+                let (p, parts) = &joined[0];
+                assert_eq!(parts.len(), m.props.len());
+                assert!((p.size[0] - 2.0).abs() < 1e-3 && (p.size[1] - FLIGHT_LEN).abs() < 1e-3, "{:?}", p.size);
+                assert!((p.pos[0] - 10.0).hypot(p.pos[1] - 10.0) < 1e-3, "{:?}", p.pos);
+                // Рядом, но порознь — вторая лестница.
+                flight_down(&mut m, &step, [15.0, 10.0], up, 1.0);
+                assert_eq!(crate::map::passages(&m.props, &|_| true).len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn ready_made_stairs_side_by_side_stay_apart() {
+        // Две готовые лестницы вплотную — боком или торцом, и три в ряд — каждая сама по себе:
+        // сложенные в один квадрат, они теряли сторону подъёма.
+        let stairs = |at: &[[f32; 2]], rot: f32| {
+            let p = Pick { key: "objects/Stairs_Stone_A_2x1.webp".into(), size: [2.0, 1.0], own: true, visible: None, turn: 0.0 };
+            let mut m = Map::new(20, 20);
+            for &pos in at {
+                drop_pick(&mut m, &p, pos, rot, 1.0);
+            }
+            crate::map::passages(&m.props, &|_| true)
+        };
+        for (at, rot) in [(vec![[5.0, 5.0], [5.0, 6.0]], 0.0), (vec![[5.0, 5.0], [7.0, 5.0]], 0.0), (vec![[5.0, 5.0], [5.0, 6.0], [5.0, 7.0]], 0.0), (vec![[5.0, 5.0], [6.0, 5.0]], 90.0)] {
+            let joined = stairs(&at, rot);
+            assert_eq!(joined.len(), at.len(), "{at:?}");
+            assert!(joined.iter().enumerate().all(|(i, (p, parts))| parts == &[i] && p.pos == at[i] && p.size == [2.0, 1.0]), "{at:?}");
+        }
+    }
+
     /// Библиотека как у паков FA: по паре вариантов на слот, часть слотов без замены.
     fn fake_library() -> Palette {
         use crate::library::{Asset, Kind as K};
@@ -2990,6 +3099,18 @@ mod tests {
             a("Portals/Door_Wooden_A_1x1.webp", K::Door),
         ];
         Palette::from_library(&assets, Box::new(crate::palette::fake_measure))
+    }
+
+    #[test]
+    fn pack_furniture_keeps_its_drawn_size() {
+        let pick = |key: &str, own| Pick { key: key.to_owned(), size: [1.0, 1.0], own, visible: None, turn: 0.0 };
+        assert_eq!(natural(&pick("objects/Barrel_Wood_Red_A_1x1.webp", true), 1.35), 1.1);
+        assert_eq!(natural(&pick("objects/Barrel_Wood_Red_A_1x1.webp", true), 0.8), 0.8);
+        assert_eq!(natural(&pick("objects/Plant_Multicolor3_A_1x1.webp", true), FURNITURE), 1.1);
+        // Растягиваются деревья и натянутое между домами, растут и встроенные картинки.
+        for (key, own) in [("objects/Pine_Green_A_3x3.webp", true), ("objects/Clothes_Line_B_1x2.webp", true), ("builtin:barrel", false), (r"D:\Assets\Tables and Trees\Pine_A_3x3.png", true)] {
+            assert_eq!(natural(&pick(key, own), 1.5), 1.5, "{key}");
+        }
     }
 
     #[test]

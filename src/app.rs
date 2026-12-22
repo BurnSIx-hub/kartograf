@@ -415,6 +415,8 @@ struct Export {
     /// Только картинка области (MCP `view`, `render_picture`): предметы и двери в ней,
     /// файлов сцены нет, этаж — текущий. Итог — в [`App::picture`].
     picture: bool,
+    /// Тайные ходы на картинке отмечены: ведущему, а не игрокам.
+    secrets: bool,
     /// Левый верхний угол снимаемой области, клетки.
     origin: [f32; 2],
     /// Крыши в картинке: 1 — целые, как их видят игроки; 0 — без крыш.
@@ -726,6 +728,10 @@ pub struct App {
     glow_hold: bool,
     /// Средний цвет картинок воды: в него красится низ предмета, стоящего в воде.
     water_tones: std::collections::HashMap<String, [u8; 3]>,
+    /// Угловые куски по текстуре стены и библиотека ([`App::library_stamp`]), в которой их искали.
+    corner_cache: ([usize; 2], std::collections::HashMap<String, Option<std::rc::Rc<corners::Corners>>>),
+    /// Размеры ассетов, чья картинка ещё грузится: заголовок файла читается раз, а не каждый кадр.
+    early_sizes: ([usize; 2], std::collections::HashMap<String, [f32; 2]>),
     /// Инструмент «Крыша» ставит рамкой не крышу, а помост.
     pub platform_mode: bool,
     /// Новый помост из рамки — овал, вписанный в неё.
@@ -1040,6 +1046,8 @@ impl App {
             visible_boxes: std::collections::HashMap::new(),
             glow_hold: false,
             water_tones: std::collections::HashMap::new(),
+            corner_cache: Default::default(),
+            early_sizes: Default::default(),
             platform_mode: false,
             platform_oval: false,
             platform_put: None,
@@ -1177,6 +1185,7 @@ mod pick;
 mod shelf;
 mod input;
 mod draw;
+mod corners;
 mod draw_ground;
 mod draw_platform;
 mod platform_edit;

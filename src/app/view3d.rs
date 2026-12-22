@@ -1437,8 +1437,8 @@ impl App {
             let m = self.level_ref(k);
             let gone = |p: &Prop| flights.get(k).is_some_and(|f| f.iter().any(|(a, at)| *a == p.asset && *at == p.pos));
             let below = (k > 0).then(|| self.level_ref(k - 1));
-            let over = |p: &Prop| below.is_some_and(|b| crate::ground3d::over_flight(p, b, &super::exporting::has_model));
-            let mut here: Vec<Plan> = m.props.iter().enumerate().filter(|(_, p)| !gone(p) && !over(p)).filter_map(|(i, p)| props3d::lift(p, m).map(|l| (k, i, p.clone(), l))).collect();
+            let over = below.map(|b| crate::ground3d::over_flight(m, b, &super::exporting::has_model)).unwrap_or_default();
+            let mut here: Vec<Plan> = m.props.iter().enumerate().filter(|(i, p)| !gone(p) && !over.contains(i)).filter_map(|(i, p)| props3d::lift(p, m).map(|l| (k, i, p.clone(), l))).collect();
             here.sort_by_key(|(_, _, p, _)| p.layer());
             plans.extend(here);
         }

@@ -188,7 +188,7 @@ impl App {
         Some(i)
     }
 
-    /// Размер ассета в клетках: по самой картинке, а пока она не загрузилась — по имени.
+    /// Размер ассета в клетках: по самой картинке, а пока она грузится — по заголовку файла.
     pub(super) fn asset_size(&mut self, key: &str) -> [f32; 2] {
         if let Some(size) = library::builtin_size(key) {
             return size;
@@ -196,7 +196,16 @@ impl App {
         if let Some((_, px)) = self.textures.get(key, false) {
             return library::picture_size(key, px);
         }
-        library::size_from_name(&library::label(key)).unwrap_or([1.0, 1.0])
+        let stamp = self.library_stamp();
+        if self.early_sizes.0 != stamp {
+            self.early_sizes = (stamp, Default::default());
+        }
+        if let Some(size) = self.early_sizes.1.get(key) {
+            return *size;
+        }
+        let size = library::size_on_disk(&self.textures.sources, key);
+        self.early_sizes.1.insert(key.to_owned(), size);
+        size
     }
 
     /// Точка объекта с привязкой к сетке или без: `alt` меняет настройку на время.

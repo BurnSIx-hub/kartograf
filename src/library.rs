@@ -838,6 +838,13 @@ pub fn picture_size(key: &str, px: [u32; 2]) -> [f32; 2] {
     [px[0] as f32 / PX_PER_CELL, px[1] as f32 / PX_PER_CELL]
 }
 
+/// Размер в клетках, пока картинка не загружена: по заголовку файла, а не читается — по имени.
+/// Имени одному верить нельзя: FA обрезает мелочь по рисунку (цветок 64×64 при «1x1»),
+/// и поставленное до загрузки растягивалось на всю клетку.
+pub fn size_on_disk(sources: &Sources, key: &str) -> [f32; 2] {
+    dimensions(sources, key).map(|px| picture_size(key, px)).or_else(|| size_from_name(&label(key))).unwrap_or([1.0, 1.0])
+}
+
 /// Размер в клетках по имени ассета FA: `Oak_Tree_A_3x3.webp` → 3×3.
 pub fn size_from_name(name: &str) -> Option<[f32; 2]> {
     let tail = name.rsplit('_').next()?;
@@ -1923,6 +1930,26 @@ mod tests {
         assert_eq!(super::frame_for_width(&format!("{b}frame_wood_1"), 6.0), format!("{b}frame_wood_3"));
         assert_eq!(super::frame_for_width("pack:x|Door_Frame_Wood_2x1.webp", 2.0), "pack:x|Door_Frame_Wood_2x1.webp");
         assert_eq!(super::builtin_size(&format!("{b}frame_wood_2")), Some([3.0, 1.0]));
+    }
+
+    #[test]
+    fn size_before_loading_comes_from_the_file_not_the_name() {
+        let dir = std::env::temp_dir().join(format!("kartograf-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |name: &str, w: u32, h: u32| {
+            let file = dir.join(name);
+            image::RgbaImage::new(w, h).save(&file).unwrap();
+            file.to_string_lossy().into_owned()
+        };
+        let src = super::Sources::default();
+        // Цветок FA: в имени клетка, а картинка обрезана по рисунку до четверти.
+        assert_eq!(super::size_on_disk(&src, &save("Flower_White_A1_1x1.png", 64, 64)), [0.25, 0.25]);
+        assert_eq!(super::size_on_disk(&src, &save("Table_A1_2x1.png", 512, 256)), [2.0, 1.0]);
+        // Файла нет — остаётся имя, а нет и размера в имени — клетка.
+        let gone = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        assert_eq!(super::size_on_disk(&src, &gone("Table_B1_2x3.png")), [2.0, 3.0]);
+        assert_eq!(super::size_on_disk(&src, &gone("table.png")), [1.0, 1.0]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

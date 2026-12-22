@@ -720,8 +720,9 @@ pub fn layout_seen(map: &Map, room_edges: &[Segment], seen: &dyn Fn(&str) -> Opt
         let (ex, ey) = (hw * c.abs() + hh * s.abs(), hw * s.abs() + hh * c.abs());
         [p.pos[0] - ex, p.pos[1] - ey, p.pos[0] + ex, p.pos[1] + ey]
     };
-    let passages = map.props.iter().filter(|p| map::passage_by_name(&p.asset)).map(frame).collect();
-    let stairs = map.props.iter().filter(|p| crate::ground3d::flight_by_name(&p.asset)).map(frame).collect();
+    let joined = map::passages(&map.props, &|_| true);
+    let passages = joined.iter().map(|(p, _)| frame(p)).collect();
+    let stairs = joined.iter().filter(|(p, _)| crate::ground3d::flight_by_name(&p.asset)).map(|(p, _)| frame(p)).collect();
     // Зоны осмотра: у предмета — по видимой рамке картинки (выгрузка уточняет её контуром
     // нарисованного), нарисованные — как есть.
     let mut inspects: Vec<InspectOut> = map

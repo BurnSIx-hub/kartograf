@@ -41,6 +41,7 @@ impl App {
             update: false,
             stumps,
             picture: false,
+            secrets: false,
             origin: [0.0, 0.0],
             roof_alpha: 0.0,
             wait: 0,
@@ -118,7 +119,8 @@ impl App {
     /// Снять область карты одной картинкой, как её рисует редактор, но без окон,
     /// сетки и выделения: предметы и двери в картинке, этаж текущий. Плитками, как
     /// выгрузка, — размер не упирается в окно. Готовое — в `self.picture`.
-    pub fn start_picture(&mut self, area: [f32; 4], px: u32, roof_alpha: f32) {
+    /// `secrets` — отметить ли тайные ходы.
+    pub fn start_picture(&mut self, area: [f32; 4], px: u32, roof_alpha: f32, secrets: bool) {
         let px = px.clamp(2, 400);
         let (w, h) = ((((area[2] - area[0]) * px as f32).ceil() as u32).max(1), (((area[3] - area[1]) * px as f32).ceil() as u32).max(1));
         self.picture = None;
@@ -146,6 +148,7 @@ impl App {
             update: false,
             stumps: Vec::new(),
             picture: true,
+            secrets,
             origin: [area[0], area[1]],
             roof_alpha,
             wait: 0,
@@ -247,10 +250,16 @@ impl App {
 
     /// Что общего у всех кусков прохода, кроме карты: программа, картинки, проход снимка,
     /// точки на клетку, масштаб окна.
-    fn shot_salt(&self, e: &Export, ppp: f32) -> u64 {
+    fn shot_salt(&mut self, e: &Export, ppp: f32) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        let used = self.map.used_assets();
+        let mut used = self.map.used_assets();
+        // Угловых кусков в карте нет — их добавляет рисование по текстуре стены.
+        for wall in self.map.wall_textures() {
+            if let Some(c) = self.wall_corners(&wall) {
+                used.extend(c.pieces.iter().flatten().map(|p| p.key.clone()));
+            }
+        }
         let keys = used.iter().map(String::as_str).chain(e.stumps.iter().map(String::as_str));
         (shotcache::program_stamp(), shotcache::assets_stamp(keys, &self.textures.sources)).hash(&mut h);
         (e.shot() as u8, e.pass(), e.void(), e.px, ppp.to_bits(), shotcache::CELL, e.canopies, &e.stumps, e.solid()).hash(&mut h);
@@ -787,6 +796,8 @@ impl App {
                     .collect();
                 super::props3d::rests(&rest)
             };
+            // Лестницы над маршем этажа ниже: в 3D на их месте сам марш.
+            let over_flight = if ground3d.is_some() && k > 0 { crate::ground3d::over_flight(map, self.export_level(e, k - 1), &has_model) } else { Default::default() };
             for (idx, prop) in items.into_iter().enumerate() {
                 let size = [prop.size[0] * prop.scale, prop.size[1] * prop.scale];
                 // Картинка — одна на ассет и без тени (тень рисует «Wild Canvas» по пометке
@@ -821,7 +832,7 @@ impl App {
                 // Лестница над маршем этажа ниже в 3D не видна: там сам марш (в 2D она на месте).
                 if let Some(g) = &ground3d {
                     tile.rest += g.at(prop.pos) * 5.0;
-                    tile.hide3d = k > 0 && crate::ground3d::over_flight(prop, self.export_level(e, k - 1), &has_model);
+                    tile.hide3d = tile.prop.is_some_and(|i| over_flight.contains(&i));
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = idx;
@@ -1428,7 +1439,7 @@ impl<T: Send + 'static> Pending<T> {
 /// поднявшись по маршу (в 3D) или областью «Сменить уровень» (в 2D), стоит в запертой дыре.
 pub(super) fn open_flight_exits(below: &Map, up: &crate::scene3d::Cover, lay: &mut export::Layout) {
     let walls: Vec<map::Segment> = lay.walls.iter().flat_map(|l| l.windows(2).map(|w| (w[0], w[1]))).collect();
-    let gaps: Vec<map::Segment> = below.props.iter().filter(|p| crate::ground3d::flight_by_name(&p.asset)).filter_map(|p| crate::ground3d::flight_exit(p, up, &walls)).collect();
+    let gaps: Vec<map::Segment> = map::passages(&below.props, &|p| crate::ground3d::flight_by_name(&p.asset)).iter().filter_map(|(p, parts)| crate::ground3d::flight_exit(p, parts.len() > 1, up, &walls)).collect();
     export::open_walls(lay, &gaps);
 }
 

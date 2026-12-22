@@ -410,26 +410,99 @@ impl App {
         }
         self.prof.add("walls_shadow", te);
         let te = crate::plat::Instant::now();
-        if !floor_only {
-            let full = self.full_wall_lines();
-            for (st, lines) in full.iter() {
-                let seen: Vec<Vec<[f32; 2]>> = lines.iter().filter(|(b, _)| near_view(*b)).map(|(_, l)| l.clone()).collect();
-                if !seen.is_empty() {
-                    self.draw_wall_lines(painter, canvas, st, &seen);
-                }
-            }
-        }
         let walls = self.map.walls.clone();
-        for (i, wall) in walls.iter().enumerate().filter(|(i, _)| wall_seen[*i]) {
-            let segs: Vec<Segment> = wall.segments().collect();
-            let own = wall.style.as_ref().unwrap_or(&style);
-            if self.sel == Some(Sel::Wall(i)) {
-                for (a, b) in &segs {
-                    painter.line_segment([cam.to_screen(canvas, *a), cam.to_screen(canvas, *b)], Stroke::new(own.width * s + 6.0, Color32::from_rgb(120, 180, 255)));
+        // Низкая стенка, упёртая концом в стену комнаты (бортик лестницы), уходит под неё:
+        // поверх она ложилась накладкой. Прочие низкие (перила, зубцы) — как были, сверху.
+        // По концам: упирается ли начало и конец.
+        let under: Vec<[bool; 2]> = {
+            // Концы и куда из них идёт стенка. Края комнат — все у этих концов, а не только
+            // видимые: от прокрутки и от куска выгрузки ответ меняться не должен.
+            let ends: Vec<[Option<([f32; 2], [f32; 2])>; 2]> = walls
+                .iter()
+                .zip(&wall_seen)
+                .map(|(w, seen)| {
+                    let n = w.points.len();
+                    if !(*seen && w.low && !w.closed && n > 1) {
+                        return [None, None];
+                    }
+                    let from = |end: usize, next: usize| Some((w.points[end], [w.points[end][0] - w.points[next][0], w.points[end][1] - w.points[next][1]]));
+                    [from(0, 1), from(n - 1, n - 2)]
+                })
+                .collect();
+            let spots: Vec<[f32; 2]> = ends.iter().flatten().flatten().map(|e| e.0).collect();
+            if spots.is_empty() {
+                vec![[false; 2]; walls.len()]
+            } else {
+                let around = crate::grid::grow(crate::grid::bounds(&spots), 0.1);
+                let edges: Vec<Segment> = self
+                    .room_edges()
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        let b = crate::grid::bounds(&[s.0, s.1]);
+                        b[2] >= around[0] && b[0] <= around[2] && b[3] >= around[1] && b[1] <= around[3]
+                    })
+                    .collect();
+                let grid = crate::grid::Grid::new(&edges.iter().map(|s| crate::grid::bounds(&[s.0, s.1])).collect::<Vec<_>>(), 8.0);
+                // Упирается — подходит к краю под углом. Бортик, идущий вдоль стены, остаётся
+                // поверх, даже когда дотянут до угла и там касается стены поперёк.
+                let butts = |(p, dir): ([f32; 2], [f32; 2])| {
+                    let mut across = false;
+                    for k in grid.near(crate::grid::grow([p[0], p[1], p[0], p[1]], 0.1)) {
+                        let (a, b) = edges[k as usize];
+                        if map::segment_distance(p, a, b) >= 0.06 {
+                            continue;
+                        }
+                        let e = [b[0] - a[0], b[1] - a[1]];
+                        if (dir[0] * e[1] - dir[1] * e[0]).abs() <= 0.5 * dir[0].hypot(dir[1]) * e[0].hypot(e[1]) {
+                            return false;
+                        }
+                        across = true;
+                    }
+                    across
+                };
+                ends.iter().map(|w| w.map(|end| end.is_some_and(butts))).collect()
+            }
+        };
+        for first in [true, false] {
+            if !first && !floor_only {
+                let full = self.full_wall_lines();
+                for (st, lines) in full.iter() {
+                    let seen: Vec<Vec<[f32; 2]>> = lines.iter().filter(|(b, _)| near_view(*b)).map(|(_, l)| l.clone()).collect();
+                    if !seen.is_empty() {
+                        self.draw_wall_lines(painter, canvas, st, &seen, None);
+                    }
                 }
             }
-            if !floor_only {
-                self.draw_walls(painter, canvas, own, &map::cut_portals_wide(&segs, &self.map.portals, own.width / 2.0));
+            for (i, wall) in walls.iter().enumerate().filter(|(i, _)| wall_seen[*i] && (under[*i] != [false; 2]) == first) {
+                let mut segs: Vec<Segment> = wall.segments().collect();
+                let own = wall.style.as_ref().unwrap_or(&style);
+                // Открытый конец ленты продлён на полширины — у упёртого он выглядывал бы
+                // за стену там, где камень в ней уже: рисуем такой конец на полширины короче.
+                let back = |from: [f32; 2], to: [f32; 2]| {
+                    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+                    let k = (own.width / 2.0 / (dx * dx + dy * dy).sqrt().max(1e-6)).min(0.5);
+                    [from[0] + dx * k, from[1] + dy * k]
+                };
+                if under[i][0] && let Some(s) = segs.first_mut() {
+                    s.0 = back(s.0, s.1);
+                }
+                if under[i][1] && let Some(s) = segs.last_mut() {
+                    s.1 = back(s.1, s.0);
+                }
+                if self.sel == Some(Sel::Wall(i)) {
+                    for (a, b) in &segs {
+                        painter.line_segment([cam.to_screen(canvas, *a), cam.to_screen(canvas, *b)], Stroke::new(own.width * s + 6.0, Color32::from_rgb(120, 180, 255)));
+                    }
+                }
+                if !floor_only {
+                    let free = match under[i] {
+                        [true, false] => wall.points.last(),
+                        [false, true] => wall.points.first(),
+                        _ => None,
+                    };
+                    self.draw_walls(painter, canvas, own, &map::cut_portals_wide(&segs, &self.map.portals, own.width / 2.0), free.copied());
+                }
             }
         }
 
@@ -1033,8 +1106,9 @@ impl App {
             painter.add(Shape::convex_polygon(to_screen(rect_around(half), cam), color, edge));
         };
         let exporting = self.export.is_some();
-        // В выгрузке двери — тайлы Foundry, в картинке их нет; в картинке для ИИ — есть.
+        // В выгрузке двери — тайлы Foundry, в картинке их нет; в картинке области — есть.
         let leaves_out = exporting && !self.export.as_ref().is_some_and(|e| e.picture);
+        let secrets_out = exporting && !self.export.as_ref().is_some_and(|e| e.secrets);
         match p.kind {
             PortalKind::Opening => {}
             PortalKind::Door | PortalKind::DoubleDoor if leaves_out => {}
@@ -1058,13 +1132,19 @@ impl App {
                     plain(painter, &self.cam, wall_width * 0.3, Color32::from_rgb(150, 196, 220));
                 }
             }
-            // Тайный ход виден только ведущему: пунктир по стене, в выгрузку не попадает.
-            PortalKind::Secret if exporting => {}
+            // Тайный ход виден только ведущему: пунктир по стене и буква S, как на картах
+            // подземелий. Есть в редакторе и на картинке ведущему, в выгрузку не попадает.
+            PortalKind::Secret if secrets_out => {}
             PortalKind::Secret => {
                 let pts: Vec<Pos2> = to_screen(rect_around(wall_width * 0.5 + 0.08), &self.cam);
                 let mut ring = pts.clone();
                 ring.push(pts[0]);
-                painter.extend(Shape::dashed_line(&ring, Stroke::new(1.5, ACCENT), 5.0, 4.0));
+                // Клетка на экране: на крупной картинке тонкий пунктир теряется.
+                let cell = self.cam.to_screen(canvas, [mid[0] + 1.0, mid[1]]).x - self.cam.to_screen(canvas, mid).x;
+                painter.extend(Shape::dashed_line(&ring, Stroke::new((cell * 0.05).max(1.5), ACCENT), (cell * 0.16).max(5.0), (cell * 0.12).max(4.0)));
+                let at = self.cam.to_screen(canvas, mid);
+                painter.circle(at, cell * 0.32, Color32::from_rgb(20, 16, 13), Stroke::new((cell * 0.05).max(1.5), ACCENT));
+                painter.text(at, egui::Align2::CENTER_CENTER, "S", egui::FontId::proportional(cell * 0.46), ACCENT);
             }
         }
     }
