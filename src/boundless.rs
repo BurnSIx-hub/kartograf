@@ -29,6 +29,10 @@ pub const ROOF_Z: u32 = 5;
 /// (`_shouldMountRoofs`: `scale · клетка / 100 ≥ 0,24`) — от уровня пирамиды это уже не зависит.
 pub const ROOF_SCALE: f64 = 0.24;
 
+/// При отдалении Boundless (1.3.3) держит крыши и горящие под ними лампы чуть дольше — до этого
+/// масштаба (`_shouldMountRoofs`).
+pub const LAMP_SCALE: f64 = 0.21;
+
 /// Сторона маски крыш всего мира: Boundless растягивает её на мир и по ней гасит свет
 /// под крышами издалека. Своей у него — по прямоугольникам домов, у Картографа крыши любой формы.
 pub const ROOF_MASK: u32 = 2048;
@@ -118,6 +122,17 @@ impl World {
     /// [`ROOF_Z`] (так мебель ставит сам Boundless) и уровня крыш.
     pub fn inside_z(&self) -> u32 {
         self.roof_z.max(ROOF_Z)
+    }
+
+    /// С какого уровня стоит крыша нижнего этажа, видная сверху: она держит свет ламп своего дома, и нужна,
+    /// пока они горят, — иначе лампа светит на крышу, запечённую в плитки. Издали Boundless гасит лампы
+    /// домов, только если у открытого этажа есть свои крыши (`own`): ниже [`LAMP_SCALE`]. Нет — горят всегда.
+    pub fn lid_z(&self, own: bool) -> u32 {
+        if !own {
+            return 0;
+        }
+        let z = (self.max_z as f64 + (LAMP_SCALE * 100.0 / self.cell_px as f64).log2() - 1e-9).ceil();
+        z.clamp(0.0, self.roof_z as f64) as u32
     }
 
     /// Сторона куска в точках.
@@ -367,13 +382,14 @@ pub fn manifest(scene: &Value, world: &World, pyramid: &str) -> Value {
         }
     }
     // Крыши этажей ниже, видные отсюда ([`show_roofs_above`]): тайлом этого этажа. Ниже уровня крыш
-    // они и так запечены в плитки своего этажа.
+    // они запечены в плитки своего этажа, и тайл ложится поверх такой же картинки — ради света ламп.
+    let lid_z = world.lid_z(!overlays.is_empty());
     for t in scene["above"].as_array().into_iter().flatten() {
         let (x, y, w, h, rot) = (num(&t["x"], 0.0), num(&t["y"], 0.0), num(&t["width"], 0.0), num(&t["height"], 0.0), num(&t["rotation"], 0.0));
         let id = tiles.len();
         let mut tile = json!({
             "src": t["texture"]["src"], "x": x - w / 2.0, "y": y - h / 2.0, "w": w, "h": h, "rot": rot,
-            "elevation": num(&t["elevation"], 0.0), "sort": num(&t["sort"], 0.0), "minZ": world.roof_z,
+            "elevation": num(&t["elevation"], 0.0), "sort": num(&t["sort"], 0.0), "minZ": lid_z,
             "occlusionMode": t["occlusion"]["modes"], "occludedAlpha": num(&t["occlusion"]["alpha"], 0.0),
             "restrictsLight": t["restrictions"]["light"].as_bool().unwrap_or(false), "restrictsWeather": t["restrictions"]["weather"].as_bool().unwrap_or(false)
         });
@@ -792,6 +808,44 @@ mod tests {
     }
 
     #[test]
+    fn a_lower_roof_stands_while_the_lamps_under_it_burn() {
+        // Как Boundless ведёт уровень (`_computeTargetZ`) и лампы: и то и другое помнит прежнее.
+        let step = |max_z: u32, px: u32, s: f64, (z, lamps): (u32, bool)| {
+            let (exact, z) = (max_z as f64 + s.log2(), z as f64);
+            let mut to = exact.ceil();
+            if to == z + 1.0 && exact < z + 0.08 || to == z - 1.0 && exact > z - 1.08 {
+                to = z;
+            }
+            (to.clamp(0.0, max_z as f64) as u32, s * px as f64 / 100.0 >= if lamps { 0.21 } else { 0.24 })
+        };
+        let world = |max_z: u32, px: u32| World { side: 128, tile: 1, max_z, sim: 1, sector: 128, cell_px: px, chunk_z: 0, roof_z: roof_level(max_z, px) };
+        for max_z in 5..=8 {
+            for px in [50, 64, 70, 80, 90, 100, 120, 128, 140, 150, 160, 180, 200, 256] {
+                // Все состояния — и от плавной смены масштаба, и от прыжка камеры: где лампы горят, нужна крыша.
+                let (mut low, mut seen, mut todo) = (max_z, std::collections::HashSet::new(), vec![(max_z, true)]);
+                while let Some(at) = todo.pop() {
+                    if !seen.insert(at) {
+                        continue;
+                    }
+                    for i in 0..=6000 {
+                        let to = step(max_z, px, 2f64.powf(-i as f64 / 1000.0), at);
+                        if to.1 {
+                            low = low.min(to.0);
+                        }
+                        if !seen.contains(&to) {
+                            todo.push(to);
+                        }
+                    }
+                }
+                assert_eq!(world(max_z, px).lid_z(true), low, "мир z0–z{max_z}, клетка {px}");
+                assert_eq!(world(max_z, px).lid_z(false), 0, "без своих крыш лампы горят при любом масштабе");
+            }
+        }
+        // «На ступень ниже уровня крыш» — не правило: при клетке 90 и 180 нужно на две.
+        assert_eq!([100, 90, 180].map(|px| (world(6, px).roof_z, world(6, px).lid_z(true))), [(5, 4), (6, 4), (5, 3)]);
+    }
+
+    #[test]
     fn walls_over_tokens_start_at_the_roof_level_and_skip_empty_tiles() {
         // Мир одним куском, плитка 4 точки, z0–z5, крыши кладёт Boundless с z4; стена — в углу.
         let world = World { side: 128, tile: 4, max_z: 5, sim: 1, sector: 128, cell_px: 4, chunk_z: 0, roof_z: 4 };
@@ -1075,9 +1129,12 @@ mod tests {
         let t = up["tiles"].as_array().unwrap();
         assert_eq!((t.len(), up["overlays"].as_object().unwrap().len()), (2, 0), "сверху — своя вещь и крыша, что не под полом");
         assert!(t[0].get("minZ").is_none(), "вещь над чужой крышей — не под ней");
-        assert_eq!((t[1]["src"].as_str(), &t[1]["x"], &t[1]["y"], &t[1]["elevation"], &t[1]["minZ"]), (Some("k/roof_300.webp"), &json!(150.0), &json!(400.0), &json!(9.0), &json!(4)));
+        assert_eq!((t[1]["src"].as_str(), &t[1]["x"], &t[1]["y"], &t[1]["elevation"], &t[1]["minZ"]), (Some("k/roof_300.webp"), &json!(150.0), &json!(400.0), &json!(9.0), &json!(0)), "своих крыш наверху нет — лампы внизу не гаснут");
         assert_eq!((&t[1]["restrictsWeather"], &t[1]["flags"]["burn-living-map"]["chimneys"][0][0]), (&json!(true), &json!(300.0)));
         assert_eq!(up["sectors"]["0_0"]["t"], json!([0, 1]));
+        let own = json!({"x": 1500, "y": 1500, "width": 300, "height": 200, "elevation": 19, "occlusion": {"modes": [2]}, "texture": {"src": "k/roof_2.webp"}});
+        let m = manifest(&json!({"above": [scene["tiles"][0]], "tiles": [own]}), &World { side: 3000, tile: 500, max_z: 5, sim: 3, sector: 1000, cell_px: 100, chunk_z: 0, roof_z: 4 }, "k/p");
+        assert_eq!((m["overlays"].as_object().unwrap().len(), &m["tiles"][0]["minZ"]), (1, &json!(3)), "своя крыша наверху — лампы гаснут издали");
         let [_, shut] = build(json!([{"_id": "L0"}, {"_id": "L1"}]));
         assert_eq!(shut["tiles"].as_array().unwrap().len(), 1, "сплошной этаж вниз не смотрит");
     }
