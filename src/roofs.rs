@@ -1828,6 +1828,17 @@ fn height_at((sk, sides): &(skeleton::Skeleton, Vec<Side>), p: [f32; 2], cap: f3
 /// обрывается там, где уходит под скат. Раньше её крыша обрубалась прямым краем
 /// поверх чужого ската.
 pub fn render_joined<'t>(roofs: &[Roof], outline: &[OutlineRoof], group: &[usize], tex: &dyn Fn(&str) -> Option<&'t image::RgbaImage>, ppc: f32, light: [f32; 2], clip: ([f32; 2], [f32; 2]), snow: bool) -> Vec<(image::RgbaImage, [f32; 2])> {
+    render_joined_of(roofs, outline, group, &|_| true, tex, ppc, light, clip, snow).into_iter().map(|(_, img, at)| (img, at)).collect()
+}
+
+/// Рамки крыш группы `[x0, y0, x1, y1]` вместе с торцами, что ушли под соседа: картинка такой крыши
+/// длиннее её контура.
+pub fn joined_bounds(roofs: &[Roof], outline: &[OutlineRoof], group: &[usize]) -> Vec<[f32; 4]> {
+    join_solids(roofs, outline, group).iter().map(|s| crate::grid::bounds(&s.ring)).collect()
+}
+
+/// Крыши группы; торцы, что уходят под соседа, уже продлены.
+fn join_solids<'a>(roofs: &'a [Roof], outline: &'a [OutlineRoof], group: &[usize]) -> Vec<Solid<'a>> {
     let n = roofs.len();
     let mut solids: Vec<Solid> = group.iter().map(|&id| if id < n { Solid::rect(&roofs[id]) } else { Solid::outline(&outline[id - n].pieces[0]) }).collect();
     let fields: Vec<Option<(skeleton::Skeleton, Vec<Side>)>> = solids.iter().map(Solid::field).collect();
@@ -1877,153 +1888,220 @@ pub fn render_joined<'t>(roofs: &[Roof], outline: &[OutlineRoof], group: &[usize
             }
         }
     }
-    // Каждая крыша — своей картинкой, с высотой ската в каждой точке.
-    let mut out: Vec<(image::RgbaImage, [f32; 2])> = Vec::new();
-    let mut rise: Vec<Vec<f32>> = Vec::new();
-    let mut tones: Vec<[f32; 3]> = Vec::new();
-    for s in &solids {
-        let (lo, hi) = s.ring.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(l, h), p| ([l[0].min(p[0]), l[1].min(p[1])], [h[0].max(p[0]), h[1].max(p[1])]));
-        let (lo, hi) = ([lo[0].max(clip.0[0]), lo[1].max(clip.0[1])], [hi[0].min(clip.1[0]), hi[1].min(clip.1[1])]);
-        let origin = [(lo[0] * ppc).floor() / ppc, (lo[1] * ppc).floor() / ppc];
-        let (w, h) = if hi[0] <= lo[0] || hi[1] <= lo[1] { (1, 1) } else { (((hi[0] - origin[0]) * ppc).ceil() as u32 + 1, ((hi[1] - origin[1]) * ppc).ceil() as u32 + 1) };
+    solids
+}
+
+/// Какие крыши рисовать для клеток `area` (без них — все): чья картинка их задевает. Хозяин крыши —
+/// кусок, где её середина, а у врезанной она бывает уже под соседом, за краем её контура.
+pub fn near_area(roofs: &[Roof], outline: &[OutlineRoof], groups: &[Vec<usize>], area: Option<[f32; 4]>) -> impl Fn(usize) -> bool + use<> {
+    let n = roofs.len();
+    let near = area.map(|a| {
+        let hit = |b: [f32; 4]| crate::grid::touch(&crate::grid::grow(b, 1.0), &a);
+        let own = |id: usize| if id < n { crate::grid::bounds(&roofs[id].outline()) } else { let (lo, hi) = outline[id - n].bounds(); [lo[0], lo[1], hi[0], hi[1]] };
+        let mut near: Vec<bool> = (0..n + outline.len()).map(|id| hit(own(id))).collect();
+        for g in groups.iter().filter(|g| g.len() > 1) {
+            // Под соседа — значит, внутри рамки всей группы: дальние группы не считаем.
+            let all = g.iter().map(|&id| own(id)).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+            if all.is_some_and(hit) {
+                for (&id, b) in g.iter().zip(joined_bounds(roofs, outline, g)) {
+                    near[id] |= hit(b);
+                }
+            }
+        }
+        near
+    });
+    move |id| near.as_ref().is_none_or(|n| n[id])
+}
+
+/// [`render_joined`] для части группы: `want` — номер крыши в группе; первым отдаётся он же. Каждая крыша
+/// сводится только с соседями, в окне по своей рамке: городская стена под кровлей — одна группа на
+/// всю карту, и сетка на неё целиком заняла бы десятки гигабайт.
+#[allow(clippy::too_many_arguments)]
+pub fn render_joined_of<'t>(roofs: &[Roof], outline: &[OutlineRoof], group: &[usize], want: &dyn Fn(usize) -> bool, tex: &dyn Fn(&str) -> Option<&'t image::RgbaImage>, ppc: f32, light: [f32; 2], clip: ([f32; 2], [f32; 2]), snow: bool) -> Vec<(usize, image::RgbaImage, [f32; 2])> {
+    let solids = join_solids(roofs, outline, group);
+    // Рамка каждой крыши: начало в клетках и в точках общей сетки (стоит на целой точке), размер.
+    let frames: Vec<([f32; 2], [i64; 2], [u32; 2])> = solids
+        .iter()
+        .map(|s| {
+            let [x0, y0, x1, y1] = crate::grid::bounds(&s.ring);
+            let (lo, hi) = ([x0.max(clip.0[0]), y0.max(clip.0[1])], [x1.min(clip.1[0]), y1.min(clip.1[1])]);
+            let origin = [(lo[0] * ppc).floor() / ppc, (lo[1] * ppc).floor() / ppc];
+            let size = if hi[0] <= lo[0] || hi[1] <= lo[1] { [1, 1] } else { [((hi[0] - origin[0]) * ppc).ceil() as u32 + 1, ((hi[1] - origin[1]) * ppc).ceil() as u32 + 1] };
+            (origin, origin.map(|v| (v * ppc).round() as i64), size)
+        })
+        .collect();
+    // Крыша своей картинкой, с высотой ската в каждой точке.
+    struct Sheet {
+        img: image::RgbaImage,
+        rise: Vec<f32>,
+        tone: [f32; 3],
+    }
+    let paint = |k: usize| {
+        let (s, (origin, _, [w, h])) = (&solids[k], frames[k]);
         let mut img = image::RgbaImage::new(w, h);
-        let mut relief = Relief { top: vec![f32::MIN; (w * h) as usize], owner: vec![u32::MAX; (w * h) as usize], rise: vec![0.0; (w * h) as usize] };
-        tones.push([120.0; 3]);
+        let area = w as usize * h as usize;
+        let mut relief = Relief { top: vec![f32::MIN; area], owner: vec![u32::MAX; area], rise: vec![0.0; area] };
+        let mut tone = [120.0; 3];
         if let Some(t) = tex(s.paint).filter(|_| w > 1) {
             let cover = Cover::new(t, ppc);
-            tones[out.len()] = cover.tone;
+            tone = cover.tone;
             let piece = RoofPiece { rings: vec![s.ring.clone()], form: s.form, paint: s.paint.to_owned(), height: 0.0, eaves: 0.0, down: None, across: false, overhang: None };
             let rings = [s.ring.clone()];
             paint_piece(&mut img, origin, ppc, &piece, &rings, &s.open, (&rings, &s.eave), &cover, light, (&mut relief, 0), snow);
         }
-        out.push((img, origin));
-        rise.push(relief.rise);
-    }
-    // Сведение на общей сетке: начала картинок стоят на целых точках.
-    let off: Vec<[i64; 2]> = out.iter().map(|(_, o)| [(o[0] * ppc).round() as i64, (o[1] * ppc).round() as i64]).collect();
-    let (g0, g1) = out.iter().zip(&off).fold(([i64::MAX; 2], [i64::MIN; 2]), |(l, h), ((img, _), o)| ([l[0].min(o[0]), l[1].min(o[1])], [h[0].max(o[0] + img.width() as i64), h[1].max(o[1] + img.height() as i64)]));
-    let (gw, gh) = ((g1[0] - g0[0]).max(1) as usize, (g1[1] - g0[1]).max(1) as usize);
-    let at = |k: usize, x: u32, y: u32| (off[k][1] - g0[1] + y as i64) as usize * gw + (off[k][0] - g0[0] + x as i64) as usize;
-    let mut owner = vec![u16::MAX; gw * gh];
-    let mut top = vec![f32::MIN; gw * gh];
-    let mut count = vec![0u8; gw * gh];
-    // Точка в продлении (за прежним краем) — только там, где уже лежит сосед.
-    let starts: Vec<[f32; 2]> = out.iter().map(|o| o.1).collect();
-    let extra = |k: usize, x: u32, y: u32| {
-        let s = &solids[k];
-        s.ring != s.plain && !inside_rings(std::slice::from_ref(&s.plain), [starts[k][0] + (x as f32 + 0.5) / ppc, starts[k][1] + (y as f32 + 0.5) / ppc])
+        Sheet { img, rise: relief.rise, tone }
     };
-    // Чей тайл держит точку: крыша, что лежит там сама, без продлений. Клин
-    // пристройки под скатом дома рисуется в тайле дома — он над комнатой дома и
-    // должен таять вместе с его крышей, а не висеть над вошедшим.
-    let mut host = Vec::new();
-    for pass in [false, true] {
-        if pass {
-            host = owner.clone();
-        }
-        for k in 0..out.len() {
-            if pass && solids[k].ring == solids[k].plain {
-                continue;
-            }
-            let (w, h) = out[k].0.dimensions();
-            for y in 0..h {
-                for x in 0..w {
-                    if out[k].0.get_pixel(x, y).0[3] < 128 || extra(k, x, y) != pass {
-                        continue;
-                    }
-                    let g = at(k, x, y);
-                    if pass && owner[g] == u16::MAX {
-                        continue;
-                    }
-                    count[g] = count[g].saturating_add(1);
-                    let z = rise[k][(y * w + x) as usize];
-                    // При равных высотах — первая по порядку: граница не дрожит.
-                    if owner[g] == u16::MAX || z > top[g] + 1e-3 {
-                        (owner[g], top[g]) = (k as u16, z);
-                    }
-                }
-            }
-        }
-    }
-    // Ендова — вдоль границы владений, где по обе стороны лежат обе крыши.
-    let mut seam = vec![f32::MAX; gw * gh];
+    // Точка в продлении (за прежним краем) — только там, где уже лежит сосед.
+    let extra = |k: usize, x: u32, y: u32| {
+        let (s, at) = (&solids[k], frames[k].0);
+        s.ring != s.plain && !inside_rings(std::slice::from_ref(&s.plain), [at[0] + (x as f32 + 0.5) / ppc, at[1] + (y as f32 + 0.5) / ppc])
+    };
     let reach = GUTTER / 2.0 + VALLEY_DEEP;
     let r = (reach * ppc).ceil() as i64;
-    let stamp = |gx: usize, gy: usize, seam: &mut Vec<f32>| {
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let (x, y) = (gx as i64 + dx, gy as i64 + dy);
-                if x >= 0 && y >= 0 && (x as usize) < gw && (y as usize) < gh {
-                    let d = ((dx * dx + dy * dy) as f32).sqrt() / ppc;
-                    let v = &mut seam[y as usize * gw + x as usize];
-                    *v = v.min(d);
-                }
+    // Окно крыши — её рамка и ендовы, что достают до неё снаружи; в сведении — все, кто в него заходит.
+    let margin = r + 1;
+    let window = |k: usize| {
+        let (_, o, [w, h]) = frames[k];
+        ([o[0] - margin, o[1] - margin], [w as usize + 2 * margin as usize, h as usize + 2 * margin as usize])
+    };
+    let targets: Vec<usize> = (0..solids.len()).filter(|&k| want(k)).collect();
+    let crews: Vec<Vec<usize>> = targets
+        .iter()
+        .map(|&k| {
+            let (g0, [gw, gh]) = window(k);
+            (0..solids.len())
+                .filter(|&m| {
+                    let (_, o, [w, h]) = frames[m];
+                    o[0] < g0[0] + gw as i64 && o[0] + w as i64 > g0[0] && o[1] < g0[1] + gh as i64 && o[1] + h as i64 > g0[1]
+                })
+                .collect()
+        })
+        .collect();
+    // Картинка соседа живёт, пока кому-то нужна.
+    let mut last = vec![0; solids.len()];
+    for (t, crew) in crews.iter().enumerate() {
+        crew.iter().for_each(|&m| last[m] = t);
+    }
+    let mut sheets: Vec<Option<Sheet>> = solids.iter().map(|_| None).collect();
+    let mut out = Vec::with_capacity(targets.len());
+    for (t, (&k, crew)) in targets.iter().zip(&crews).enumerate() {
+        for &m in crew {
+            if sheets[m].is_none() {
+                sheets[m] = Some(paint(m));
             }
         }
-    };
-    for gy in 0..gh {
-        for gx in 0..gw {
-            let g = gy * gw + gx;
-            if owner[g] == u16::MAX || count[g] < 2 {
-                continue;
+        let sheet = |m: usize| sheets[m].as_ref().expect("сосед нарисован");
+        let (g0, [gw, gh]) = window(k);
+        let mut owner = vec![u16::MAX; gw * gh];
+        let mut top = vec![f32::MIN; gw * gh];
+        let mut count = vec![0u8; gw * gh];
+        // Чей тайл держит точку: крыша, что лежит там сама, без продлений. Клин
+        // пристройки под скатом дома рисуется в тайле дома — он над комнатой дома и
+        // должен таять вместе с его крышей, а не висеть над вошедшим.
+        let mut host = Vec::new();
+        for pass in [false, true] {
+            if pass {
+                host = owner.clone();
             }
-            for (nx, ny) in [(gx + 1, gy), (gx, gy + 1)] {
-                if nx < gw && ny < gh {
-                    let q = ny * gw + nx;
-                    if owner[q] != u16::MAX && owner[q] != owner[g] && count[q] >= 2 {
-                        stamp(gx, gy, &mut seam);
-                        stamp(nx, ny, &mut seam);
+            for &m in crew {
+                if pass && solids[m].ring == solids[m].plain {
+                    continue;
+                }
+                let (_, o, [w, h]) = frames[m];
+                let part = |o: i64, side: u32, g: i64, len: usize| ((g - o).clamp(0, side as i64) as u32, (g + len as i64 - o).clamp(0, side as i64) as u32);
+                let ((x0, x1), (y0, y1)) = (part(o[0], w, g0[0], gw), part(o[1], h, g0[1], gh));
+                let s = sheet(m);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        if s.img.get_pixel(x, y).0[3] < 128 || extra(m, x, y) != pass {
+                            continue;
+                        }
+                        let g = (o[1] - g0[1] + y as i64) as usize * gw + (o[0] - g0[0] + x as i64) as usize;
+                        if pass && owner[g] == u16::MAX {
+                            continue;
+                        }
+                        count[g] = count[g].saturating_add(1);
+                        let z = s.rise[y as usize * w as usize + x as usize];
+                        // При равных высотах — первая по порядку: граница не дрожит.
+                        if owner[g] == u16::MAX || z > top[g] + 1e-3 {
+                            (owner[g], top[g]) = (m as u16, z);
+                        }
                     }
                 }
             }
         }
-    }
-    // Ендова по границе и перенос продлений в тайл хозяина места.
-    let dims: Vec<(u32, u32)> = out.iter().map(|o| o.0.dimensions()).collect();
-    let px_of = |k: usize, g: usize| {
-        let (x, y) = ((g % gw) as i64 + g0[0] - off[k][0], (g / gw) as i64 + g0[1] - off[k][1]);
-        (x >= 0 && y >= 0 && (x as u32) < dims[k].0 && (y as u32) < dims[k].1).then_some((x as u32, y as u32))
-    };
-    for g in 0..gw * gh {
-        let (o, h) = (owner[g], host[g]);
-        if o == u16::MAX {
-            continue;
-        }
-        let Some((x, y)) = px_of(o as usize, g) else { continue };
-        let px = out[o as usize].0.get_pixel(x, y).0;
-        // Ендова врезки — как у ендовы внутри одной крыши: жёлоб и тень впадины.
-        let near = seam[g] < reach;
-        let shaded = if near {
-            let was = [px[0] as f32, px[1] as f32, px[2] as f32];
-            let c = valley_look(was, tones[o as usize], seam[g], ppc, 0.6);
-            // Под снегом жёлоб едва проступает, как ендова внутри одной крыши.
-            let c = if snow { std::array::from_fn(|k| was[k] * 0.6 + c[k] * 0.4) } else { c };
-            image::Rgba([c[0] as u8, c[1] as u8, c[2] as u8, px[3]])
-        } else {
-            image::Rgba(px)
-        };
-        if h != o && h != u16::MAX {
-            if let Some((hx, hy)) = px_of(h as usize, g) {
-                out[h as usize].0.put_pixel(hx, hy, shaded);
+        // Ендова — вдоль границы владений, где по обе стороны лежат обе крыши.
+        let mut seam = vec![f32::MAX; gw * gh];
+        let stamp = |gx: usize, gy: usize, seam: &mut Vec<f32>| {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (x, y) = (gx as i64 + dx, gy as i64 + dy);
+                    if x >= 0 && y >= 0 && (x as usize) < gw && (y as usize) < gh {
+                        let d = ((dx * dx + dy * dy) as f32).sqrt() / ppc;
+                        let v = &mut seam[y as usize * gw + x as usize];
+                        *v = v.min(d);
+                    }
+                }
             }
-            out[o as usize].0.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
-        } else if near {
-            out[o as usize].0.put_pixel(x, y, shaded);
-        }
-    }
-    // У каждой крыши остаётся только то, что держит её тайл.
-    for k in 0..out.len() {
-        let (w, h) = dims[k];
-        for y in 0..h {
-            for x in 0..w {
-                if out[k].0.get_pixel(x, y).0[3] == 0 {
+        };
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let g = gy * gw + gx;
+                if owner[g] == u16::MAX || count[g] < 2 {
                     continue;
                 }
-                let g = at(k, x, y);
-                let holder = if host[g] != u16::MAX { host[g] } else { owner[g] };
-                if holder != k as u16 && (holder != u16::MAX || extra(k, x, y)) {
-                    out[k].0.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                for (nx, ny) in [(gx + 1, gy), (gx, gy + 1)] {
+                    if nx < gw && ny < gh {
+                        let q = ny * gw + nx;
+                        if owner[q] != u16::MAX && owner[q] != owner[g] && count[q] >= 2 {
+                            stamp(gx, gy, &mut seam);
+                            stamp(nx, ny, &mut seam);
+                        }
+                    }
                 }
+            }
+        }
+        // Ендова по границе и продления — в тайл хозяина места; у крыши остаётся то, что держит её тайл.
+        let (at, off, [w, h]) = frames[k];
+        let mut img = sheet(k).img.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let g = (y as usize + margin as usize) * gw + x as usize + margin as usize;
+                let (o, held) = (owner[g], host[g]);
+                if o != u16::MAX && (o == k as u16 || held == k as u16) {
+                    let from = sheet(o as usize);
+                    let oo = frames[o as usize].1;
+                    let px = from.img.get_pixel((x as i64 + off[0] - oo[0]) as u32, (y as i64 + off[1] - oo[1]) as u32).0;
+                    // Ендова врезки — как у ендовы внутри одной крыши: жёлоб и тень впадины.
+                    let near = seam[g] < reach;
+                    let shaded = if near {
+                        let was = [px[0] as f32, px[1] as f32, px[2] as f32];
+                        let c = valley_look(was, from.tone, seam[g], ppc, 0.6);
+                        // Под снегом жёлоб едва проступает, как ендова внутри одной крыши.
+                        let c = if snow { std::array::from_fn(|k| was[k] * 0.6 + c[k] * 0.4) } else { c };
+                        image::Rgba([c[0] as u8, c[1] as u8, c[2] as u8, px[3]])
+                    } else {
+                        image::Rgba(px)
+                    };
+                    if held == k as u16 {
+                        img.put_pixel(x, y, shaded);
+                    } else {
+                        img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                    }
+                }
+                if img.get_pixel(x, y).0[3] == 0 {
+                    continue;
+                }
+                let holder = if held != u16::MAX { held } else { o };
+                if holder != k as u16 && (holder != u16::MAX || extra(k, x, y)) {
+                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                }
+            }
+        }
+        out.push((k, img, at));
+        for (m, s) in sheets.iter_mut().enumerate() {
+            if last[m] == t {
+                *s = None;
             }
         }
     }
@@ -2123,6 +2201,61 @@ mod tests {
             assert!(seen(1, [12.0, 4.0]) && seen(1, [13.0, 2.5]));
             assert!(seen(0, [5.0, 4.0]) && seen(0, [10.1, 7.0]));
         }
+    }
+
+    #[test]
+    fn a_long_covered_wall_is_joined_piece_by_piece() {
+        // Крытая городская стена кольцом: 1200 звеньев внахлёст, одна группа на 6000 клеток в стороне.
+        // Общая сетка на неё — 36 млн клеток по 400 точек; окно одного звена — пара сотен клеток.
+        let grey = image::RgbaImage::from_fn(16, 16, |x, y| image::Rgba([120 + x as u8 * 4, 120 + y as u8 * 4, 90, 255]));
+        let tex = |_: &str| Some(&grey);
+        let mut ring = Vec::new();
+        for i in 0..300 {
+            let v = i as f32 * 20.0;
+            ring.push(Roof::new([v, 0.0], [v + 20.2, 4.0], RoofShape::Gable, "grey".into()));
+            ring.push(Roof::new([v, 5996.0], [v + 20.2, 6000.0], RoofShape::Gable, "grey".into()));
+            ring.push(Roof::new([0.0, v], [4.0, v + 20.2], RoofShape::Gable, "grey".into()));
+            ring.push(Roof::new([5996.0, v], [6000.0, v + 20.2], RoofShape::Gable, "grey".into()));
+        }
+        let groups = join_groups(&ring, &[]);
+        assert_eq!((groups.len(), groups[0].len()), (1, 1200));
+        let clip = ([-5.0, -5.0], [6010.0, 6010.0]);
+        let picked = [0, 2, 4, 597];
+        let part = render_joined_of(&ring, &[], &groups[0], &|k| picked.contains(&k), &tex, 20.0, [-0.6, -0.8], clip, false);
+        assert_eq!(part.iter().map(|p| p.0).collect::<Vec<_>>(), picked, "отдаются только нужные, с номером в группе");
+        // Угол кольца сам по себе — те же картинки: дальние звенья на них не влияют.
+        let corner: Vec<Roof> = ring[..12].to_vec();
+        let near = render_joined(&corner, &[], &(0..12).collect::<Vec<_>>(), &tex, 20.0, [-0.6, -0.8], clip, false);
+        for (k, img, at) in part.iter().filter(|p| p.0 < 5) {
+            assert!(*at == near[*k].1 && *img == near[*k].0, "звено {k} вышло другим");
+        }
+        assert!(part[0].1.pixels().filter(|p| p[3] > 0).count() > 1000);
+    }
+
+    #[test]
+    fn a_porch_at_the_seam_is_drawn_by_the_chunk_that_owns_it() {
+        // Широкая пристройка в клетку глубиной у дома 20×20: торец уходит под скат дома, и середина её
+        // картинки — левее самой пристройки. Шов кусков между ними: крыша не должна остаться ничьей.
+        let grey = image::RgbaImage::from_pixel(16, 16, image::Rgba([160, 160, 160, 255]));
+        let tex = |_: &str| Some(&grey);
+        let clip = ([0.0, 0.0], [160.0, 40.0]);
+        let mut beyond = 0;
+        for step in 0..40 {
+            let wall = 79.0 + step as f32 * 0.1;
+            let mut porch = Roof::new([wall, 6.0], [wall + 1.0, 14.0], RoofShape::Gable, "grey".into());
+            porch.turn = u8::from(!porch.along_x());
+            let roofs = [Roof::new([wall - 20.0, 0.0], [wall, 20.0], RoofShape::Hip, "grey".into()), porch];
+            let groups = join_groups(&roofs, &[]);
+            assert_eq!(groups, vec![vec![0, 1]]);
+            for (k, img, at) in render_joined_of(&roofs, &[], &groups[0], &|_| true, &tex, 20.0, [-0.6, -0.8], clip, false) {
+                let mid = at[0] + img.width() as f32 / 40.0;
+                let chunk = if mid < 80.0 { [0.0, 0.0, 80.0, 40.0] } else { [80.0, 0.0, 160.0, 40.0] };
+                assert!(near_area(&roofs, &[], &groups, Some(chunk))(k), "крыша {k} при стене {wall}: середина {mid}");
+                beyond += (k == 1 && mid < roofs[1].outline()[0][0] - 1.0) as usize;
+            }
+        }
+        assert!(beyond > 0, "случай с серединой за контуром не попался");
+        assert!(!near_area(&[Roof::new([0.0, 0.0], [5.0, 5.0], RoofShape::Hip, "grey".into())], &[], &[], Some([80.0, 0.0, 160.0, 40.0]))(0), "дальняя крыша куску не нужна");
     }
 
     #[test]

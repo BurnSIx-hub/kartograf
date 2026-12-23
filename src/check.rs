@@ -82,6 +82,9 @@ pub struct Input {
     pub room_walls: Vec<(P, P)>,
     /// Перила помостов — ломаными: через них не пройти.
     pub rails: Vec<Vec<P>>,
+    /// Пути вагонеток: поезд стоит в депо, а оно под крышей. Едет вагонетка не дальше 0,4 клетки от
+    /// пути — как при выгрузке (`export::rail_ride`).
+    pub tracks: Vec<Vec<P>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -855,7 +858,9 @@ fn street_and_house(c: &mut Ctx, g: &Grid) {
             continue;
         }
         let r = c.room_of([o.x, o.y]);
+        let on_track = crate::map::rides_by_name(&o.name) && c.inp.tracks.iter().flat_map(|t| t.windows(2)).any(|s| seg_dist([o.x, o.y], s[0], s[1]) <= 0.4);
         if let Some(r) = r
+            && !on_track
             && c.has(k, OUTDOOR)
         {
             c.say(Kind::Street, format!("{} внутри: {}", c.label(k), c.rooms[r].0), [o.x, o.y], vec![o.index]);
@@ -1833,6 +1838,22 @@ mod tests {
         // Обнесённое стенами — не улица: шкаф во дворе за оградой без крыши.
         inp.walls = vec![Line { points: vec![[12.0, 12.0], [18.0, 12.0], [18.0, 18.0], [12.0, 18.0]], closed: true }];
         assert!(!kinds(&inp).contains(&Kind::Indoor));
+    }
+
+    /// Вагонетка в депо на своём пути — на месте, а в стороне от него — уличное в доме.
+    #[test]
+    fn a_mine_cart_waits_in_the_depot() {
+        let mut inp = Input { width: 20.0, height: 20.0, houses: vec![house(3, [2.0, 2.0, 8.0, 8.0])], ..Default::default() };
+        inp.objs = vec![obj(0, "MineCart_Metal_Gray_B1", 5.0, 5.0, 1.0, 2.0, 300)];
+        assert!(kinds(&inp).contains(&Kind::Street));
+        inp.tracks = vec![vec![[5.0, 4.0], [5.0, 18.0]]];
+        assert!(!kinds(&inp).contains(&Kind::Street));
+        inp.tracks = vec![vec![[5.6, 4.0], [5.6, 18.0]]];
+        assert!(kinds(&inp).contains(&Kind::Street));
+        // Уличный фонарь на рельсах сам не ездит.
+        inp.tracks = vec![vec![[5.0, 4.0], [5.0, 18.0]]];
+        inp.objs = vec![obj(0, "Lamp_Street_A", 5.0, 5.0, 1.0, 1.0, 300)];
+        assert!(kinds(&inp).contains(&Kind::Street));
     }
 
     #[test]

@@ -575,7 +575,7 @@ impl App {
         // Сколько тайлов-предметов вышло моделями и сколько из них — модели WoW.
         let mut modelled = (0usize, 0usize);
         for (k, img) in e.done.iter().enumerate() {
-            let holes = e.whites.get(k).and_then(|w| w.as_ref()).and_then(|white| export::floor_from_pair(img, white));
+            let holes = e.whites.get(k).and_then(|w| w.as_ref()).and_then(|white| export::floor_from_pair(img, white, e.px));
             let job = match &holes {
                 _ if chunk => Pending::Ready(Ok((Vec::new(), "webp"))),
                 Some(rgba) => {
@@ -657,8 +657,12 @@ impl App {
         for k in 0..n {
             let map = self.export_level(e, k);
             let mut tiles = Vec::new();
-            let mut pics = self.roof_pictures(map, e.px, store)?;
-            let rects = map.roofs.len();
+            // Кусок мира для Boundless берёт крыши с целого этажа: на обрезке карты дом у края куска
+            // выходил двумя половинами — без труб и пристроек другой, — и открывалась одна из них.
+            let cut = e.district.as_ref().filter(|_| chunk).map(|d| d.area);
+            let house_map = if cut.is_some() { self.whole_level(k) } else { map };
+            let mut pics = self.roof_pictures(house_map, e.px, store, cut.map(|a| a.map(|v| v as f32)))?;
+            let rects = house_map.roofs.len();
             let p = e.px as f32;
             // 3D: земля этажа под крышами и предметами — рельеф и помосты (марши здесь не нужны).
             let ground3d = (e.three_d && !chunk).then(|| crate::ground3d::ground(map, None, &|_| None, &|_| true).0);
@@ -668,9 +672,9 @@ impl App {
             // по номеру. Башенка и плоская крыша на доме по контуру уходили под его кровлю.
             // Крыши по контуру (из OSM) — тоже по одной. Крышное над ними (свод ангара,
             // купол, шатёр) — в их картинке: отдельным тайлом оно висело бы над комнатой.
-            for (idx, r) in map.outline_roofs.iter().enumerate() {
+            for (idx, r) in house_map.outline_roofs.iter().enumerate() {
                 let Some(pic) = pics.remove(&(rects + idx)) else { continue };
-                let smoke = smoke_spots(&on_roof(map, |q| r.contains(q)), p);
+                let smoke = smoke_spots(&on_roof(house_map, |q| r.contains(q)), p);
                 roof_count += 1;
                 let file = e.dir.join(format!("{}_roof_{roof_count}.webp", stem(k)));
                 let mut model = export::RoofTile::default();
@@ -703,10 +707,10 @@ impl App {
                     ..Default::default()
                 });
             }
-            for (ri, r) in map.roofs.iter().enumerate() {
+            for (ri, r) in house_map.roofs.iter().enumerate() {
                 let Some(pic) = pics.remove(&ri) else { continue };
                 let fixtures = r.fixtures();
-                let smoke = smoke_spots(&on_roof(map, |q| r.contains(q)), p);
+                let smoke = smoke_spots(&on_roof(house_map, |q| r.contains(q)), p);
                 roof_count += 1;
                 let file = e.dir.join(format!("{}_roof_{roof_count}.webp", stem(k)));
                 let mut tile = export::RoofTile { src: export::foundry_src(&file), rect: [(pic.origin[0] * p).round() as i64, (pic.origin[1] * p).round() as i64, (pic.size[0] as f32 * p / pic.ppc).round() as i64, (pic.size[1] as f32 * p / pic.ppc).round() as i64], rotation: 0.0, shelter: true, fade: true, leaves: false, low: false, wind: 1.0, rope: false, web: None, chest: None, living: None, scuppers: fixtures.iter().filter(|f| f.0.contains("Scupper")).map(|f| [f.1[0] * p, f.1[1] * p, f.2]).collect(), chimneys: smoke, surface: vec![(r.outline().iter().map(|v| [v[0] * p, v[1] * p]).collect(), false)], ..Default::default() };
@@ -716,6 +720,9 @@ impl App {
                 }
                 files.push((file.clone(), pic.bytes));
                 tiles.push(tile);
+            }
+            if let Some([x0, y0, ..]) = cut {
+                tiles.iter_mut().for_each(|t| t.shift([-((x0 * e.px) as i64), -((y0 * e.px) as i64)]));
             }
             laps.lap("roofs");
             // Кроны — один файл на вид дерева, выше токенов, как крыши.
@@ -861,8 +868,7 @@ impl App {
                 tile.hover = map::hover_by_name(&prop.asset);
                 tile.afloat = map::afloat_by_name(&prop.asset) && map.on_water(prop.pos);
                 tile.swing = if map::swing_by_name(&prop.asset) { library::strand_ends(&self.textures.sources, &prop.asset) } else { None };
-                tile.slew = map::slew_by_name(&prop.asset).and_then(|o| export::slew_arc(map, prop, o).map(|arc| [o[0], o[1], arc]));
-                tile.rail = export::rail_ride(map, prop, e.px);
+                (tile.slew, tile.rail) = export::machine(house_map, prop, cut.map_or([0.0; 2], |[x0, y0, ..]| [x0 as f32, y0 as f32]), e.px);
                 tile.tint = prop.tint;
                 if mirror {
                     // Стрела крана смотрит вверх по картинке и после отражения — меняется лишь ось.
@@ -961,6 +967,29 @@ impl App {
         let layers: Vec<export::LevelLayers> = (0..n).map(|k| export::LevelLayers { foreground: foregrounds.remove(&k), solid: open[k].as_ref().map(export::Solid::of) }).collect();
         let mut scene = export::foundry_layered(self.export_level(e, self.level), &e.name, &levels, &layers, e.px, &leaves);
         let scene_px = [scene["width"].as_u64().unwrap_or(0) as u32, scene["height"].as_u64().unwrap_or(0) as u32];
+        // Крыша низкой части дома, видная со второго этажа; у мира Boundless — когда собран весь пол.
+        if !chunk {
+            let mut cut: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            let drawn: std::collections::HashMap<String, usize> = files.iter().enumerate().map(|(i, f)| (export::foundry_src(&f.0), i)).collect();
+            let floors: Vec<Option<&export::Solid>> = layers.iter().map(|l| l.solid.as_ref()).collect();
+            for up in (1..n).filter(|&k| floors[k].is_some()) {
+                let made = std::cell::RefCell::new(&mut cut);
+                crate::wings::into_scene(
+                    &mut scene,
+                    up,
+                    &floors,
+                    e.px,
+                    |src| Some(image::load_from_memory(&files[*drawn.get(src)?].1).ok()?.to_rgba8()),
+                    |src, img| {
+                        let path = files[drawn[src]].0.with_file_name(crate::wings::file_name(src.rsplit('/').next().unwrap_or(src), up));
+                        let name = export::foundry_src(&path);
+                        made.borrow_mut().push((path, export::webp_bytes(img, 88.0)));
+                        name
+                    },
+                );
+            }
+            files.extend(cut);
+        }
         for (k, (size, piece)) in &pieces {
             scene["levels"][*k]["textures"] = export::level_piece_textures(scene_px, *size, *piece);
         }
@@ -977,6 +1006,10 @@ impl App {
         let shadows = &self.export_level(e, self.level).shadows;
         if shadows.on {
             scene["flags"][export::LIVE_MODULE]["shadows"] = export::shadow_flags(shadows);
+        }
+        if n > 1 {
+            export::level_surfaces(&mut scene, (0..n).map(|k| self.export_level(e, k)));
+            export::mark_indoors(&mut scene, (0..n).map(|k| self.export_level(e, k)), &open.iter().map(|o| o.as_ref().is_none_or(|o| export::Solid::of(o).covers())).collect::<Vec<_>>());
         }
         // Пути картинок — с меткой содержимого: Foundry не покажет прежнюю под тем же именем.
         let mut tags: std::collections::HashMap<String, String> = files.iter().map(|(p, b)| (export::foundry_src(p), export::content_tag(b))).collect();
@@ -1015,7 +1048,20 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         if chunk {
             let skip: std::collections::HashSet<&PathBuf> = bg_paths.iter().chain(wall_paths.values()).chain(std::iter::once(&files.last().expect("сцена").0)).collect();
-            for (path, bytes) in files.iter().filter(|(p, _)| !skip.contains(p)) {
+            // Крыша на краю куска нарисована и у соседа: файл пишет тот, в чьём куске её середина.
+            let [ox, oy, x1, y1] = e.district.as_ref().map_or([0.0; 4], |d| own_area(d.area, [self.map.width, self.map.height], e.px));
+            let alien: std::collections::HashSet<&str> = scene["tiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| crate::boundless::is_roof(t))
+                .filter(|t| {
+                    let (x, y) = (t["x"].as_f64().unwrap_or(0.0) + ox, t["y"].as_f64().unwrap_or(0.0) + oy);
+                    x < ox || x >= x1 || y < oy || y >= y1
+                })
+                .filter_map(|t| t["texture"]["src"].as_str()?.split('?').next())
+                .collect();
+            for (path, bytes) in files.iter().filter(|(p, _)| !skip.contains(p) && !alien.contains(export::foundry_src(p).as_str())) {
                 if let Some(d) = path.parent() {
                     std::fs::create_dir_all(d).map_err(|x| format!("{}: {x}", d.display()))?;
                 }
@@ -1772,8 +1818,8 @@ impl App {
     /// число прямоугольных). Крыши, что врезаются друг в друга, рисуются одной группой;
     /// картинка у каждой своя — только то, что у неё видно поверх соседей. Рисуют и
     /// сжимают потоки; работа с тем же отпечатком (крыша, её соседи по тени, вклеенное,
-    /// покрытия, свет) берётся из кэша на диске.
-    pub(super) fn roof_pictures(&self, map: &Map, px: u32, store: Option<&shotcache::Store>) -> Result<std::collections::HashMap<usize, RoofPic>, String> {
+    /// покрытия, свет) берётся из кэша на диске. `area` — только крыши, что задевают эти клетки.
+    pub(super) fn roof_pictures(&self, map: &Map, px: u32, store: Option<&shotcache::Store>, area: Option<[f32; 4]>) -> Result<std::collections::HashMap<usize, RoofPic>, String> {
         use std::collections::{HashMap, HashSet};
         use std::hash::Hash;
         let light = map.shadows.light();
@@ -1785,8 +1831,15 @@ impl App {
         let groups = roofs::raster_groups(&map.roofs, &map.outline_roofs);
         let grouped: HashSet<usize> = groups.iter().flatten().copied().collect();
         let rects = map.roofs.len();
-        let mine_rect: Vec<OnRoof> = map.roofs.iter().map(|r| on_roof(map, |q| r.contains(q))).collect();
-        let mine_outline: Vec<OnRoof> = map.outline_roofs.iter().map(|r| on_roof(map, |q| r.contains(q))).collect();
+        let touches = roofs::near_area(&map.roofs, &map.outline_roofs, &groups, area);
+        let mut need: HashSet<usize> = (0..rects + map.outline_roofs.len()).filter(|&id| touches(id)).collect();
+        for g in &groups {
+            if g.iter().any(|id| need.contains(id)) {
+                need.extend(g);
+            }
+        }
+        let mine_rect: Vec<OnRoof> = map.roofs.iter().enumerate().map(|(i, r)| if need.contains(&i) { on_roof(map, |q| r.contains(q)) } else { Vec::new() }).collect();
+        let mine_outline: Vec<OnRoof> = map.outline_roofs.iter().enumerate().map(|(i, r)| if need.contains(&(rects + i)) { on_roof(map, |q| r.contains(q)) } else { Vec::new() }).collect();
 
         // Покрытия и всё, что вклеивается, — заранее, по разу: дальше крыши рисуют потоки.
         let mut covers: HashMap<String, (image::RgbaImage, [f32; 2])> = HashMap::new();
@@ -1805,10 +1858,10 @@ impl App {
             }
             Ok(())
         };
-        for &id in groups.iter().flatten() {
+        for &id in groups.iter().flatten().filter(|id| need.contains(id)) {
             solid(if id < rects { &map.roofs[id].paint } else { &map.outline_roofs[id - rects].pieces[0].paint }, &mut solids)?;
         }
-        for (ri, r) in map.roofs.iter().enumerate() {
+        for (ri, r) in map.roofs.iter().enumerate().filter(|(i, _)| need.contains(i)) {
             if !covers.contains_key(&r.paint) {
                 let bytes = self.textures.bytes(&r.paint)?;
                 let img = image::load_from_memory(&bytes).map_err(|x| format!("{}: {x}", library::label(&r.paint)))?.to_rgba8();
@@ -1819,7 +1872,7 @@ impl App {
                 item(&pk, &mut covers)?;
             }
         }
-        for (idx, r) in map.outline_roofs.iter().enumerate() {
+        for (idx, r) in map.outline_roofs.iter().enumerate().filter(|(i, _)| need.contains(&(rects + i))) {
             for piece in &r.pieces {
                 solid(&piece.paint, &mut solids)?;
             }
@@ -1919,18 +1972,21 @@ impl App {
             shotcache::assets_stamp(keys.iter().map(String::as_str), sources).hash(&mut h);
             h.finish128()
         };
-        let mut jobs: Vec<(RoofJob, Vec<usize>)> = (0..groups.len()).map(|g| (RoofJob::Group(g), groups[g].clone())).collect();
-        jobs.extend((0..rects).filter(|i| !grouped.contains(i)).map(|i| (RoofJob::Rect(i), vec![i])));
-        jobs.extend((0..map.outline_roofs.len()).filter(|i| !grouped.contains(&(rects + i))).map(|i| (RoofJob::Outline(i), vec![rects + i])));
+        // У работы — крыши, что она отдаёт: место в группе и номер. Из группы куску нужны не все.
+        let mut jobs: Vec<(RoofJob, Vec<(usize, usize)>)> = (0..groups.len()).map(|g| (RoofJob::Group(g), groups[g].iter().copied().enumerate().collect())).collect();
+        jobs.extend((0..rects).filter(|i| !grouped.contains(i)).map(|i| (RoofJob::Rect(i), vec![(0, i)])));
+        jobs.extend((0..map.outline_roofs.len()).filter(|i| !grouped.contains(&(rects + i))).map(|i| (RoofJob::Outline(i), vec![(0, rects + i)])));
+        jobs.iter_mut().for_each(|(_, ids)| ids.retain(|&(_, id)| touches(id)));
+        jobs.retain(|(_, ids)| !ids.is_empty());
 
         let mut out: HashMap<usize, RoofPic> = HashMap::new();
-        let mut todo: Vec<(RoofJob, Vec<usize>, u128)> = Vec::new();
+        let mut todo: Vec<(RoofJob, Vec<(usize, usize)>, u128)> = Vec::new();
         let slot = |f: u128, j: usize| -> u128 { f ^ (j as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835) };
         for (job, ids) in jobs {
             let f = fp(&job);
-            let cached: Option<Vec<RoofPic>> = store.and_then(|s| ids.iter().enumerate().map(|(j, _)| s.load_blob(slot(f, j)).and_then(|b| RoofPic::from_blob(&b))).collect());
+            let cached: Option<Vec<RoofPic>> = store.and_then(|s| ids.iter().map(|&(j, _)| s.load_blob(slot(f, j)).and_then(|b| RoofPic::from_blob(&b))).collect());
             match cached {
-                Some(pics) => out.extend(ids.into_iter().zip(pics)),
+                Some(pics) => out.extend(ids.into_iter().map(|(_, id)| id).zip(pics)),
                 None => todo.push((job, ids, f)),
             }
         }
@@ -1941,11 +1997,10 @@ impl App {
             match *job {
                 RoofJob::Group(g) => {
                     let ppc = group_ppc[g];
-                    let imgs = roofs::render_joined(&map.roofs, &map.outline_roofs, &groups[g], &|k: &str| solids.get(k), ppc, light, clip, snow);
-                    groups[g]
-                        .iter()
-                        .zip(imgs)
-                        .map(|(&id, (mut img, origin))| {
+                    let imgs = roofs::render_joined_of(&map.roofs, &map.outline_roofs, &groups[g], &|k| touches(groups[g][k]), &|k: &str| solids.get(k), ppc, light, clip, snow);
+                    imgs.into_iter()
+                        .map(|(k, mut img, origin)| {
+                            let id = groups[g][k];
                             if id >= rects && img.width() <= 1 {
                                 return none();
                             }
@@ -2000,7 +2055,7 @@ impl App {
             });
         }
         for (ids, f, pics) in done.into_inner().map_err(|_| "поток крыш упал".to_owned())? {
-            for (j, (id, pic)) in ids.into_iter().zip(pics).enumerate() {
+            for ((j, id), pic) in ids.into_iter().zip(pics) {
                 if let Some(s) = store {
                     s.save_blob(slot(f, j), &pic.to_blob());
                 }
@@ -2027,6 +2082,8 @@ pub(super) struct BigJob {
     /// По этажам: что в манифест и маска крыш.
     gather: Vec<crate::boundless::Gather>,
     mask: Vec<crate::boundless::RoofMask>,
+    /// По этажам: где пол сплошной, и есть ли в нём пустота.
+    floors: Vec<(export::Solid, bool)>,
     /// Области и флаги Wild Canvas всей карты (вода по кускам резалась бы по швам).
     live: serde_json::Value,
     meta: serde_json::Value,
@@ -2061,26 +2118,60 @@ impl App {
                 std::fs::remove_dir_all(&fg).map_err(|x| format!("{}: {x}", fg.display()))?;
             }
         }
-        // Живое Wild Canvas — по всей карте сразу: вода и звуки мест (области), флаги сцены.
-        let live = {
-            let sources = &self.textures.sources;
-            let boxes = std::cell::RefCell::new(std::collections::HashMap::new());
-            let seen = |key: &str| *boxes.borrow_mut().entry(key.to_owned()).or_insert_with(|| library::visible_box(sources, key));
-            let n = self.levels.len().max(1);
-            let layouts: Vec<export::Layout> = (0..n)
-                .map(|k| {
-                    let m = if k == self.level || self.levels.is_empty() { &self.map } else { &self.levels[k] };
-                    export::layout_seen(m, &m.room_edges(), &seen)
-                })
-                .collect();
-            let levels: Vec<export::SceneLevel> = layouts.iter().enumerate().map(|(k, lay)| export::SceneLevel { name: if n == 1 { name.clone() } else { self.level_name(k) }, image_src: String::new(), layout: lay, roofs: Vec::new() }).collect();
-            let layers: Vec<export::LevelLayers> = (0..n).map(|_| export::LevelLayers { foreground: None, solid: None }).collect();
-            let full = export::foundry_layered(&self.map, &name, &levels, &layers, px, &Default::default());
-            serde_json::json!({"regions": full["regions"], "flags": full["flags"]})
-        };
-        self.big = Some(BigJob { dir, name, px, fresh, world, queue, total, done: Default::default(), gather: (0..self.levels.len().max(1)).map(|_| Default::default()).collect(), mask: (0..self.levels.len().max(1)).map(|_| crate::boundless::RoofMask::new(&world)).collect(), live, meta: serde_json::Value::Null, began: crate::plat::Instant::now() });
+        let levels = self.levels.len().max(1);
+        // Сетка пола — 8 точек, как у обычной выгрузки; у огромной карты крупнее: не больше 4096 на сторону.
+        let step = (w.max(h) * px).div_ceil(4096).max(8);
+        self.big = Some(BigJob {
+            dir,
+            name,
+            px,
+            fresh,
+            world,
+            queue,
+            total,
+            done: Default::default(),
+            gather: (0..levels).map(|_| Default::default()).collect(),
+            mask: (0..levels).map(|_| crate::boundless::RoofMask::new(&world)).collect(),
+            floors: (0..levels).map(|_| (export::Solid::empty(w * px, h * px, step), false)).collect(),
+            live: serde_json::Value::Null,
+            meta: serde_json::Value::Null,
+            began: crate::plat::Instant::now(),
+        });
         self.big_next(Ok(String::new()));
         Ok(())
+    }
+
+    /// Этаж `k` целиком, даже когда выгружается его кусок.
+    fn whole_level(&self, k: usize) -> &Map {
+        if k == self.level || self.levels.is_empty() { &self.map } else { &self.levels[k] }
+    }
+
+    /// Живое Wild Canvas мира Boundless — по всей карте сразу: вода, звуки мест и потолки (области),
+    /// флаги сцены, солнце, погода и этажи. `floors` — пол этажей, собранный из кусков; он же
+    /// возвращается вторым.
+    fn big_live(&self, name: &str, px: u32, floors: Vec<(export::Solid, bool)>) -> (serde_json::Value, Vec<export::LevelLayers>) {
+        let sources = &self.textures.sources;
+        let boxes = std::cell::RefCell::new(std::collections::HashMap::new());
+        let seen = |key: &str| *boxes.borrow_mut().entry(key.to_owned()).or_insert_with(|| library::visible_box(sources, key));
+        let n = floors.len();
+        let layouts: Vec<export::Layout> = (0..n)
+            .map(|k| {
+                let m = self.whole_level(k);
+                export::layout_seen(m, &m.room_edges(), &seen)
+            })
+            .collect();
+        let levels: Vec<export::SceneLevel> = layouts.iter().enumerate().map(|(k, lay)| export::SceneLevel { name: if n == 1 { name.to_owned() } else { self.level_name(k) }, image_src: String::new(), layout: lay, roofs: Vec::new() }).collect();
+        let whole: Vec<bool> = floors.iter().map(|f| f.0.covers()).collect();
+        let layers: Vec<export::LevelLayers> = floors.into_iter().map(|(solid, open)| export::LevelLayers { foreground: None, solid: open.then_some(solid) }).collect();
+        let mut full = export::foundry_layered(&self.map, name, &levels, &layers, px, &Default::default());
+        if self.map.shadows.on {
+            full["flags"][export::LIVE_MODULE]["shadows"] = export::shadow_flags(&self.map.shadows);
+        }
+        if n > 1 {
+            export::level_surfaces(&mut full, (0..n).map(|k| self.whole_level(k)));
+            export::mark_indoors(&mut full, (0..n).map(|k| self.whole_level(k)), &whole);
+        }
+        (serde_json::json!({"regions": full["regions"], "flags": full["flags"], "weather": full["weather"], "levels": full["levels"]}), layers)
     }
 
     /// Кусок снят: дальше следующий, а кончились — нижние уровни, манифест и сцена.
@@ -2104,8 +2195,11 @@ impl App {
             }
             return;
         }
-        let Some(job) = self.big.take() else { return };
-        match Self::big_finish(job) {
+        let Some(mut job) = self.big.take() else { return };
+        let (live, floors) = self.big_live(&job.name, job.px, std::mem::take(&mut job.floors));
+        let under = crate::boundless::show_roofs_above(&mut job.gather, &live["levels"], |up, rect| floors[up].solid.as_ref().is_some_and(|s| s.share(rect) > 0.5));
+        job.live = live;
+        match Self::big_wings(&mut job, &floors, &under).and_then(|()| Self::big_finish(job)) {
             Ok(msg) => self.notice = Some(msg),
             Err(err) => self.error = Some(format!("Мир для Boundless не собрался: {err}")),
         }
@@ -2135,13 +2229,14 @@ impl App {
         let base = export::ascii_name(&job.name);
         let t0 = [x0 * px / world.tile, y0 * px / world.tile];
         let at = (t0[0] >> (world.max_z - world.chunk_z), t0[1] >> (world.max_z - world.chunk_z));
-        // Своё — середина в куске; у правого и нижнего края карты — и на самой кромке.
-        let (ox, oy) = ((x0 * px) as f64, (y0 * px) as f64);
-        let far = |v: u32, edge: u32| if v >= edge { f64::INFINITY } else { (v * px) as f64 };
-        let own = [ox, oy, far(x1, map_w), far(y1, map_h)];
+        let own = own_area([x0, y0, x1, y1], [map_w, map_h], px);
+        let (ox, oy) = (own[0], own[1]);
         for k in 0..n {
             let level = multi.then(|| export::level_id(k));
             let on_level = |t: &&serde_json::Value| level.as_deref().is_none_or(|id| t["levels"].get(0).and_then(serde_json::Value::as_str).is_none_or(|first| first == id));
+            let part = [x0 * px, y0 * px, x1 * px, y1 * px];
+            job.floors[k].0.put(open.get(k).and_then(|o| o.as_ref()), part);
+            job.floors[k].1 |= open.get(k).is_some_and(|o| o.is_some());
             let mut plain = image::RgbaImage::new(world.chunk_px(), world.chunk_px());
             match open.get(k).and_then(|o| o.as_ref()) {
                 Some(rgba) => image::imageops::replace(&mut plain, rgba, 0, 0),
@@ -2206,6 +2301,42 @@ impl App {
     #[cfg(target_arch = "wasm32")]
     fn big_chunk(&mut self, _e: &Export, _scene: &serde_json::Value, _walls: &std::collections::HashMap<usize, image::RgbaImage>, _open: &[Option<image::RgbaImage>], _files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
         Err("мир для Boundless пишет только программа".into())
+    }
+
+    /// Крыши низких частей домов — этажам выше: кусок спрятанной крыши своим файлом рядом с ней.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn big_wings(job: &mut BigJob, floors: &[export::LevelLayers], under: &[(usize, serde_json::Value)]) -> Result<(), String> {
+        let floors: Vec<Option<&export::Solid>> = floors.iter().map(|l| l.solid.as_ref()).collect();
+        for up in (1..floors.len()).filter(|&k| floors[k].is_some()) {
+            let mine: Vec<&serde_json::Value> = under.iter().filter(|u| u.0 == up).map(|u| &u.1).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let skies = crate::wings::skies(&floors, up);
+            let dir = &job.dir;
+            let made = export::par_map(&mine, |t| -> Result<Option<serde_json::Value>, String> {
+                let Some(name) = t["texture"]["src"].as_str().and_then(|s| s.split('?').next()?.rsplit('/').next()) else { return Ok(None) };
+                let Some(sky) = crate::wings::sky_of(&skies, t) else { return Ok(None) };
+                let load = || Some(image::load_from_memory(&std::fs::read(dir.join(name)).ok()?).ok()?.to_rgba8());
+                let Some((mut tile, img)) = crate::wings::over_wing(sky, t, &export::level_id(up), job.px, load) else { return Ok(None) };
+                let path = dir.join(crate::wings::file_name(name, up));
+                let bytes = export::webp_bytes(&img, 88.0);
+                tile["texture"]["src"] = serde_json::json!(format!("{}?v={}", export::foundry_src(&path), export::content_tag(&bytes)));
+                std::fs::write(&path, bytes).map_err(|x| format!("{}: {x}", path.display()))?;
+                Ok(Some(tile))
+            });
+            for tile in made {
+                if let Some(tile) = tile? {
+                    job.gather[up].add_above(tile);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn big_wings(_job: &mut BigJob, _floors: &[export::LevelLayers], _under: &[(usize, serde_json::Value)]) -> Result<(), String> {
+        Ok(())
     }
 
     /// Пустые куски (за картой), нижние уровни, манифесты этажей и сцена.
@@ -2296,6 +2427,13 @@ impl App {
     fn big_finish(_job: BigJob) -> Result<String, String> {
         Err("мир для Boundless пишет только программа".into())
     }
+}
+
+/// Своё куска `area` (клетки) в точках мира `[x0, y0, x1, y1)`: вещь — того куска, где её середина;
+/// у правого и нижнего края карты — и на самой кромке.
+fn own_area([x0, y0, x1, y1]: [u32; 4], [map_w, map_h]: [u32; 2], px: u32) -> [f64; 4] {
+    let far = |v: u32, edge: u32| if v >= edge { f64::INFINITY } else { (v * px) as f64 };
+    [(x0 * px) as f64, (y0 * px) as f64, far(x1, map_w), far(y1, map_h)]
 }
 
 /// Папка пирамиды этажа `k`: у первого — `<имя>_pyramid`, у остальных — с номером.

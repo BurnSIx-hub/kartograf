@@ -132,7 +132,7 @@ async function applyScene(scene, old, { source } = {}) {
   inspectGate(scene);
   liveGate(scene);
   scene.flags ??= {};
-  scene.flags[MODULE_ID] = { ...(scene.flags[MODULE_ID] ?? {}), ...(source ? { source } : {}) };
+  scene.flags[MODULE_ID] = { ...(scene.flags[MODULE_ID] ?? {}), ...(source ? { source } : {}), live: livingOf(scene) };
   let doc;
   if (old) {
     doc = await refresh(old, scene);
@@ -289,11 +289,15 @@ export function mapEdge(scene, mine) {
 // Как «Import Data» у сцены (ClientDocument#importFromJSON), но своё остаётся:
 // то, что на сцене поставлено, её настройки и флаги других модулей. Ядро при
 // импорте само бережёт id, папку, права, сортировку и «активна».
-async function refresh(old, scene) {
+export async function refresh(old, scene) {
   const mine = old.toObject();
   keepInspectMemory(old, scene);
   for (const k of KEEP) scene[k] = mine[k] ?? [];
   const moved = relocate(old, scene);
+  settleLive(mine, scene);
+  // Полы под шагами и солнце — целиком из выгрузки: слитые со старыми, они оставляли полы убранных
+  // этажей и тени от солнца, которого на карте больше нет.
+  for (const k of ["surfaces", "shadows"]) delete mine.flags?.[LIVE]?.[k];
   const relit = (scene.flags?.[MODULE_ID]?.light ?? "") !== (old.flags?.[MODULE_ID]?.light ?? "");
   for (const k of KEEP_FIELDS) if (k in mine && !(k === "environment" && relit)) scene[k] = mine[k];
   // Свои флаги сцены — целиком из выгрузки (иначе остались бы `credits` убранных ассетов); от
@@ -309,6 +313,25 @@ async function refresh(old, scene) {
   await old.update(data, { diff: false, recursive: false, noHook: true });
   if (moved) console.info(`${MODULE_ID} | «${old.name}»: сдвинуто вслед за картой — ${moved}`);
   return old;
+}
+
+// Живое сцены, что задаёт и карта, и Мастер в Foundry: погода, звук места, тени облаков. Справа —
+// чем окно сцены «Wild Canvas» заполняет пустое: записанное им при любом сохранении — не выбор Мастера.
+const LIVING = { ambience: "", clouds: 0, cloudCover: 0.5 };
+const livingOf = (scene) => ({ weather: scene.weather ?? "", ...Object.fromEntries(Object.entries(LIVING).map(([k, plain]) => [k, scene.flags?.[LIVE]?.[k] ?? plain])) });
+
+// Флаг `live` помнит, что из живого пришло с картой. Мастер с тех пор поменял — остаётся его;
+// не менял — берётся новое, а чего на карте больше нет, уходит. Сцена до этого флага — как раньше:
+// новое с карты поверх, прочее остаётся.
+function settleLive(mine, scene) {
+  const last = mine.flags?.[MODULE_ID]?.live;
+  if (!last) return;
+  const now = livingOf(mine);
+  if (now.weather !== last.weather) scene.weather = now.weather;
+  for (const [k, plain] of Object.entries(LIVING)) {
+    if (now[k] !== (last[k] ?? plain)) delete scene.flags?.[LIVE]?.[k];
+    else delete mine.flags?.[LIVE]?.[k];
+  }
 }
 
 // Карта выросла влево или вверх (флаг `origin` — клеток с начала карты) или
@@ -343,6 +366,13 @@ function relocate(old, scene) {
       }
       n++;
     }
+  }
+  // Норы «Wild Canvas» — тоже на сцене, не на карте.
+  const pits = old.flags?.[LIVE]?.burrows;
+  if (Array.isArray(pits) && pits.length) {
+    const live = ((scene.flags ??= {})[LIVE] ??= {});
+    live.burrows = pits.map((b) => { const [x, y] = at(b.x, b.y); return { ...b, x, y }; });
+    n += pits.length;
   }
   return n;
 }
@@ -1477,6 +1507,14 @@ function lowerFloor() {
   canvas.primary.sortDirty = true;
 }
 Hooks.on("canvasReady", lowerFloor);
+
+// Погода Foundry — одна на сцену и идёт на каждом этаже: в руднике под посёлком валил снег. Ядро гасит её
+// лишь под раскрытой крышей. Этаж, что целиком под полом верхнего и без улицы, выгрузка помечает
+// (`indoors`), и слой погоды на нём не рисуется. Этаж сменили — холст собирается заново, и хук тоже.
+export function weatherByFloor() {
+  if (canvas.weather) canvas.weather.visible = !canvas.level?.flags?.[MODULE_ID]?.indoors;
+}
+Hooks.on("canvasReady", weatherByFloor);
 
 Hooks.once("3DCanvasReady", (L) => {
   const lay = L?.createTable;

@@ -134,6 +134,16 @@ impl World {
         let k = |v: f64| ((v.max(0.0) / self.sector as f64) as u32).min(self.sim - 1);
         (k(x), k(y))
     }
+
+    /// Секторы, которые задевает картинка с серединой `at` (поворот — градусы). Boundless берёт
+    /// тайлы и крыши только из видимых секторов: широкая, записанная в один сектор середины,
+    /// пропадала, когда смотришь на её край.
+    fn sectors_under(&self, at: [f64; 2], [w, h]: [f64; 2], rot: f64) -> std::collections::BTreeSet<(u32, u32)> {
+        let (sin, cos) = rot.to_radians().sin_cos();
+        let (rx, ry) = ((w * cos).abs() / 2.0 + (h * sin).abs() / 2.0, (w * sin).abs() / 2.0 + (h * cos).abs() / 2.0);
+        let (a, b) = (self.sector_of(at[0] - rx, at[1] - ry), self.sector_of(at[0] + rx, at[1] + ry));
+        (a.1..=b.1).flat_map(|sy| (a.0..=b.0).map(move |sx| (sx, sy))).collect()
+    }
 }
 
 /// Уровень крыш мира: первый уровень пирамиды, который Boundless 1.1.1+ показывает только при
@@ -170,6 +180,45 @@ fn clip(p: [f64; 2], q: [f64; 2], r: [f64; 4]) -> Option<([f64; 2], [f64; 2])> {
 
 fn r1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+/// Якорь едущего тайла: `[x, y, anchorX, anchorY]`. Boundless (1.3.3, `getVirtualTileBounds`)
+/// снимает тайл, когда за экраном круг вокруг его якоря, а радиус — диагональ картинки на долю до её
+/// дальнего края. С якорем посередине вагонетка пропадала, едва её начало уходило за экран. Якорь
+/// ставится у пути, за картинкой, — так, чтобы круг накрыл весь путь `path` с полудиагональю тайла и
+/// был поменьше; «Wild Canvas» возвращает его в середину, когда меш встал. `size` — со знаком
+/// отражения, `c` — середина тайла. Пути хватает и обычного круга — `None`.
+fn far_anchor(c: [f64; 2], size: [f64; 2], rot: f64, path: &[[f64; 2]]) -> Option<[f64; 4]> {
+    let (w, h) = (size[0].abs(), size[1].abs());
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let diag = w.hypot(h);
+    let reach = |p: [f64; 2]| path.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(0.0, f64::max) + diag / 2.0;
+    let far = reach(c);
+    if far <= diag / 2.0 + 1.0 {
+        return None;
+    }
+    let (sin, cos) = rot.to_radians().sin_cos();
+    let mut best: Option<(f64, [f64; 4])> = None;
+    for a in 0..72 {
+        let (dy, dx) = (a as f64 * std::f64::consts::PI / 36.0).sin_cos();
+        for k in 1..=120 {
+            let d = far * 3.0 * k as f64 / 120.0;
+            let (u, v) = (d * (dx * cos + dy * sin), d * (dy * cos - dx * sin));
+            let out = (u.abs() / w).max(v.abs() / h);
+            let radius = diag * (0.5 + out);
+            // Якорь внутри картинки «Wild Canvas» считает обычным и не возвращает.
+            if out <= 0.5 || best.is_some_and(|b| b.0 <= radius) {
+                continue;
+            }
+            let p = [c[0] + d * dx, c[1] + d * dy];
+            if radius >= reach(p) {
+                best = Some((radius, [p[0], p[1], 0.5 + u / size[0], 0.5 + v / size[1]]));
+            }
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// Крыша ли тайл сцены: у Картографа крыша — поверхность (`occlusion.modes` с 2).
@@ -258,7 +307,9 @@ pub fn manifest(scene: &Value, world: &World, pyramid: &str) -> Value {
                 ov["flags"] = t["flags"].clone();
             }
             overlays.insert(id.to_string(), ov);
-            push(world.sector_of(x, y), "o", json!(id));
+            for s in world.sectors_under([x, y], [w, h], rot) {
+                push(s, "o", json!(id));
+            }
             continue;
         }
         let id = tiles.len();
@@ -285,8 +336,54 @@ pub fn manifest(scene: &Value, world: &World, pyramid: &str) -> Value {
         if under_roof(x, y) {
             tile["minZ"] = json!(world.inside_z());
         }
+        // Секторы, где тайл бывает: стоит — под собой, едет по рельсам — ещё и все вдоль пути. Из прочих
+        // Boundless его не берёт, и вагонетка пропадала на полпути.
+        let mut at = world.sectors_under([x, y], [w, h], rot);
+        let path: Vec<[f64; 2]> = t["flags"][crate::export::LIVE_MODULE]["rail"]["path"].as_array().into_iter().flatten().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?])).collect();
+        if path.len() > 1 {
+            let flip = if tile["scaleX"].is_number() { -1.0 } else { 1.0 };
+            if let Some([ax, ay, u, v]) = far_anchor([x, y], [w * flip, h], rot, &path) {
+                let fine = |v: f64| (v * 1e6).round() / 1e6;
+                (tile["x"], tile["y"]) = (json!(fine(ax)), json!(fine(ay)));
+                (tile["anchorX"], tile["anchorY"]) = (json!(fine(u)), json!(fine(v)));
+            }
+            let m = w.hypot(h) / 2.0;
+            let sz = world.sector as f64;
+            for s in path.windows(2) {
+                let (a, b) = (world.sector_of(s[0][0].min(s[1][0]) - m, s[0][1].min(s[1][1]) - m), world.sector_of(s[0][0].max(s[1][0]) + m, s[0][1].max(s[1][1]) + m));
+                for sy in a.1..=b.1 {
+                    for sx in a.0..=b.0 {
+                        let rect = [sx as f64 * sz - m, sy as f64 * sz - m, (sx + 1) as f64 * sz + m, (sy + 1) as f64 * sz + m];
+                        if clip(s[0], s[1], rect).is_some() {
+                            at.insert((sx, sy));
+                        }
+                    }
+                }
+            }
+        }
         tiles.push(tile);
-        push(world.sector_of(x, y), "t", json!(id));
+        for s in at {
+            push(s, "t", json!(id));
+        }
+    }
+    // Крыши этажей ниже, видные отсюда ([`show_roofs_above`]): тайлом этого этажа. Ниже уровня крыш
+    // они и так запечены в плитки своего этажа.
+    for t in scene["above"].as_array().into_iter().flatten() {
+        let (x, y, w, h, rot) = (num(&t["x"], 0.0), num(&t["y"], 0.0), num(&t["width"], 0.0), num(&t["height"], 0.0), num(&t["rotation"], 0.0));
+        let id = tiles.len();
+        let mut tile = json!({
+            "src": t["texture"]["src"], "x": x - w / 2.0, "y": y - h / 2.0, "w": w, "h": h, "rot": rot,
+            "elevation": num(&t["elevation"], 0.0), "sort": num(&t["sort"], 0.0), "minZ": world.roof_z,
+            "occlusionMode": t["occlusion"]["modes"], "occludedAlpha": num(&t["occlusion"]["alpha"], 0.0),
+            "restrictsLight": t["restrictions"]["light"].as_bool().unwrap_or(false), "restrictsWeather": t["restrictions"]["weather"].as_bool().unwrap_or(false)
+        });
+        if t["flags"].is_object() {
+            tile["flags"] = t["flags"].clone();
+        }
+        tiles.push(tile);
+        for s in world.sectors_under([x, y], [w, h], rot) {
+            push(s, "t", json!(id));
+        }
     }
     let sectors: serde_json::Map<String, Value> = sectors.into_iter().map(|((x, y), v)| (format!("{x}_{y}"), Value::Object(v))).collect();
     json!({
@@ -304,14 +401,16 @@ pub fn manifest(scene: &Value, world: &World, pyramid: &str) -> Value {
 /// Многоэтажная (`scene["levels"]` — уровни Foundry 14 из выгрузки): у каждого уровня свой
 /// манифест в `flags.boundless.manifestUrl`, картинок уровня нет — их даёт пирамида.
 ///
-/// `live` — области (вода, звуки мест, переходы между этажами) и флаги сцены обычной
-/// выгрузки всей карты: Wild Canvas оживляет их и в сцене Boundless.
+/// `live` — области (вода, звуки мест, потолки, переходы между этажами) и флаги сцены обычной
+/// выгрузки всей карты: Wild Canvas оживляет их и в сцене Boundless; оттуда же погода и этажи
+/// (что сквозь этаж видно, решает вся карта: в одном куске пол бывает сплошным, а в другом — нет).
 pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -> Value {
     let mut out = json!({
         "name": format!("{} (Boundless)", scene["name"].as_str().unwrap_or("Картограф")),
         "width": world.side, "height": world.side, "padding": 0,
         "grid": scene["grid"], "tokenVision": true,
         "environment": scene["environment"],
+        "weather": live["weather"].as_str().unwrap_or_default(),
         "backgroundColor": "#000000",
         "flags": {"boundless": {"enabled": true, "manifestUrl": manifests.first()}}
     });
@@ -323,7 +422,7 @@ pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -
     if let Some(regions) = live["regions"].as_array().filter(|r| !r.is_empty()) {
         out["regions"] = json!(regions);
     }
-    let levels = scene["levels"].as_array().filter(|l| l.len() > 1 && l.len() == manifests.len());
+    let levels = [live, scene].into_iter().find_map(|s| s["levels"].as_array().filter(|l| l.len() > 1 && l.len() == manifests.len()));
     if let Some(levels) = levels {
         let docs: Vec<Value> = levels
             .iter()
@@ -332,6 +431,9 @@ pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -
                 let mut doc = json!({"_id": lv["_id"], "name": lv["name"], "elevation": lv["elevation"], "background": {"color": "#000000"}, "flags": {"boundless": {"manifestUrl": url}}});
                 if !lv["visibility"].is_null() {
                     doc["visibility"] = lv["visibility"].clone();
+                }
+                for (k, v) in lv["flags"].as_object().into_iter().flatten() {
+                    doc["flags"][k] = v.clone();
                 }
                 doc
             })
@@ -567,6 +669,35 @@ pub struct Gather {
     lights: Vec<Value>,
     sounds: Vec<Value>,
     tiles: Vec<Value>,
+    /// Крыши этажей ниже, видные с этого ([`show_roofs_above`]).
+    above: Vec<Value>,
+}
+
+/// Крыши, видные с этажей выше, — и этим этажам. Свои дома нижнего этажа Boundless (1.3.3,
+/// `hideRoofsForUpperView`) при взгляде сверху убирает, и под ним открывались комнаты. Решает, как
+/// в обычной выгрузке, видимость уровней (`levels` — уровни сцены) и пол: `hidden(этаж, рамка)` —
+/// крыша почти вся под ним. Зовётся, когда собраны все куски: пол нужен целиком. Возвращает
+/// спрятанные — `(этаж, крыша)`: над низкой частью такого дома нужен её кусок ([`crate::wings`]).
+pub fn show_roofs_above(gather: &mut [Gather], levels: &Value, hidden: impl Fn(usize, [i64; 4]) -> bool) -> Vec<(usize, Value)> {
+    let mut under = Vec::new();
+    for up in 1..gather.len() {
+        let sees = |k: usize| levels[up]["visibility"]["levels"].as_array().is_some_and(|v| v.contains(&levels[k]["_id"]));
+        let mut seen = Vec::new();
+        for (k, g) in gather.iter().enumerate().take(up) {
+            if !sees(k) {
+                continue;
+            }
+            for t in g.tiles.iter().filter(|t| is_roof(t)) {
+                if hidden(up, crate::wings::frame(t)) {
+                    under.push((up, t.clone()));
+                } else {
+                    seen.push(t.clone());
+                }
+            }
+        }
+        gather[up].above = seen;
+    }
+    under
 }
 
 impl Gather {
@@ -606,9 +737,14 @@ impl Gather {
         }
     }
 
+    /// Кусок крыши этажа ниже — этому этажу.
+    pub fn add_above(&mut self, tile: Value) {
+        self.above.push(tile);
+    }
+
     /// Собранное — сценой для [`manifest`].
     pub fn scene(&self) -> Value {
-        json!({"walls": self.walls, "lights": self.lights, "sounds": self.sounds, "tiles": self.tiles})
+        json!({"walls": self.walls, "lights": self.lights, "sounds": self.sounds, "tiles": self.tiles, "above": self.above})
     }
 }
 
@@ -741,6 +877,63 @@ mod tests {
     }
 
     #[test]
+    fn a_cart_is_kept_for_the_whole_track() {
+        // Путь через четыре сектора, вагонетка в начале: повёрнутая, отражённая и простая.
+        let world = World { side: 4000, tile: 500, max_z: 3, sim: 4, sector: 1000, cell_px: 100, chunk_z: 0, roof_z: 3 };
+        let path = json!([[500, 300], [500, 2500], [900, 2900], [3300, 2900]]);
+        let cart = |rot: f64, flip: f64| json!({"x": 500, "y": 300, "width": 100, "height": 160, "rotation": rot, "texture": {"src": "k/cart.webp", "scaleX": flip}, "occlusion": {"modes": []}, "flags": {"burn-living-map": {"rail": {"path": path, "lag": 0}}}});
+        let scene = json!({"tiles": [cart(0.0, 1.0), cart(37.0, 1.0), cart(90.0, -1.0),
+            {"x": 500, "y": 300, "width": 100, "height": 160, "texture": {"src": "k/crate.webp"}, "occlusion": {"modes": []}},
+            {"x": 500, "y": 300, "width": 100, "height": 160, "texture": {"src": "k/cart.webp"}, "occlusion": {"modes": []}, "flags": {"burn-living-map": {"rail": {"path": [[500, 300], [500, 300.4]], "lag": 0}}}}]});
+        let m = manifest(&scene, &world, "k/p");
+        for (i, rot) in [(0usize, 0.0f64), (1, 37.0), (2, 90.0)] {
+            let t = &m["tiles"][i];
+            let n = |k: &str| t[k].as_f64().unwrap();
+            let (w, h, sx) = (n("w"), n("h"), t["scaleX"].as_f64().unwrap_or(1.0));
+            // «Wild Canvas» возвращает середину по якорю.
+            let (u, v) = ((0.5 - n("anchorX")) * w * sx, (0.5 - n("anchorY")) * h);
+            let (sin, cos) = rot.to_radians().sin_cos();
+            let c = [n("x") + u * cos - v * sin, n("y") + u * sin + v * cos];
+            assert!((c[0] - 500.0).abs() < 0.01 && (c[1] - 300.0).abs() < 0.01, "середина прежняя: {c:?}");
+            assert!([n("anchorX"), n("anchorY")].iter().any(|a| !(0.0..=1.0).contains(a)), "якорь — за картинкой");
+            // Круг отсечения Boundless накрывает вагонетку в любой точке пути.
+            let (ax, ay) = (if sx < 0.0 { 1.0 - n("anchorX") } else { n("anchorX") }, n("anchorY"));
+            let radius = w.hypot(h) * ax.max(1.0 - ax).max(ay).max(1.0 - ay);
+            for p in path.as_array().unwrap() {
+                let d = (p[0].as_f64().unwrap() - n("x")).hypot(p[1].as_f64().unwrap() - n("y"));
+                assert!(d + w.hypot(h) / 2.0 <= radius + 0.01, "точка {p} вне круга {radius}");
+            }
+            assert!(radius < 4500.0, "круг — не на полмира: {radius}");
+        }
+        let has = |x: u32, y: u32, i: usize| m["sectors"][format!("{x}_{y}")]["t"].as_array().is_some_and(|l| l.iter().filter(|v| **v == json!(i)).count() == 1);
+        for s in [(0, 0), (0, 1), (0, 2), (1, 2), (2, 2), (3, 2)] {
+            assert!(has(s.0, s.1, 0) && has(s.0, s.1, 1), "сектор {s:?} знает вагонетку");
+        }
+        assert!(!has(2, 0, 0) && !has(1, 0, 0), "сектор в стороне от пути — нет");
+        assert!(has(0, 0, 3) && !has(0, 1, 3), "ящик — только в своём");
+        for i in [3, 4] {
+            assert!(m["tiles"][i].get("anchorX").is_none(), "стоит на месте — якорь обычный");
+            assert_eq!(m["tiles"][i]["x"], 450.0);
+        }
+    }
+
+    #[test]
+    fn what_floors_show_comes_from_the_whole_map() {
+        // В первом куске пол второго этажа сплошной — этажей под ним не видно; на всей карте видны.
+        let level = |id: &str, more: Value| {
+            let mut l = json!({"_id": id, "name": id, "elevation": {"bottom": 0, "top": 9}});
+            l.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            l
+        };
+        let chunk = json!({"name": "Дом", "levels": [level("L0", json!({})), level("L1", json!({}))], "initialLevel": "L1"});
+        let live = json!({"levels": [level("L0", json!({"flags": {"burn-kartograf": {"indoors": true}}})), level("L1", json!({"visibility": {"levels": ["L0"]}}))]});
+        let s = super::scene(&chunk, &World::new(1000, 1000, 100), &["k/a.json".into(), "k/b.json".into()], &live);
+        assert_eq!(s["levels"][1]["visibility"]["levels"], json!(["L0"]));
+        assert_eq!(s["levels"][0]["flags"], json!({"boundless": {"manifestUrl": "k/a.json"}, "burn-kartograf": {"indoors": true}}));
+        assert_eq!(s["initialLevel"], "L1");
+    }
+
+    #[test]
     fn roofs_are_baked_below_the_roof_level_only() {
         // Мир одним куском, 6 уровней по 4 точки: z0..z4 — с крышей, z5 — без.
         let world = World { side: 128, tile: 4, max_z: 5, sim: 1, sector: 128, cell_px: 4, chunk_z: 0, roof_z: 5 };
@@ -826,9 +1019,10 @@ mod tests {
         assert_eq!((l["lights"].as_array().unwrap().len(), u["lights"].as_array().unwrap().len()), (0, 1));
         assert_eq!((l["tiles"].as_array().unwrap().len(), u["tiles"].as_array().unwrap().len()), (1, 0), "тайл лежит на своём этаже, хоть виден и сверху");
         let world = World::new(1000, 1000, 100);
-        let live = json!({"flags": {"burn-living-map": {"ambience": "town-1"}}, "regions": [{"name": "Вода"}]});
+        let live = json!({"flags": {"burn-living-map": {"ambience": "town-1"}}, "regions": [{"name": "Вода"}], "weather": "snow"});
         let s = super::scene(&scene, &world, &["k/a.json".into(), "k/b.json".into()], &live);
         assert_eq!((s["flags"]["burn-living-map"]["ambience"].as_str(), s["regions"][0]["name"].as_str()), (Some("town-1"), Some("Вода")), "живое — в сцене");
+        assert_eq!(s["weather"], "snow", "погода карты — в сцене");
         assert_eq!(s["flags"]["boundless"]["manifestUrl"], "k/a.json");
         assert_eq!(s["levels"][1]["flags"]["boundless"]["manifestUrl"], "k/b.json");
         assert_eq!(s["levels"][1]["visibility"]["levels"], json!(["L0"]), "сверху виден низ");
@@ -836,6 +1030,56 @@ mod tests {
         assert_eq!(s["initialLevel"], "L1");
         let one = super::scene(&json!({"name": "X"}), &world, &["k/a.json".into()], &Value::Null);
         assert!(one.get("levels").is_none() && one["flags"]["boundless"]["manifestUrl"] == "k/a.json");
+    }
+
+    #[test]
+    fn wide_roofs_and_tiles_are_listed_in_every_sector_they_touch() {
+        let world = World { side: 3000, tile: 500, max_z: 3, sim: 3, sector: 1000, cell_px: 100, chunk_z: 0, roof_z: 3 };
+        let scene = json!({"tiles": [
+            {"x": 1500, "y": 500, "width": 1200, "height": 300, "occlusion": {"modes": [2]}, "texture": {"src": "k/roof.webp"}},
+            {"x": 1500, "y": 1500, "width": 1200, "height": 100, "rotation": 90, "occlusion": {"modes": [1]}, "texture": {"src": "k/tree.webp"}},
+            {"x": 2500, "y": 2500, "width": 100, "height": 100, "occlusion": {"modes": [1]}, "texture": {"src": "k/box.webp"}}
+        ]});
+        let m = manifest(&scene, &world, "k/p");
+        let at = |list: &str, i: usize| m["sectors"].as_object().unwrap().iter().filter(|(_, v)| v[list].as_array().is_some_and(|l| l.contains(&json!(i)))).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        assert_eq!(at("o", 0), ["0_0", "1_0", "2_0"], "крыша в три сектора видна у любого края");
+        assert_eq!(at("t", 0), ["1_0", "1_1", "1_2"], "повёрнутый — по своему настоящему размаху");
+        assert_eq!(at("t", 1), ["2_2"], "мелкий — в своём");
+    }
+
+    #[test]
+    fn a_lower_roof_is_seen_from_the_floor_above() {
+        let roof = |x: i64| json!({"x": x, "y": 500, "width": 300, "height": 200, "elevation": 9, "sort": 7, "levels": ["L0"], "occlusion": {"modes": [2]}, "restrictions": {"light": true, "weather": true},
+            "texture": {"src": format!("k/roof_{x}.webp")}, "flags": {"burn-living-map": {"chimneys": [[x, 500, 30]]}}});
+        let scene = json!({"tiles": [
+            roof(300), roof(1700),
+            {"x": 300, "y": 500, "width": 50, "height": 50, "levels": ["L0"], "occlusion": {"modes": [1]}, "texture": {"src": "k/table.webp"}},
+            {"x": 300, "y": 520, "width": 50, "height": 50, "levels": ["L1"], "occlusion": {"modes": [1]}, "texture": {"src": "k/kite.webp"}}
+        ]});
+        let build = |levels: Value| {
+            let mut g = [Gather::default(), Gather::default()];
+            for (k, g) in g.iter_mut().enumerate() {
+                g.add(&scene, [0.0, 0.0], [0.0, 0.0, f64::INFINITY, f64::INFINITY], Some(&format!("L{k}")));
+            }
+            // Пол этажа выше накрыл второй дом.
+            let under = show_roofs_above(&mut g, &levels, |up, r| {
+                assert_eq!((up, r[1], r[2], r[3]), (1, 400, 300, 200), "рамка — от левого верхнего угла");
+                r[0] == 1550
+            });
+            assert!(under.iter().all(|(up, t)| *up == 1 && t["x"] == 1700.0), "спрятанная — на вырезку");
+            let world = World { side: 3000, tile: 500, max_z: 5, sim: 3, sector: 1000, cell_px: 100, chunk_z: 0, roof_z: 4 };
+            g.map(|g| manifest(&g.scene(), &world, "k/p"))
+        };
+        let [low, up] = build(json!([{"_id": "L0"}, {"_id": "L1", "visibility": {"levels": ["L0"]}}]));
+        assert_eq!((low["overlays"].as_object().unwrap().len(), low["tiles"].as_array().unwrap().len()), (2, 1), "внизу — всё, как было");
+        let t = up["tiles"].as_array().unwrap();
+        assert_eq!((t.len(), up["overlays"].as_object().unwrap().len()), (2, 0), "сверху — своя вещь и крыша, что не под полом");
+        assert!(t[0].get("minZ").is_none(), "вещь над чужой крышей — не под ней");
+        assert_eq!((t[1]["src"].as_str(), &t[1]["x"], &t[1]["y"], &t[1]["elevation"], &t[1]["minZ"]), (Some("k/roof_300.webp"), &json!(150.0), &json!(400.0), &json!(9.0), &json!(4)));
+        assert_eq!((&t[1]["restrictsWeather"], &t[1]["flags"]["burn-living-map"]["chimneys"][0][0]), (&json!(true), &json!(300.0)));
+        assert_eq!(up["sectors"]["0_0"]["t"], json!([0, 1]));
+        let [_, shut] = build(json!([{"_id": "L0"}, {"_id": "L1"}]));
+        assert_eq!(shut["tiles"].as_array().unwrap().len(), 1, "сплошной этаж вниз не смотрит");
     }
 
     #[test]

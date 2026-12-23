@@ -366,6 +366,28 @@ pub fn surfaces(map: &Map) -> Option<Value> {
     known.then(|| json!({"w": w, "h": h, "cells": cells.into_iter().collect::<String>()}))
 }
 
+/// Поверхности всех этажей многоэтажной сцены — в `surfaces.levels` по id уровня. Сам
+/// `surfaces` остаётся от открытого этажа: его читает прежний «Wild Canvas».
+pub fn level_surfaces<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>) {
+    let own: serde_json::Map<String, Value> = levels.enumerate().filter_map(|(k, m)| Some((level_id(k), surfaces(m)?))).collect();
+    if !own.is_empty() {
+        scene["flags"][LIVE_MODULE]["surfaces"]["levels"] = Value::Object(own);
+    }
+}
+
+/// Этажи без погоды — флаг уровня `indoors`: над ними пол верхнего (`whole` — накрывает почти всё,
+/// [`Solid::covers`]), и уличного на них нет — ни крыш, ни крон. Погода Foundry одна на сцену и идёт на всех
+/// этажах: в руднике под посёлком валил снег. Гасит её на таком этаже модуль Картографа. Улица под
+/// закрашенным целиком вторым этажом остаётся улицей.
+pub fn mark_indoors<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>, whole: &[bool]) {
+    for (k, map) in levels.enumerate() {
+        let street = !map.roofs.is_empty() || !map.outline_roofs.is_empty() || map.props.iter().any(|p| p.is_canopy());
+        if !street && whole.iter().skip(k + 1).any(|&w| w) && scene["levels"][k].is_object() {
+            scene["levels"][k]["flags"] = json!({OWN_MODULE: {"indoors": true}});
+        }
+    }
+}
+
 /// Контуры живых материалов: по эффекту — все залитые им места, острова — дырами.
 /// Покрытия одного эффекта сливаются в одну маску до обводки: Foundry вычитает
 /// дыры области из всех её фигур, и дыра мха под светлым пятном (тоже болото)
@@ -1084,7 +1106,7 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// Идентификатор документа Foundry: 16 букв и цифр, из номера — чтобы выгрузка
 /// одной карты давала один и тот же файл.
-fn doc_id(kind: char, n: usize) -> String {
+pub fn doc_id(kind: char, n: usize) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut h = (n as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (kind as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     let mut s = String::from("krt");
@@ -1212,6 +1234,23 @@ pub fn rail_ride(map: &Map, p: &map::Prop, px: u32) -> Option<Rail> {
     })
 }
 
+/// Поворот крана и путь вагонетки у предмета из куска карты: `corner` — угол куска на целом этаже
+/// `whole`, место предмета и путь — от угла. Голова поезда и дом под стрелой бывают в соседнем куске.
+pub fn machine(whole: &Map, p: &map::Prop, corner: [f32; 2], px: u32) -> (Option<[f32; 3]>, Option<Rail>) {
+    let pivot = map::slew_by_name(&p.asset);
+    if pivot.is_none() && !map::rides_by_name(&p.asset) {
+        return (None, None);
+    }
+    let mut there = p.clone();
+    there.pos = [p.pos[0] + corner[0], p.pos[1] + corner[1]];
+    let slew = pivot.and_then(|o| slew_arc(whole, &there, o).map(|arc| [o[0], o[1], arc]));
+    let rail = rail_ride(whole, &there, px).map(|mut r| {
+        r.path.iter_mut().for_each(|v| *v = [v[0] - corner[0] * px as f32, v[1] - corner[1] * px as f32]);
+        r
+    });
+    (slew, rail)
+}
+
 /// Крыша, уже лежащая картинкой рядом со сценой: путь и место в пикселях сцены.
 #[derive(Default)]
 pub struct RoofTile {
@@ -1292,6 +1331,23 @@ pub struct RoofTile {
     /// Номер предмета этажа, чей это тайл: зона осмотра предмета называет тайл его модели
     /// (мост осмотра в 3D ищет предмет лучом по ней).
     pub prop: Option<usize>,
+}
+
+impl RoofTile {
+    /// Сдвинуть крышу и всё, что на ней отмечено, на `d` точек: крыша взята с целой карты, а сцена — её куска.
+    pub fn shift(&mut self, d: [i64; 2]) {
+        self.rect[0] += d[0];
+        self.rect[1] += d[1];
+        let f = [d[0] as f32, d[1] as f32];
+        for p in self.scuppers.iter_mut().chain(&mut self.chimneys) {
+            p[0] += f[0];
+            p[1] += f[1];
+        }
+        for p in self.surface.iter_mut().chain(&mut self.outline).flat_map(|r| r.0.iter_mut()) {
+            p[0] += f[0];
+            p[1] += f[1];
+        }
+    }
 }
 
 /// Сколько потоков брать на картинку: у программы — по ядрам (не больше восьми), в
@@ -1409,26 +1465,38 @@ pub fn layer_from_pair(black: &image::RgbImage, white: &image::RgbImage) -> imag
 
 /// Фон верхнего этажа из двух снимков — на чёрной и на белой пустоте: где на этаже
 /// ничего не нарисовано, фон прозрачен, и в Foundry сквозь него виден этаж ниже.
-/// `None` — пустоты нет: фон сплошной, как у первого этажа.
-pub fn floor_from_pair(black: &image::RgbImage, white: &image::RgbImage) -> Option<image::RgbaImage> {
+/// `None` — пустоты нет: фон сплошной, как у первого этажа. Резкая граница двух материалов
+/// (лава в камнях) на снимке полупрозрачна — это стык, а не дыра: без единой пустой точки пол
+/// сплошной, пока прозрачное (порог ядра, 0,75) уже полклетки. Стык — не шире четверти: таков шаг
+/// масок земли. Раньше сквозь него просвечивал этаж ниже. `px` — точек на клетку.
+pub fn floor_from_pair(black: &image::RgbImage, white: &image::RgbImage, px: u32) -> Option<image::RgbaImage> {
+    let width = black.width() as usize;
     let mut out = image::RgbaImage::new(black.width(), black.height());
-    let mut holes = false;
-    for ((o, b), w) in out.pixels_mut().zip(black.pixels()).zip(white.pixels()) {
+    let mut empty = 0u64;
+    // Сторона самого большого прозрачного квадрата с углом в точке: ряд над ней и ряд до неё.
+    let (mut above, mut row, mut widest) = (vec![0u32; width + 1], vec![0u32; width + 1], 0);
+    for (i, ((o, b), w)) in out.pixels_mut().zip(black.pixels()).zip(white.pixels()).enumerate() {
+        let x = i % width + 1;
+        if x == 1 {
+            std::mem::swap(&mut above, &mut row);
+        }
         let d = (0..3).map(|k| w[k] as i32 - b[k] as i32).sum::<i32>() as f32 / 3.0;
         let a = (255.0 - d).clamp(0.0, 255.0);
+        row[x] = if a < 191.0 { 1 + above[x].min(above[x - 1]).min(row[x - 1]) } else { 0 };
+        widest = widest.max(row[x]);
         // Почти непрозрачное — шум округления снимка: пол сплошной, цвет как есть.
         if a >= 250.0 {
             *o = image::Rgba([b[0], b[1], b[2], 255]);
             continue;
         }
-        holes = true;
         if a < 2.5 {
+            empty += 1;
             continue;
         }
         let c = |k: usize| (b[k] as f32 * 255.0 / a).round().clamp(0.0, 255.0) as u8;
         *o = image::Rgba([c(0), c(1), c(2), a.round() as u8]);
     }
-    holes.then_some(out)
+    (empty > 0 || widest >= (px / 2).max(1)).then_some(out)
 }
 
 /// Слой на сплошном цвете: картинка этажа для Universal VTT, где прозрачности нет.
@@ -1469,19 +1537,50 @@ pub fn layer_bytes(img: &image::RgbaImage, quality: f32) -> (Vec<u8>, &'static s
 /// Где у этажа сплошной пол: сетка по фону с прозрачностью, шаг — в точках сцены.
 /// Порог тот же, что у ядра (`alphaThreshold` 0,75).
 pub struct Solid {
-    step: u32,
-    w: u32,
-    h: u32,
-    cells: Vec<bool>,
+    pub(crate) step: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    /// Картинка в точках.
+    pub(crate) size: [u32; 2],
+    pub(crate) cells: Vec<bool>,
 }
 
 impl Solid {
     pub fn of(img: &image::RgbaImage) -> Self {
-        let step = 8;
-        let (w, h) = (img.width().div_ceil(step), img.height().div_ceil(step));
-        let at = |x: u32, y: u32| img.get_pixel((x * step + step / 2).min(img.width() - 1), (y * step + step / 2).min(img.height() - 1))[3] >= 191;
-        let cells = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
-        Self { step, w, h, cells }
+        let mut s = Self::empty(img.width(), img.height(), 8);
+        s.put(Some(img), [0, 0, img.width(), img.height()]);
+        s
+    }
+
+    /// Пустая сетка под картинку `w`×`h` точек: у большого мира она собирается из кусков ([`Self::put`]).
+    pub fn empty(w: u32, h: u32, step: u32) -> Self {
+        let (cw, ch) = (w.div_ceil(step), h.div_ceil(step));
+        Self { step, w: cw, h: ch, size: [w, h], cells: vec![false; cw as usize * ch as usize] }
+    }
+
+    /// Накрывает ли пол почти всё: колодец или спуск в земле посёлка рудник улицей не делает.
+    pub fn covers(&self) -> bool {
+        self.cells.iter().filter(|&&c| c).count() * 100 >= self.cells.len() * 98
+    }
+
+    /// Пол куска `[x0, y0, x1, y1)` (точки всей картинки); `None` — в нём пустоты нет.
+    pub fn put(&mut self, img: Option<&image::RgbaImage>, [x0, y0, x1, y1]: [u32; 4]) {
+        let at = |i: u32, side: u32| (i * self.step + self.step / 2).min(side - 1);
+        for y in y0 / self.step..self.h {
+            let py = at(y, self.size[1]);
+            if py < y0 || py >= y1 {
+                continue;
+            }
+            for x in x0 / self.step..self.w {
+                let px = at(x, self.size[0]);
+                if px >= x1 {
+                    break;
+                }
+                if px >= x0 {
+                    self.cells[y as usize * self.w as usize + x as usize] = img.is_none_or(|i| i.get_pixel_checked(px - x0, py - y0).is_some_and(|p| p[3] >= 191));
+                }
+            }
+        }
     }
 
     /// Контуры сплошного пола в точках сцены, дыра — `true`. Мелочь — щели решётки
@@ -1915,7 +2014,8 @@ pub fn foundry_layered(map: &Map, name: &str, levels: &[SceneLevel], layers: &[L
             // показывает тайлы только просматриваемого уровня. Он весь ниже их пола —
             // что под полом, то им и закрыто. Крыша, что больше чем наполовину под
             // полом этажа выше, — «крыша» первого этажа под вторым, нужная лишь при
-            // взгляде снизу: сверху её нет, иначе из-под пола торчал бы её свес.
+            // взгляде снизу: сверху её нет, иначе из-под пола торчал бы её свес. Низкой части
+            // такого дома её кусок крыши даёт [`crate::wings`].
             if multi {
                 let hidden = |up: usize| r.shelter && solid(up).is_some_and(|s| s.share(r.rect) > 0.5);
                 let on: Vec<String> = std::iter::once(k).chain((k + 1..levels.len()).filter(|&up| sees[up].contains(&k) && !hidden(up))).map(level_id).collect();
@@ -2049,7 +2149,10 @@ pub fn foundry_layered(map: &Map, name: &str, levels: &[SceneLevel], layers: &[L
         for (level, high, name, occlusion) in [(k - 1, level_span(k - 1, true).1, format!("Потолок: {}", levels[k].name), true), (k, level_span(k, true).0, format!("Пол: {}", levels[k].name), false)] {
             regions.push(json!({
                 "_id": doc_id('r', regions.len()), "name": name, "color": "#7a6a5a", "shapes": polygons(&rings),
-                "elevation": {"bottom": high, "top": high}, "levels": [level_id(level)], "behaviors": [surface_behavior(regions.len(), occlusion)]
+                "elevation": {"bottom": high, "top": high}, "levels": [level_id(level)], "behaviors": [surface_behavior(regions.len(), occlusion)],
+                // Контур — по полу всей карты. До 2026-12 в мире Boundless потолок комнаты накрывал всю карту,
+                // и «Wild Canvas» верит там только областям с этой пометкой.
+                "flags": {OWN_MODULE: {"exact": true}}
             }));
         }
     }
@@ -2935,6 +3038,81 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_gathered_from_chunks_is_the_floor_of_the_whole_picture() {
+        // Комната 300×260 в углу картинки 1001×703 — через шов кусков на 336 и 400.
+        let inside = |x: u32, y: u32| (250..550).contains(&x) && (200..460).contains(&y);
+        let img = image::RgbaImage::from_fn(1001, 703, |x, y| image::Rgba([9, 9, 9, if inside(x, y) { 255 } else { 0 }]));
+        let whole = Solid::of(&img);
+        for step in [8, 14] {
+            let mut parts = Solid::empty(1001, 703, step);
+            for [x0, y0, x1, y1] in [[0, 0, 336, 400], [336, 0, 1001, 400], [0, 400, 336, 703], [336, 400, 1001, 703]] {
+                parts.put(Some(&image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image()), [x0, y0, x1, y1]);
+            }
+            if step == 8 {
+                assert_eq!(parts.cells, whole.cells, "по кускам — та же сетка");
+                assert_eq!(parts.loops(100), whole.loops(100));
+            }
+            let l = parts.loops(100);
+            assert_eq!(l.len(), 1, "одна комната — один контур");
+            for v in &l[0].0 {
+                assert!(v[0] > 225.0 && v[0] < 575.0 && v[1] > 175.0 && v[1] < 485.0, "контур — по комнате: {v:?}");
+            }
+        }
+        let mut solid = Solid::empty(1001, 703, 8);
+        assert!(!solid.covers());
+        solid.put(None, [0, 0, 1001, 703]);
+        assert!(solid.cells.iter().all(|&c| c), "без пустоты — пол везде");
+        assert!(solid.covers() && !whole.covers(), "комната посреди пустоты — не крышка");
+        solid.put(Some(&image::RgbaImage::new(100, 60)), [400, 300, 500, 360]);
+        assert!(!solid.cells.iter().all(|&c| c) && solid.covers(), "с колодцем — всё ещё крышка");
+    }
+
+    #[test]
+    fn a_seam_of_two_materials_is_not_a_hole() {
+        // Полоса в точку вполсилы через весь этаж: стык лавы и камня. С пустой точкой рядом — уже дыра.
+        let shot = |void: u8, hole: bool, wide: u32| {
+            image::RgbImage::from_fn(200, 100, |x, y| if hole && (x, y) == (9, 9) { image::Rgb([void; 3]) } else if x < wide { image::Rgb([40 + void / 2; 3]) } else { image::Rgb([80; 3]) })
+        };
+        let floor = |hole: bool, wide: u32| floor_from_pair(&shot(0, hole, wide), &shot(255, hole, wide), 100);
+        assert!(floor(false, 1).is_none(), "стык — пол сплошной");
+        assert!(floor(false, 26).is_none(), "и во всю четверть клетки — таков шаг масок земли");
+        // Колодец 2×2 клетки целиком под тенью 10 %: пустых точек нет, но это дыра, как ни мала она на этаже.
+        let well = |void: f32| image::RgbImage::from_fn(4000, 1000, |x, y| if (300..500).contains(&x) && (300..500).contains(&y) { image::Rgb([(void * 0.9) as u8; 3]) } else { image::Rgb([80; 3]) });
+        let open = floor_from_pair(&well(0.0), &well(255.0), 100).expect("колодец в тени — дыра");
+        assert!(open.get_pixel(400, 400)[3] < 30 && open.get_pixel(200, 400)[3] == 255);
+        let open = floor(true, 1).expect("пустая точка — дыра");
+        assert_eq!((open.get_pixel(9, 9)[3], open.get_pixel(0, 0)[3], open.get_pixel(50, 50)[3]), (0, 128, 255));
+        assert!(floor(false, 60).is_some(), "полупрозрачная треть этажа — не стык");
+    }
+
+    #[test]
+    fn a_cellar_has_no_weather_and_a_street_has() {
+        let mut street = Map::new(8, 6);
+        street.props.push(inspect_prop("pack:fa|Tree_Tops/Tree_Green_A.webp", [2.0, 2.0], Default::default()));
+        street.props[0].canopy = Some(true);
+        assert!(street.props[0].is_canopy());
+        let (cellar, upper) = (Map::new(8, 6), Map::new(8, 6));
+        let marks = |maps: [&Map; 3], whole: [bool; 3]| {
+            let mut s = json!({"levels": [{}, {}, {}]});
+            mark_indoors(&mut s, maps.into_iter(), &whole);
+            [0, 1, 2].map(|k: usize| s["levels"][k]["flags"][OWN_MODULE]["indoors"] == true)
+        };
+        assert_eq!(marks([&cellar, &street, &upper], [true, true, false]), [true, false, false], "погреб под улицей");
+        assert_eq!(marks([&cellar, &cellar, &street], [true, false, true]), [true, true, false], "под сплошным полом — оба нижних");
+        assert_eq!(marks([&cellar, &street, &upper], [true, false, false]), [false, false, false], "над погребом пустота — дождь туда попадает");
+        assert_eq!(marks([&street, &upper, &upper], [true, true, true]), [false, true, false], "улица под закрашенным этажом — улица");
+    }
+
+    #[test]
+    fn a_roof_moves_with_everything_marked_on_it() {
+        let ring = || vec![(vec![[500.0, 600.0], [700.0, 600.0], [700.0, 800.0]], false)];
+        let mut r = RoofTile { rect: [490, 590, 220, 220], scuppers: vec![[510.0, 610.0, 90.0]], chimneys: vec![[600.0, 700.0, 100.0]], surface: ring(), outline: ring(), ..Default::default() };
+        r.shift([-400, -500]);
+        assert_eq!((r.rect, r.scuppers[0], r.chimneys[0]), ([90, 90, 220, 220], [110.0, 110.0, 90.0], [200.0, 200.0, 100.0]));
+        assert_eq!((r.surface[0].0[0], r.outline[0].0[2]), ([100.0, 100.0], [300.0, 300.0]));
+    }
+
+    #[test]
     fn walls_go_above_furniture_and_tokens_and_bushes_stay_on_the_ground() {
         // Один этаж: низ 0, верх 20 (уровень Foundry по умолчанию). Предмет — на полу
         // под токенами, куст — на земле, крыша — на верхе этажа; стены — не тайлом, а
@@ -3099,7 +3277,7 @@ mod tests {
         }
         black.put_pixel(1, 0, image::Rgb([60, 45, 30]));
         white.put_pixel(1, 0, image::Rgb([188, 173, 158]));
-        let bg = floor_from_pair(&black, &white).expect("пустота есть");
+        let bg = floor_from_pair(&black, &white, 100).expect("пустота есть");
         assert_eq!(bg.get_pixel(0, 0).0, [120, 90, 60, 255]);
         let edge = bg.get_pixel(1, 0).0;
         assert!((edge[3] as i32 - 127).abs() <= 1 && (edge[0] as i32 - 120).abs() <= 2, "{edge:?}");
@@ -3109,7 +3287,7 @@ mod tests {
         noisy.put_pixel(2, 0, image::Rgb([40, 40, 40]));
         let mut same = noisy.clone();
         same.put_pixel(0, 0, image::Rgb([122, 92, 62]));
-        assert!(floor_from_pair(&noisy, &same).is_none());
+        assert!(floor_from_pair(&noisy, &same, 100).is_none());
         // Для Universal VTT в пустоте — картинка этажа ниже; у самого нижнего — прежняя серая.
         let flat = over_color(&bg, [38, 38, 38]);
         assert_eq!((flat.get_pixel(0, 0).0, flat.get_pixel(2, 0).0), ([120, 90, 60], [38, 38, 38]));
@@ -3376,6 +3554,12 @@ mod tests {
         let flags = scene_flags(&m);
         assert_eq!(flags[LIVE_MODULE]["surfaces"]["cells"], "orrrorrw");
         assert_eq!(flags[OWN_MODULE]["origin"], json!([0, 0]));
+        // Два этажа: у каждого своя сетка, пустой этаж — без неё.
+        let mut scene = json!({"flags": flags});
+        level_surfaces(&mut scene, [&m, &Map::new(4, 2)].into_iter());
+        let s = &scene["flags"][LIVE_MODULE]["surfaces"];
+        assert_eq!((s["cells"].as_str(), s["levels"][level_id(0)]["cells"].as_str()), (Some("orrrorrw"), Some("orrrorrw")));
+        assert!(s["levels"].get(level_id(1)).is_none());
         let mut grown = m.clone();
         grown.grow(3, 18, 0, 0);
         assert_eq!(scene_flags(&grown)[OWN_MODULE]["origin"], json!([3, 18]));
@@ -3692,6 +3876,36 @@ mod tests {
         // Путь сдвигается вместе с картой.
         m.grow(2, 1, 0, 0);
         assert_eq!(m.rails[0][0], [7.0, 2.0]);
+    }
+
+    #[test]
+    fn a_train_and_a_crane_do_not_notice_the_seam_of_chunks() {
+        // Большая карта снимается кусками по 80 клеток, шов — посреди сцепки и под стрелой.
+        let thing = |key: &str, pos: [f32; 2], size: [f32; 2]| map::Prop { pos, size, rot: 0.0, ..inspect_prop(key, pos, Default::default()) };
+        let mut m = Map::new(160, 40);
+        m.rails = vec![vec![[70.0, 10.0], [120.0, 10.0]]];
+        m.props = [76.0, 78.5, 82.0, 84.5].map(|x| thing("x/MineCart_Metal_Gray_B1_1x2.webp", [x, 10.0], [1.0, 2.0])).to_vec();
+        let crane = thing("x/Crane_Steam_Gnome_Brass_A_4x9.webp", [77.0, 30.0], [4.0, 9.0]);
+        let pivot = map::slew_by_name(&crane.asset).expect("кран поворачивается");
+        m.props.push(crane);
+        // Дом справа от стрелы стоит уже за швом: по часовой не повернуть.
+        m.roofs.push(map::Roof::new([80.2, 24.0], [88.0, 34.0], map::RoofShape::Hip, "grey".into()));
+        let whole: Vec<_> = m.props.iter().map(|q| machine(&m, q, [0.0; 2], 100)).collect();
+        assert!(whole[4].0.is_some_and(|[x, y, arc]| [x, y] == pivot && arc < 0.0), "{:?}", whole[4].0);
+        let mut met = Vec::new();
+        for x0 in [0u32, 80] {
+            let chunk = m.crop_all(x0, 0, 80, 40);
+            for q in &chunk.props {
+                let (slew, rail) = machine(&m, q, [x0 as f32, 0.0], 100);
+                let one = m.props.iter().position(|w| w.asset == q.asset && (w.pos[0] - x0 as f32 - q.pos[0]).abs() < 1e-3).unwrap();
+                assert_eq!(slew, whole[one].0);
+                if let Some(r) = rail {
+                    assert_eq!(r.path, vec![[(70.0 - x0 as f32) * 100.0, 1000.0], [(120.0 - x0 as f32) * 100.0, 1000.0]], "путь — от угла куска");
+                    met.push(r.lag.round());
+                }
+            }
+        }
+        assert_eq!(met, [850.0, 600.0, 250.0, 0.0], "отставание — от головы всего поезда");
     }
 
     #[test]

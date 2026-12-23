@@ -118,6 +118,7 @@ impl App {
             walls: m.walls.iter().map(|w| check::Line { points: w.points.iter().map(|&q| raw(q)).collect(), closed: w.closed }).collect(),
             room_walls,
             rails,
+            tracks: m.rails.iter().map(|t| t.iter().map(|&q| raw(q)).collect()).collect(),
         };
         (inp, keys)
     }

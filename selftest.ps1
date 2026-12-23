@@ -12,6 +12,11 @@ Push-Location $root
 try {
     cargo test --quiet
     if ($LASTEXITCODE -ne 0) { exit 1 }
+    # Обновление сцены модулем Foundry; без Node.js — пропустить.
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+        node tools/module_test.mjs
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+    } else { Write-Output "нет Node.js — проверка модуля Foundry пропущена" }
     if ($Release) { cargo build --release } else { cargo build }
     if ($LASTEXITCODE -ne 0) { exit 1 }
 } finally { Pop-Location }

@@ -55,6 +55,7 @@ mod update;
 mod update;
 mod view;
 mod windows3d;
+mod wings;
 #[cfg(not(target_arch = "wasm32"))]
 mod wow;
 

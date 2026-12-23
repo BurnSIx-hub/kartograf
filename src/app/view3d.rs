@@ -1587,7 +1587,7 @@ impl App {
         for (k, img) in e.done.iter().enumerate() {
             let map = self.export_level(e, k);
             layouts.push(export::layout(map, &map.room_edges()));
-            let holes = e.whites.get(k).and_then(|w| w.as_ref()).and_then(|white| export::floor_from_pair(img, white));
+            let holes = e.whites.get(k).and_then(|w| w.as_ref()).and_then(|white| export::floor_from_pair(img, white, e.px));
             covers.push((k > 0).then(|| super::exporting::covers_of(holes.as_ref(), size)));
             let alpha = holes.is_some();
             let rgba = holes.unwrap_or_else(|| image::DynamicImage::ImageRgb8(img.clone()).to_rgba8());
@@ -1605,7 +1605,7 @@ impl App {
         // Крыши — с картинками, как у тайлов крыш в выгрузке, на верху стен своего этажа.
         for (k, st) in storeys.iter_mut().enumerate() {
             let map = self.export_level(e, k);
-            let Ok(mut roof_pics) = self.roof_pictures(map, e.px, None) else { continue };
+            let Ok(mut roof_pics) = self.roof_pictures(map, e.px, None, None) else { continue };
             let rects = map.roofs.len();
             // Свес — как у стен под крышей ([`scene3d::Cap`]), скат — через наружный край стен.
             let ground = st.ground.clone();

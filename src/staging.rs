@@ -1298,6 +1298,7 @@ fn view(m: &Map, room_walls: impl Iterator<Item = ([f64; 2], [f64; 2])>, there: 
         walls: m.walls.iter().map(|w| check::Line { points: w.points.iter().map(|&q| pt(q)).collect(), closed: w.closed }).collect(),
         room_walls: room_walls.map(|(a, b)| (edge(a), edge(b))).collect(),
         rails: Vec::new(),
+        tracks: Vec::new(),
     }
 }
 
