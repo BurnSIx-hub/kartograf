@@ -829,9 +829,9 @@ fn is_variant_word(w: &str) -> bool {
 /// Размер картинки ассета `key` в клетках по её точкам `px`. Картинка вдвое крупнее обычной
 /// (512 точек на клетку, как объединённые) узнаётся по размеру в имени: `…_2.5x1.25`.
 pub fn picture_size(key: &str, px: [u32; 2]) -> [f32; 2] {
+    // Обе стороны: своя картинка 512×384 с «1x1» в имени — просто две клетки шириной.
     if let Some(s) = size_from_name(&label(key))
-        && s[0] > 0.0
-        && (px[0] as f32 / s[0] - 2.0 * PX_PER_CELL).abs() < 3.0
+        && s.iter().zip(px).all(|(s, px)| *s > 0.0 && (px as f32 / s - 2.0 * PX_PER_CELL).abs() < 3.0)
     {
         return s;
     }
@@ -842,7 +842,24 @@ pub fn picture_size(key: &str, px: [u32; 2]) -> [f32; 2] {
 /// Имени одному верить нельзя: FA обрезает мелочь по рисунку (цветок 64×64 при «1x1»),
 /// и поставленное до загрузки растягивалось на всю клетку.
 pub fn size_on_disk(sources: &Sources, key: &str) -> [f32; 2] {
-    dimensions(sources, key).map(|px| picture_size(key, px)).or_else(|| size_from_name(&label(key))).unwrap_or([1.0, 1.0])
+    size_in_file(sources, key).unwrap_or_else(|| size_from_name(&label(key)).unwrap_or([1.0, 1.0]))
+}
+
+/// Размер в клетках по заголовку файла; `None` — файл сейчас не читается. Свежую картинку
+/// своей папки первые мгновения держит антивирус или тот, кто её пишет: размер по имени —
+/// только догадка на этот раз, запоминать её нельзя.
+pub fn size_in_file(sources: &Sources, key: &str) -> Option<[f32; 2]> {
+    dimensions(sources, key).map(|px| picture_size(key, px))
+}
+
+/// Размер из `known`, а нет — с диска. Запоминается только прочитанное из файла.
+pub fn remembered_size(known: &mut HashMap<String, [f32; 2]>, sources: &Sources, key: &str) -> [f32; 2] {
+    if let Some(size) = known.get(key) {
+        return *size;
+    }
+    let Some(size) = size_in_file(sources, key) else { return size_on_disk(sources, key) };
+    known.insert(key.to_owned(), size);
+    size
 }
 
 /// Размер в клетках по имени ассета FA: `Oak_Tree_A_3x3.webp` → 3×3.
@@ -1953,6 +1970,27 @@ mod tests {
     }
 
     #[test]
+    fn double_density_is_told_by_both_sides() {
+        assert_eq!(super::picture_size("D:/a/Стол_2.5x1.25.webp", [1280, 640]), [2.5, 1.25]);
+        assert_eq!(super::picture_size("D:/a/Carpet_A_1x1.webp", [512, 384]), [2.0, 1.5]);
+    }
+
+    #[test]
+    fn guess_by_name_is_forgotten_once_the_file_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("kartograf-size-later-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, file, mut known) = (super::Sources::default(), dir.join("Carpet_A_1x1.png"), std::collections::HashMap::new());
+        let key = file.to_string_lossy().into_owned();
+        // Картинку ещё пишут: пока верим имени.
+        assert_eq!(super::remembered_size(&mut known, &src, &key), [1.0, 1.0]);
+        image::RgbaImage::new(512, 1024).save(&file).unwrap();
+        assert_eq!(super::remembered_size(&mut known, &src, &key), [2.0, 4.0]);
+        // А прочитанное помнится и без файла.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(super::remembered_size(&mut known, &src, &key), [2.0, 4.0]);
+    }
+
+    #[test]
     fn own_folder_replaces_builtin_and_set_pictures_only_inside_itself() {
         let dir = std::env::temp_dir().join(format!("kartograf-own-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("builtin")).unwrap();
@@ -2159,6 +2197,38 @@ mod tests {
         lib.set_folder(&dir.join("пусто"));
         assert_eq!(lib.sorted(true, false).keys("chair").len(), 1, "от прежней папки остались ассеты");
         assert_eq!(one.keys("chair").len(), 1, "разбор, взятый постройкой, меняться под ней не должен");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Картинку перерисовали под тем же именем: после перечитывания папки видна новая.
+    #[test]
+    fn redrawn_picture_is_read_again_after_the_folder_is_reread() {
+        let dir = std::env::temp_dir().join(format!("kartograf-redrawn-{}", std::process::id()));
+        for d in ["мои", "чужие"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            image::RgbaImage::new(8, 8).save(dir.join(d).join("Rug_A_1x1.png")).unwrap();
+        }
+        let ctx = eframe::egui::Context::default();
+        let mut textures = super::Textures::new(&ctx);
+        let key = |d: &str| dir.join(d).join("Rug_A_1x1.png").to_string_lossy().into_owned();
+        let size = |t: &mut super::Textures, k: &str| {
+            for _ in 0..1000 {
+                t.poll(&ctx);
+                if let Some((_, px)) = t.get(k, false) {
+                    return px;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("картинка не пришла: {k}");
+        };
+        assert_eq!((size(&mut textures, &key("мои")), size(&mut textures, &key("чужие"))), ([8, 8], [8, 8]));
+        for d in ["мои", "чужие"] {
+            image::RgbaImage::new(16, 8).save(dir.join(d).join("Rug_A_1x1.png")).unwrap();
+        }
+        assert_eq!(size(&mut textures, &key("мои")), [8, 8]);
+        textures.forget_dir(&dir.join("мои"));
+        assert_eq!(size(&mut textures, &key("мои")), [16, 8], "осталась прежняя картинка");
+        assert_eq!(size(&mut textures, &key("чужие")), [8, 8], "забыта картинка чужой папки");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

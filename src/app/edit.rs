@@ -200,12 +200,7 @@ impl App {
         if self.early_sizes.0 != stamp {
             self.early_sizes = (stamp, Default::default());
         }
-        if let Some(size) = self.early_sizes.1.get(key) {
-            return *size;
-        }
-        let size = library::size_on_disk(&self.textures.sources, key);
-        self.early_sizes.1.insert(key.to_owned(), size);
-        size
+        library::remembered_size(&mut self.early_sizes.1, &self.textures.sources, key)
     }
 
     /// Точка объекта с привязкой к сетке или без: `alt` меняет настройку на время.

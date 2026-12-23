@@ -546,7 +546,7 @@ fn roofs_and_flight(c: &mut Ctx) {
         if o.layer >= 900 && !c.has(k, FLYING) && !c.has(k, &["Crane_"]) {
             c.say(Kind::Roof, format!("{} над крышами, а это не летающее", c.label(k)), at, me.clone());
         }
-        if c.has(k, FLYING) && !c.has(k, &["Bird_House", "Birdcage", "Statue_"]) && o.layer < 900 {
+        if c.has(k, FLYING) && !c.has(k, &["Bird_House", "Birdcage", "Birdbath", "Statue_"]) && o.layer < 900 {
             c.say(Kind::Roof, format!("{} летающее, а слой {}", c.label(k), o.layer), at, me.clone());
         }
         if o.layer >= 900 && corners(o, 0.8).iter().any(|&q| c.roof_at(q, 0.0)) {

@@ -264,7 +264,7 @@ impl App {
             "wow_location" => self.tool_wow_location(a),
             "reload_assets" => {
                 if let Some(dir) = self.settings.textures_dir.clone() {
-                    self.library.set_folder(&dir);
+                    self.reread_folder(&dir);
                 }
                 let count = |k: Kind| self.library.assets.iter().filter(|x| x.kind == k).count();
                 Ok(json!({"folder": self.settings.textures_dir, "live": crate::map::live_names(), "objects": count(Kind::Object), "floors": count(Kind::Floor), "walls": count(Kind::Wall), "doors": count(Kind::Door), "library_loading": self.library.loading()}))

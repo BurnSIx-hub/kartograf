@@ -1694,6 +1694,17 @@ pub fn stamp_layer(dst: &mut image::RgbImage, src: &image::RgbaImage, at: [u32; 
     }
 }
 
+/// Картинка предмета для плоской карты Universal VTT, где тайлов нет: отражённый
+/// предмет отражён в ней самой, тень (если она есть) подложена. Второе — во сколько
+/// раз картинка с тенью больше предмета.
+pub fn flat_item(prop: &map::Prop, raw: image::RgbaImage, shadows: Option<&map::Shadows>) -> (image::RgbaImage, [f32; 2]) {
+    let raw = if prop.flip { image::imageops::flip_horizontal(&raw) } else { raw };
+    match shadows {
+        Some(sh) => with_shadow(&raw, [prop.size[0] * prop.scale, prop.size[1] * prop.scale], prop.rot, sh),
+        None => (raw, [1.0, 1.0]),
+    }
+}
+
 /// Предмет вместе со своей тенью — одной картинкой для тайла: Мастер сдвинет или
 /// уберёт тайл в Foundry — тень уйдёт с ним, а не останется пятном на полу.
 /// `cells` — размер предмета в клетках, `rot` — его поворот: тень в картинке
@@ -3324,6 +3335,28 @@ mod tests {
         assert_eq!(floor.get_pixel(1, 0).0, [200, 200, 200]);
         assert_eq!(floor.get_pixel(2, 0).0, [120, 90, 60]);
         assert!((floor.get_pixel(3, 0).0[0] as i32 - 100).abs() <= 2);
+    }
+
+    #[test]
+    fn a_flipped_item_is_flipped_on_the_flat_map() {
+        // Левая половина картинки красная, правая прозрачная.
+        let mut raw = image::RgbaImage::new(4, 4);
+        (0..4).for_each(|y| (0..2).for_each(|x| raw.put_pixel(x, y, image::Rgba([200, 0, 0, 255]))));
+        let mut prop: crate::map::Prop = serde_json::from_value(json!({"asset": "x", "pos": [1.0, 1.0], "size": [1.0, 1.0], "rot": 0.0, "scale": 1.0})).unwrap();
+        let side = |prop: &crate::map::Prop| {
+            let (pic, grow) = flat_item(prop, raw.clone(), None);
+            assert_eq!(grow, [1.0, 1.0]);
+            (pic.get_pixel(0, 0).0[3] > 0, pic.get_pixel(3, 0).0[3] > 0)
+        };
+        assert_eq!(side(&prop), (true, false));
+        prop.flip = true;
+        assert_eq!(side(&prop), (false, true));
+        // С тенью — тоже: предмет в ней правой половиной.
+        let sh = crate::map::Shadows { on: true, ..Map::new(2, 2).shadows };
+        let (pic, _) = flat_item(&prop, raw.clone(), Some(&sh));
+        let red = |x: u32| pic.get_pixel(x, pic.height() / 2).0[0] > 150;
+        let xs: Vec<u32> = (0..pic.width()).filter(|&x| red(x)).collect();
+        assert!(!xs.is_empty() && xs.iter().all(|&x| x >= pic.width() / 2), "{xs:?} из {}", pic.width());
     }
 
     #[test]

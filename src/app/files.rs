@@ -123,8 +123,17 @@ impl App {
         let _ = crate::plat::fs::write(&self.data_dir.join("settings.json"), &serde_json::to_vec_pretty(&self.settings).unwrap_or_default());
     }
 
+    /// Перечитать свою папку ассетов. Картинку могли перерисовать под тем же именем:
+    /// прежние точки, размеры и покрытия крыш из этой папки забыть.
+    pub(super) fn reread_folder(&mut self, dir: &std::path::Path) {
+        self.library.set_folder(dir);
+        self.textures.forget_dir(dir);
+        self.early_sizes.1.clear();
+        self.cover_cache.clear();
+    }
+
     pub fn set_textures_dir(&mut self, dir: PathBuf) {
-        self.library.set_folder(&dir);
+        self.reread_folder(&dir);
         self.settings.textures_dir = Some(dir);
         self.save_settings();
     }

@@ -1096,7 +1096,10 @@ impl App {
                 // Тень предмета в фоне больше не лежит — впечатывается вместе с ним.
                 let shade = |prop: &Prop| map.shadows.on && prop.carries_shadow();
                 let size_of = |prop: &Prop| [prop.size[0] * prop.scale, prop.size[1] * prop.scale];
-                let slot_of = |prop: &Prop| if shade(prop) { format!("{}#тень{k}|{:.0}|{:.3}", prop.asset, prop.rot.rem_euclid(360.0), prop.scale) } else { prop.asset.clone() };
+                let slot_of = |prop: &Prop| {
+                    let look = if prop.flip { format!("{}#fx", prop.asset) } else { prop.asset.clone() };
+                    if shade(prop) { format!("{look}#тень{k}|{:.0}|{:.3}", prop.rot.rem_euclid(360.0), prop.scale) } else { look }
+                };
                 // Партиями: картинки партии (тень — размытием) считают потоки, потом потоки же
                 // впечатывают их полосами картинки, по порядку слоёв. У города тысячи предметов
                 // со своим поворотом: помнить картинку каждого — гигабайты.
@@ -1122,7 +1125,7 @@ impl App {
                     }
                     let pics = export::par_map(&reps, |prop: &&Prop| {
                         let raw = library::load_rgba(sources, &prop.asset)?;
-                        Some(if shade(prop) { export::with_shadow(&raw, size_of(prop), prop.rot, &map.shadows) } else { (raw, [1.0, 1.0]) })
+                        Some(export::flat_item(prop, raw, shade(prop).then_some(&map.shadows)))
                     });
                     let batch = &items[i..j];
                     let w = flat.width();
