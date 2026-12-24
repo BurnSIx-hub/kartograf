@@ -38,6 +38,7 @@ impl App {
         }
         self.checkpoint();
         self.sel = None;
+        let owned = self.map.owns_scene();
         if size != [self.map.width, self.map.height] {
             let mut fresh = Map::new(size[0], size[1]);
             fresh.materials = self.map.materials.clone();
@@ -76,6 +77,8 @@ impl App {
                 };
                 self.map.ambience = plan.kind.ambience(&plan.options).to_owned();
                 self.map.indoor = plan.kind.indoor().to_owned();
+                self.map.sky = Some(plan.kind.sky());
+                self.agree_floors(owned);
                 // Руины и покои ярла, которым не хватило места, не построены вовсе.
                 let lead = if matches!(plan.kind, generate::Kind::Ruins | generate::Kind::Jarl) && r.count == 0 { "Не построено" } else { "Построено, но" };
                 self.notice = (!r.warnings.is_empty()).then(|| format!("{lead}: {}", r.warnings.join("; ")));

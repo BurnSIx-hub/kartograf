@@ -50,6 +50,7 @@ impl App {
             // Правка была на другом этаже — сначала туда.
             self.switch_level(level);
             self.redo.push((level, std::mem::replace(&mut self.map, prev)));
+            self.share_scene();
             self.after_history();
         }
     }
@@ -58,6 +59,7 @@ impl App {
         if let Some((level, next)) = self.redo.pop() {
             self.switch_level(level);
             self.undo.push((level, std::mem::replace(&mut self.map, next)));
+            self.share_scene();
             self.after_history();
         }
     }
@@ -90,17 +92,31 @@ impl App {
         root
     }
 
-    /// Новый этаж выше текущего (`above`) или ниже; история правок сбрасывается.
     /// Настройки сцены с открытого этажа — на все остальные ([`Map::take_scene`]).
     pub fn share_scene(&mut self) {
         let at = self.level;
         for (k, other) in self.levels.iter_mut().enumerate() {
             if k != at {
+                if self.map.sky != Some(false) {
+                    other.keep_sound(&self.map);
+                }
                 other.take_scene(&self.map);
             }
         }
     }
 
+    /// Открытый этаж построил генератор: чьи теперь звук, погода и свет у сцены ([`map::agree`]).
+    /// `owned` — она и до постройки была по нему.
+    pub(super) fn agree_floors(&mut self, owned: bool) {
+        let at = self.level;
+        if self.levels.len() > 1 {
+            std::mem::swap(&mut self.map, &mut self.levels[at]);
+            map::agree(&mut self.levels, owned.then_some(at));
+            std::mem::swap(&mut self.map, &mut self.levels[at]);
+        }
+    }
+
+    /// Новый этаж выше текущего (`above`) или ниже; история правок сбрасывается.
     pub fn add_level(&mut self, above: bool) {
         let mut fresh = self.map.new_level();
         fresh.floor = map::next_floor(&self.levels);

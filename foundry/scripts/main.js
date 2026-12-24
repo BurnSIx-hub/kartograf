@@ -91,6 +91,8 @@ const INSPECT_STORE = "burn-inspect-secret";
 // Эффект и звук места «Wild Canvas» — его поведения области (с 2026-12; до того — пометки).
 const LIVE = "burn-living-map";
 const LIVE_BEHAVIORS = [`${LIVE}.effect`, `${LIVE}.place`];
+// Мир «Boundless»: этажи — в его манифестах, у сцены только их адреса.
+const WORLD = "boundless";
 const KEEP_FIELDS = ["name", "navigation", "navName", "navOrder", "environment", "playlist", "playlistSound", "journal", "journalEntryPage", "fog"];
 const FOLDER = "Картограф";
 const tr = (key, data) => game.i18n.format(`KARTOGRAF.${key}`, data);
@@ -304,6 +306,7 @@ export function mapEdge(scene, mine) {
 // импорте само бережёт id, папку, права, сортировку и «активна».
 export async function refresh(old, scene) {
   const mine = old.toObject();
+  renewWorld(mine, scene);
   keepInspectMemory(old, scene);
   const kept = Object.fromEntries(KEEP.map((k) => [k, mine[k] ?? []]));
   kept.regions = handmade(mine.regions);
@@ -318,9 +321,10 @@ export async function refresh(old, scene) {
   const relit = (scene.flags?.[MODULE_ID]?.light ?? "") !== (old.flags?.[MODULE_ID]?.light ?? "");
   for (const k of KEEP_FIELDS) if (k in mine && !(k === "environment" && relit)) scene[k] = mine[k];
   // Свои флаги сцены — целиком из выгрузки (иначе остались бы `credits` убранных ассетов); от
-  // старой сцены — только путь выгрузки и начало карты, если выгрузка его не знает (см. relocate).
+  // старой сцены — путь выгрузки, начало карты, если выгрузка его не знает (см. relocate), и сундуки,
+  // что Мастер убрал.
   const was = mine.flags?.[MODULE_ID] ?? {};
-  const own = { ...(was.source ? { source: was.source } : {}), ...(was.origin ? { origin: was.origin } : {}), ...(scene.flags?.[MODULE_ID] ?? {}) };
+  const own = { ...Object.fromEntries(["source", "origin", "chestsGone"].filter((k) => was[k]).map((k) => [k, was[k]])), ...(scene.flags?.[MODULE_ID] ?? {}) };
   scene.flags = foundry.utils.mergeObject(mine.flags ?? {}, scene.flags ?? {}, { inplace: false });
   scene.flags[MODULE_ID] = own;
   mapEdge(scene, mine);
@@ -331,6 +335,19 @@ export async function refresh(old, scene) {
   await old.update(data, { diff: false, recursive: false, noHook: true });
   if (moved) console.info(`${MODULE_ID} | «${old.name}»: сдвинуто вслед за картой — ${moved}`);
   return old;
+}
+
+// Мир Boundless. Файл программы до 0.2.65 — без версии ядра: ядро сочло бы его старым и собрало этаж
+// заново, без манифестов. Правки стен, света, тайлов и двери Boundless помнит по номеру вещи в манифесте:
+// в новом под тем же номером другая. Как и в обычной сцене, вещи карты после обновления — с карты.
+const CORE = "14.355";
+const WORLD_EDITS = ["wallEdits", "lightEdits", "soundEdits", "tileEdits", "doorStates"];
+function renewWorld(mine, scene) {
+  if (!scene.flags?.[WORLD]) return;
+  for (const k of WORLD_EDITS) delete mine.flags?.[WORLD]?.[k];
+  if (scene._stats?.coreVersion) return;
+  scene._stats = { ...scene._stats, coreVersion: CORE };
+  if (!scene.levels?.length) scene.levels = [{ _id: "defaultLevel0000", name: scene.name, elevation: { bottom: 0, top: 20 }, background: { color: "#000000" } }];
 }
 
 // Области, что добавил Мастер. Поведение выключенного модуля ядро не примет — и не обновило бы
@@ -517,7 +534,7 @@ async function fromExport() {
     current: "kartograf",
     callback: (path) => importExport(path).catch((err) => {
       console.error(`${MODULE_ID} | из выгрузки`, err);
-      ui.notifications.error(tr("ImportFailed"));
+      ui.notifications.error(err.tell ?? tr("ImportFailed"));
     })
   }).render({ force: true });
 }
@@ -531,11 +548,13 @@ async function importExport(path, target) {
   const scene = await (await fetch(`${url}?v=${Date.now()}`)).json();
   // У одноэтажного мира Boundless нет ни уровней, ни фона: картинку даёт его модуль.
   if (!scene?.levels && !scene?.background && !scene?.flags?.boundless) throw new Error(`${path}: это не сцена`);
-  rebase(scene, path.split("/").slice(0, -1).join("/"));
+  const dir = path.split("/").slice(0, -1).join("/");
+  rebase(scene, dir);
   if (target === undefined) target = await chooseScene(scene, path);
   if (target === null) return;
   const old = target ? game.scenes.get(target) : null;
   if (target && !old) throw new Error(`сцены ${target} нет`);
+  await settleWorld(scene, dir);
   return applyScene(scene, old, { source: path });
 }
 
@@ -543,13 +562,18 @@ async function importExport(path, target) {
 // Foundry (а в папку карты и потом перенесённую), программа пишет без пути или с
 // путём своей папки: такие пути переводятся на папку, где .json лежит сейчас.
 export function rebase(scene, dir) {
-  const bg = scene.levels?.[0]?.background?.src ?? scene.background?.src ?? "";
-  const own = bg.includes("/") ? bg.split("?")[0].split("/").slice(0, -1).join("/") : "";
-  const media = /\.(webp|png|jpe?g|webm|mp4|ogg|mp3|svg|glb|gltf)(\?.*)?$/i;
+  movePaths(scene, folderOf(scene.levels?.[0]?.background?.src ?? scene.background?.src ?? scene.flags?.[WORLD]?.manifestUrl ?? ""), dir);
+}
+
+const folderOf = (path) => path.split("?")[0].split("/").slice(0, -1).join("/");
+const MEDIA = /\.(webp|png|jpe?g|webm|mp4|ogg|mp3|svg|glb|gltf)(\?.*)?$/i;
+
+// Пути картинок и звуков из папки `own` — на папку `dir`. `folders` — поля, где путь к папке: у него нет
+// расширения.
+function movePaths(data, own, dir, folders = []) {
   // Общая папка ассетов выгрузки не в данных Foundry — `../assets/<файл>`: от папки над .json.
-  const up = dir.split("/").slice(0, -1).join("/");
-  const fix = (s) => {
-    if (!media.test(s)) return s;
+  const up = folderOf(dir);
+  const move = (s) => {
     if (s.startsWith("../")) return up ? `${up}/${s.slice(3)}` : s.slice(3);
     if (!s.includes("/")) return `${dir}/${s}`;
     if (own && own !== dir && s.startsWith(`${own}/`)) return dir + s.slice(own.length);
@@ -558,9 +582,44 @@ export function rebase(scene, dir) {
   const walk = (v) => {
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === "object") { for (const k of Object.keys(v)) v[k] = walk(v[k]); return v; }
-    return typeof v === "string" ? fix(v) : v;
+    return typeof v === "string" && MEDIA.test(v) ? move(v) : v;
   };
-  walk(scene);
+  for (const k of folders) if (data[k]) data[k] = move(data[k]);
+  walk(data);
+}
+
+// Мир Boundless: земля, стены и предметы этажа — в манифесте рядом с .json сцены, и пути в нём свои.
+// Папку перенесли — манифест переписывается под новое место. Адрес — с меткой времени: прочитанный
+// манифест Boundless держит в памяти и после обновления сцены показывал бы прежнюю карту.
+async function settleWorld(scene, dir) {
+  const FP = foundry.applications.apps.FilePicker.implementation;
+  const stamp = Date.now(), seen = new Set();
+  for (const flag of [scene, ...(scene.levels ?? [])].map((d) => d.flags?.[WORLD])) {
+    if (!flag?.manifestUrl) continue;
+    const name = flag.manifestUrl.split("?")[0].split("/").pop(), path = `${dir}/${name}`;
+    flag.manifestUrl = `${path}?v=${stamp}`;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const manifest = await readManifest(flag.manifestUrl);
+    if (!manifest) throw Object.assign(new Error(`${path}: манифеста нет`), { tell: tr("WorldLost", { name }) });
+    if (!rebaseWorld(manifest, dir)) continue;
+    const r = await FP.upload("data", dir, new File([JSON.stringify(manifest)], name, { type: "application/json" }), {}, { notify: false });
+    if (!r?.path) throw new Error(`${path}: Foundry не принял файл`);
+  }
+}
+
+async function readManifest(url) {
+  const [path, query] = url.split("?");
+  const r = await fetch(foundry.utils.getRoute(path.split("/").map(encodeURIComponent).join("/")) + (query ? `?${query}` : ""));
+  return r.ok ? r.json() : null;
+}
+
+/** Манифест — под папку `dir`; `false` — он уже оттуда. */
+export function rebaseWorld(manifest, dir) {
+  const own = folderOf(manifest.pyramidBaseUrl ?? "");
+  if (own === dir) return false;
+  movePaths(manifest, own, dir, ["pyramidBaseUrl", "foregroundPyramidBaseUrl"]);
+  return true;
 }
 
 // Окно: обновить сцену или сделать новую. Сама предлагается сцена, сделанная из
@@ -611,53 +670,54 @@ async function lossy(bytes) {
 // пустого). С Gridventory он становится контейнером: щелчок открывает, внутрь
 // Мастер кладёт добычу. Без Gridventory остаётся картинкой.
 // Сундук, уже стоящий на том же месте (сцену обновили), не трогается — с добычей. Место на карте
-// (`at`, клетки от её начала) помнит сам токен: Мастер передвинул сундук — второй не появится.
+// (`at`, клетки от её начала) помнит сам токен: Мастер передвинул сундук — второй не появится. В мире
+// Boundless сундуки — тайлы манифестов, а не сцены.
 const CHEST_SFX_OPEN = `modules/${MODULE_ID}/sounds/chest-open.mp3`;
 const CHEST_SFX_CLOSE = `modules/${MODULE_ID}/sounds/chest-close.mp3`;
 
 export async function chests(scene) {
   // Метка тайла из выгрузки — картинки `{ open, empty }`; метка токена — его этаж `{ level }`, у прежних сборок `true`.
   // Снизу вверх: прежние сборки ставили все сундуки на нижний этаж, и безэтажный токен достаётся нижнему тайлу.
-  const marked = scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest && typeof t.flags[MODULE_ID].chest === "object").sort((a, b) => a.elevation - b.elevation);
+  const marked = [...chestTiles(scene), ...(await worldChests(scene))].sort((a, b) => a.elevation - b.elevation);
   if (!marked.length) return;
   const gv = game.modules.get("gridventory");
   const api = gv?.active ? gv.api : null;
-  if (!api?.createLootPile) {
-    ui.notifications.info(tr("NeedGridventory"));
-    return;
-  }
   const grid = scene.grid.size;
   const done = [], taken = new Set(), known = [];
-  let failed = 0;
+  let failed = 0, closed = 0;
   const origin = scene.flags?.[MODULE_ID]?.origin ?? [0, 0];
   const { sceneX = 0, sceneY = 0 } = scene.dimensions ?? {};
   const spotOf = (t) => [(t.x - sceneX) / grid - origin[0], (t.y - sceneY) / grid - origin[1]].map((v) => Math.round(v * 100) / 100);
-  const levelOf = (t) => [...(t.levels ?? [])][0] ?? levelAt(scene, Number(t.elevation) || 0)?.id ?? null;
   const stand = scene.tokens.filter((k) => k.flags?.[MODULE_ID]?.chest);
   const near = (a, b) => Array.isArray(a) && Math.abs(a[0] - b[0]) < 0.25 && Math.abs(a[1] - b[1]) < 0.25;
   // Сначала — все, кто помнит своё место: иначе передвинутый сошёл бы за соседа, на чьё место встал.
   const mineOf = new Map();
   for (const t of marked) {
-    const spot = spotOf(t), level = levelOf(t);
-    const k = stand.find((k) => !taken.has(k.id) && near(k.flags[MODULE_ID].chest.at, spot) && (k.flags[MODULE_ID].chest.level ?? level) === level);
-    if (k) { taken.add(k.id); mineOf.set(t.id, k); }
+    const spot = spotOf(t);
+    const k = stand.find((k) => !taken.has(k.id) && near(k.flags[MODULE_ID].chest.at, spot) && (k.flags[MODULE_ID].chest.level ?? t.level) === t.level);
+    if (k) { taken.add(k.id); mineOf.set(t, k); }
   }
+  // Убранные Мастером не возвращаются. Сундука больше нет на карте — и помнить о нём незачем.
+  const gone = scene.flags?.[MODULE_ID]?.chestsGone ?? [], still = [];
   for (const t of marked) {
-    const { open, empty } = t.flags[MODULE_ID].chest;
+    const { open, empty, elevation, level } = t;
     const spot = spotOf(t);
     const x = Math.round(t.x - t.width / 2), y = Math.round(t.y - t.height / 2);
     // Сундук после обновления сцены мог сдвинуться вслед за картой с округлением — допуск в четверть клетки.
-    // Этаж: уровень тайла, а нет его — тот, на полу которого лежит высота тайла.
-    const elevation = Number(t.elevation) || 0;
-    const level = levelOf(t);
     // Сундуки прежних сборок не помнят этаж (в метке `true`) — их узнаём по месту; новые — по месту и этажу.
     // Один токен — за один тайл: сундуки друг над другом на разных этажах иначе сочлись бы одним.
     const here = stand.filter((k) => !taken.has(k.id) && Math.abs(k.x - x) < grid / 4 && Math.abs(k.y - y) < grid / 4);
     const floor = (k) => k.flags[MODULE_ID].chest.level;
-    const there = mineOf.get(t.id) ?? here.find((k) => floor(k) && floor(k) === level) ?? here.find((k) => !floor(k) || !level);
+    const there = mineOf.get(t) ?? here.find((k) => floor(k) && floor(k) === level) ?? here.find((k) => !floor(k) || !level);
+    const out = there ? null : gone.find((g) => near(g, spot) && g[2] === floorOf(scene, level));
     if (there) {
       taken.add(there.id);
       if (!near(there.flags[MODULE_ID].chest.at, spot)) known.push({ _id: there.id, [`flags.${MODULE_ID}.chest`]: { level: floor(there) ?? level, at: spot } });
+    } else if (out) {
+      still.push(out);
+    } else if (!api?.createLootPile) {
+      closed++;
+      continue;
     } else {
       // Токен без своего актёра: Gridventory держит содержимое в данных токена.
       const made = await api.createLootPile({
@@ -671,13 +731,13 @@ export async function chests(scene) {
           name: tr("Chest"),
           displayName: CONST.TOKEN_DISPLAY_MODES.OWNER,
           width: t.width / grid, height: t.height / grid,
-          rotation: t.rotation ?? 0,
-          texture: { src: t.texture.src, scaleX: t.texture.scaleX ?? 1, scaleY: t.texture.scaleY ?? 1, tint: t._source.texture?.tint ?? null },
+          rotation: t.rotation,
+          texture: { src: t.src, scaleX: t.scaleX, scaleY: t.scaleY, tint: t.tint },
           flags: { [MODULE_ID]: { chest: { level, at: spot } } }
         },
         storage: {
           type: "container", closed: true, pickupable: false, deleteWhenEmpty: false,
-          visuals: { closedImg: t.texture.src, openImg: open, emptyImg: empty, lockedImg: t.texture.src, defaultImg: t.texture.src },
+          visuals: { closedImg: t.src, openImg: open, emptyImg: empty, lockedImg: t.src, defaultImg: t.src },
           sounds: { open: CHEST_SFX_OPEN, close: CHEST_SFX_CLOSE }
         }
       }).catch((error) => ({ ok: false, error }));
@@ -689,12 +749,69 @@ export async function chests(scene) {
       }
       if (made.data?.tokenId) taken.add(made.data.tokenId);
     }
-    done.push(t.id);
+    done.push(t);
   }
   if (known.length) await scene.updateEmbeddedDocuments("Token", known);
-  if (done.length) await scene.deleteEmbeddedDocuments("Tile", done);
+  const tiles = done.filter((t) => t.id).map((t) => t.id);
+  if (tiles.length) await scene.deleteEmbeddedDocuments("Tile", tiles);
+  // Картинку мира Boundless убирает сам Boundless — в этой сцене, а не в манифесте.
+  const changes = Object.fromEntries(done.filter((t) => t.key).map((t) => [`flags.${WORLD}.tileEdits.${t.level}.${t.key}`, null]));
+  if (still.length !== gone.length) changes[`flags.${MODULE_ID}.chestsGone`] = still;
+  if (Object.keys(changes).length) await scene.update(changes);
+  if (closed) ui.notifications.info(tr("NeedGridventory"));
   if (failed) ui.notifications.warn(tr("ChestFailed", { n: failed }));
 }
+
+// Сундуки сцены в одном виде: `x`, `y` — середина, `id` — тайл сцены, `key` — тайл мира Boundless.
+const chestTiles = (scene) => scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest && typeof t.flags[MODULE_ID].chest === "object").map((t) => ({
+  id: t.id, x: t.x, y: t.y, width: t.width, height: t.height, rotation: t.rotation ?? 0, elevation: Number(t.elevation) || 0,
+  // Этаж: уровень тайла, а нет его — тот, на полу которого лежит высота тайла.
+  level: [...(t.levels ?? [])][0] ?? levelAt(scene, Number(t.elevation) || 0)?.id ?? null,
+  src: t.texture.src, scaleX: t.texture.scaleX ?? 1, scaleY: t.texture.scaleY ?? 1, tint: t._source.texture?.tint ?? null,
+  open: t.flags[MODULE_ID].chest.open, empty: t.flags[MODULE_ID].chest.empty
+}));
+
+async function worldChests(scene) {
+  const world = scene.flags?.[WORLD];
+  if (!world?.enabled) return [];
+  const out = [];
+  for (const [k, level] of [...scene.levels].entries()) {
+    const url = level.flags?.[WORLD]?.manifestUrl ?? (k ? null : world.manifestUrl);
+    const tiles = (url && (await readManifest(url))?.tiles) || [];
+    for (const [n, t] of tiles.entries()) {
+      const chest = t.flags?.[MODULE_ID]?.chest;
+      if (!chest) continue;
+      out.push({
+        key: `t:${n}`, level: level.id, x: t.x + t.w / 2, y: t.y + t.h / 2, width: t.w, height: t.h, rotation: t.rot ?? 0, elevation: Number(t.elevation) || 0,
+        src: t.src, scaleX: t.scaleX ?? 1, scaleY: t.scaleY ?? 1, tint: t.tint ?? null, open: chest.open, empty: chest.empty
+      });
+    }
+  }
+  return out;
+}
+
+const floorOf = (scene, level) => floorsOf([...(scene.levels ?? [])].map((l) => ({ _id: l.id, elevation: l.elevation, flags: l.flags }))).find((l) => l.id === level)?.floor ?? 0;
+
+// Мастер убрал сундук — сцена запоминает его место на карте и этаж, и обновление его не вернёт.
+// Убирают и по многу сразу: сцена меняется один раз.
+let cleared = [], clearing = Promise.resolve();
+export function chestRemoved(token) {
+  const chest = token.flags?.[MODULE_ID]?.chest, scene = token.parent;
+  if (!Array.isArray(chest?.at) || game.user !== game.users.activeGM || game.scenes.get(scene?.id) !== scene) return clearing;
+  cleared.push({ scene, spot: [...chest.at, floorOf(scene, chest.level)] });
+  if (cleared.length === 1) clearing = clearing.then(rememberCleared).catch((err) => console.error(`${MODULE_ID} | убранные сундуки`, err));
+  return clearing;
+}
+
+async function rememberCleared() {
+  const list = cleared;
+  cleared = [];
+  for (const scene of new Set(list.map((c) => c.scene))) {
+    const spots = list.filter((c) => c.scene === scene).map((c) => c.spot);
+    await scene.update({ [`flags.${MODULE_ID}.chestsGone`]: [...(scene.flags?.[MODULE_ID]?.chestsGone ?? []), ...spots] });
+  }
+}
+Hooks.on("deleteToken", (token) => { chestRemoved(token); });
 
 async function chestFolder() {
   return game.folders.find((f) => f.type === "Actor" && f.name === FOLDER) ?? (await Folder.implementation.create({ name: FOLDER, type: "Actor" }));

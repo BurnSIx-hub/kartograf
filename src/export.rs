@@ -386,14 +386,25 @@ pub fn level_surfaces<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Ma
 }
 
 /// Этажи без погоды — флаг уровня `indoors`: над ними пол верхнего (`whole` — накрывает почти всё,
-/// [`Solid::covers`]), и уличного на них нет — ни крыш, ни крон. Погода Foundry одна на сцену и идёт на всех
-/// этажах: в руднике под посёлком валил снег. Гасит её на таком этаже модуль Картографа. Улица под
-/// закрашенным целиком вторым этажом остаётся улицей.
+/// [`Solid::covers`]) или сам он построен пещерой, подземельем, — и уличного на них нет, ни крыш, ни крон.
+/// Погода Foundry одна на сцену и идёт на всех этажах: в руднике под посёлком валил снег. Гасит её на таком
+/// этаже модуль Картографа. Улица под закрашенным целиком вторым этажом остаётся улицей.
+///
+/// И область ядра «без погоды» на весь этаж: по ней «Wild Canvas» знает, что сугробов и луж на полу нет.
+/// Под полом верхнего этажа он видел бы потолок, а над пещерой на втором этаже потолка нет — снег лежал в ней.
 pub fn mark_indoors<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>, whole: &[bool]) {
     for (k, map) in levels.enumerate() {
-        let street = !map.roofs.is_empty() || !map.outline_roofs.is_empty() || map.props.iter().any(|p| p.is_canopy());
-        if !street && whole.iter().skip(k + 1).any(|&w| w) && scene["levels"][k].is_object() {
+        if !map.has_outdoors() && (map.sky == Some(false) || whole.iter().skip(k + 1).any(|&w| w)) && scene["levels"][k].is_object() {
             scene["levels"][k]["flags"][OWN_MODULE]["indoors"] = json!(true);
+            let (w, h) = (scene["width"].clone(), scene["height"].clone());
+            let Some(regions) = scene["regions"].as_array_mut() else { continue };
+            let n = regions.len();
+            regions.push(json!({
+                "_id": doc_id('r', n), "name": "Без погоды", "color": "#7a6a5a",
+                "shapes": [{"type": "polygon", "points": [0, 0, w, 0, w, h, 0, h], "hole": false}],
+                "elevation": {"bottom": null, "top": null}, "levels": [level_id(k)],
+                "behaviors": [{"_id": doc_id('n', n), "type": "suppressWeather", "system": {}}]
+            }));
         }
     }
 }
@@ -3118,17 +3129,26 @@ mod tests {
         assert!(street.props[0].is_canopy());
         let (cellar, upper) = (Map::new(8, 6), Map::new(8, 6));
         let marks = |maps: [&Map; 3], whole: [bool; 3]| {
-            let mut s = json!({"levels": [{}, {}, {}]});
+            let mut s = json!({"levels": [{}, {}, {}], "regions": [{"_id": doc_id('r', 0)}], "width": 800, "height": 600});
             // Номер этажа и пометка «без погоды» — в одних флагах уровня и друг друга не стирают.
             mark_floors(&mut s, maps.into_iter());
             mark_indoors(&mut s, maps.into_iter(), &whole);
             assert!((0..3usize).all(|k| s["levels"][k]["flags"][OWN_MODULE]["floor"] == maps[k].floor));
-            [0, 1, 2].map(|k: usize| s["levels"][k]["flags"][OWN_MODULE]["indoors"] == true)
+            // На каждом таком этаже — область ядра «без погоды» во всю карту.
+            let regions = s["regions"].as_array().unwrap();
+            let dry = |k: usize| regions.iter().filter(|r| r["behaviors"][0]["type"] == "suppressWeather" && r["levels"] == json!([level_id(k)])).count();
+            assert!(regions[1..].iter().all(|r| r["shapes"][0]["points"] == json!([0, 0, 800, 0, 800, 600, 0, 600])));
+            assert_eq!(regions.iter().map(|r| r["_id"].as_str()).collect::<std::collections::HashSet<_>>().len(), regions.len());
+            let marked = [0, 1, 2].map(|k: usize| s["levels"][k]["flags"][OWN_MODULE]["indoors"] == true);
+            assert_eq!([0, 1, 2].map(dry), marked.map(usize::from));
+            marked
         };
         assert_eq!(marks([&cellar, &street, &upper], [true, true, false]), [true, false, false], "погреб под улицей");
         assert_eq!(marks([&cellar, &cellar, &street], [true, false, true]), [true, true, false], "под сплошным полом — оба нижних");
         assert_eq!(marks([&cellar, &street, &upper], [true, false, false]), [false, false, false], "над погребом пустота — дождь туда попадает");
         assert_eq!(marks([&street, &upper, &upper], [true, true, true]), [false, true, false], "улица под закрашенным этажом — улица");
+        let cave = Map { sky: Some(false), ..Map::new(8, 6) };
+        assert_eq!(marks([&cave, &street, &cave], [false; 3]), [true, false, true], "пещера — всегда без погоды");
     }
 
     #[test]

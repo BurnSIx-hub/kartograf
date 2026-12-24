@@ -92,6 +92,11 @@ impl Kind {
         }
     }
 
+    /// Под открытым небом: погода и дневной свет — его.
+    pub fn sky(self) -> bool {
+        !matches!(self, Kind::Dungeon | Kind::Cave | Kind::Cyber)
+    }
+
     /// Звук внутри комнат: таверна, дом с камином; у прочих — нет.
     pub fn indoor(self) -> &'static str {
         match self {

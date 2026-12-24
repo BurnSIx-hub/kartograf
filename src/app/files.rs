@@ -8,6 +8,7 @@ impl App {
         let rest = std::mem::take(&mut map.levels);
         self.levels = std::iter::once(map).chain(rest).collect();
         map::number_floors(&mut self.levels);
+        map::agree_opened(&mut self.levels);
         let map = self.levels[0].clone();
         self.level = 0;
         self.below.clear();

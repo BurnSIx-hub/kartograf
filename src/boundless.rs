@@ -420,6 +420,9 @@ pub fn manifest(scene: &Value, world: &World, pyramid: &str) -> Value {
 /// `live` — области (вода, звуки мест, потолки, переходы между этажами) и флаги сцены обычной
 /// выгрузки всей карты: Wild Canvas оживляет их и в сцене Boundless; оттуда же погода и этажи
 /// (что сквозь этаж видно, решает вся карта: в одном куске пол бывает сплошным, а в другом — нет).
+///
+/// `_stats` — как у обычной выгрузки: файл без версии ядро при обновлении сцены мигрирует как старый,
+/// собирает этаж заново, и все этажи пропадали.
 pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -> Value {
     let mut out = json!({
         "name": format!("{} (Boundless)", scene["name"].as_str().unwrap_or("Картограф")),
@@ -438,7 +441,7 @@ pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -
     if let Some(regions) = live["regions"].as_array().filter(|r| !r.is_empty()) {
         out["regions"] = json!(regions);
     }
-    let levels = [live, scene].into_iter().find_map(|s| s["levels"].as_array().filter(|l| l.len() > 1 && l.len() == manifests.len()));
+    let levels = [live, scene].into_iter().find_map(|s| s["levels"].as_array().filter(|l| !l.is_empty() && l.len() == manifests.len()));
     if let Some(levels) = levels {
         let docs: Vec<Value> = levels
             .iter()
@@ -455,6 +458,7 @@ pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -
             })
             .collect();
         out["levels"] = json!(docs);
+        out["_stats"] = json!({"coreVersion": "14.355"});
         if !scene["initialLevel"].is_null() {
             out["initialLevel"] = scene["initialLevel"].clone();
         }
@@ -1082,8 +1086,12 @@ mod tests {
         assert_eq!(s["levels"][1]["visibility"]["levels"], json!(["L0"]), "сверху виден низ");
         assert!(s["levels"][0]["background"].get("src").is_none(), "картинки этажа нет — её даёт пирамида");
         assert_eq!(s["initialLevel"], "L1");
+        assert_eq!(s["_stats"]["coreVersion"], "14.355", "без версии ядро при обновлении собирает этажи заново");
+        let ground = json!({"levels": [{"_id": "L0", "name": "Низ"}]});
+        let floor = super::scene(&json!({"name": "X"}), &world, &["k/a.json".into()], &ground);
+        assert_eq!((floor["levels"][0]["_id"].as_str(), floor["_stats"]["coreVersion"].as_str()), (Some("L0"), Some("14.355")), "этаж один — тоже уровнем");
         let one = super::scene(&json!({"name": "X"}), &world, &["k/a.json".into()], &Value::Null);
-        assert!(one.get("levels").is_none() && one["flags"]["boundless"]["manifestUrl"] == "k/a.json");
+        assert!(one.get("levels").is_none() && one.get("_stats").is_none() && one["flags"]["boundless"]["manifestUrl"] == "k/a.json");
     }
 
     #[test]
