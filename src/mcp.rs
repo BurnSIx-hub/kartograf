@@ -130,6 +130,7 @@ fn tools() -> Value {
         tool("set_scene", "What lives in the Foundry scene (Wild Canvas): place sound, scene light, what flies from tree crowns, weather, and the water current. A ship underway stands still while the water runs past it: set current and drift, paint the sea as water and the deck as anything else.", json!({
             "ambience": text("Place sound key, '' for none: forest-summer, forest-spring, forest-autumn, forest-winter, forest-magic, cave-1..3, dungeon-1..3, town-1, town-2, station-1 (ventilation hum), station-2 (reactor hum), tavern, house"),
             "light": {"type": "string", "enum": ["", "day", "dim", "dark"], "description": "Scene light in Foundry, apart from the place sound: day — global light, everything in sight is lit; dim — global light with the scene darkened (tokens see everything in their line of sight, lamps stand out: a station on emergency power, a dusk street); dark — no global light, tokens see only near light sources (place lamps so there are no black gaps between them, or use dim); '' — by the place sound: forest and town are day, everything else dark"},
+            "own_light": {"type": "boolean", "description": "Maps with several floors: true — light is that of the floor open now, not of the whole scene, so a cellar stays dark under a day street; false — the floor is lit as the scene. Floors generated as cave, dungeon or cyberpunk have it on by themselves when the map has other floors"},
             "particles": {"type": "string", "enum": ["", "leaves", "fireflies"]},
             "weather": {"type": "string", "enum": ["", "snow"]},
             "current": num("Water current, cells per second, 0..3; 0 — still water. About 1 for a ship under sail"),
@@ -426,7 +427,7 @@ mod tests {
             assert!(props("add_door").get(k).is_some(), "add_door {k}");
         }
         assert!(props("paint").get("feather").is_some() && props("paint")["shape"]["enum"].as_array().unwrap().iter().any(|v| v == "poly"));
-        assert!(props("set_scene").get("shadows").is_some());
+        assert!(props("set_scene").get("shadows").is_some() && props("set_scene").get("own_light").is_some());
         for k in ["mode", "height", "feather", "face", "points", "natural"] {
             assert!(props("relief").get(k).is_some(), "relief {k}");
         }

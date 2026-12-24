@@ -2300,14 +2300,21 @@ pub fn number_floors(floors: &mut [Map]) {
 /// Звук, погода и свет у сцены Foundry одни на все этажи. Этажи разошлись (один из них построил
 /// генератор) — берутся с главного: нижнего под открытым небом, а нет такого — с `owner` (по нему
 /// сцена была и раньше), с нарисованного руками, с нижнего не пустого. Пещера под посёлком не гасит
-/// ему свет и снег, а свой звук оставляет в своих комнатах.
+/// ему свет и снег, а свой звук оставляет в своих комнатах, и свет у неё свой ([`part_light`]).
 pub fn agree(floors: &mut [Map], owner: Option<usize>) {
-    if floors.windows(2).all(|w| w[0].same_scene(&w[1])) {
-        return;
-    }
+    part_light(floors);
     let find = |ok: &dyn Fn(&Map) -> bool| floors.iter().position(|m| !m.is_bare() && ok(m));
     let street = find(&|m| m.is_street() && m.sets_scene()).or_else(|| find(&Map::is_street));
     let main = street.or(owner).or_else(|| find(&|m| m.sky.is_none() && m.sets_scene())).or_else(|| find(&|_| true)).unwrap_or(0);
+    // Свет, что не свой у этажа, — один на всех, даже если у главного он свой.
+    let lamp = if floors[main].has_own_light() { light_floor(&floors.iter().collect::<Vec<_>>()) } else { main };
+    let (light, built) = (floors[lamp].scene_light.clone(), floors[lamp].built_light);
+    for m in floors.iter_mut().filter(|m| !m.has_own_light()) {
+        (m.scene_light, m.built_light) = (light.clone(), built);
+    }
+    if floors.iter().all(|m| m.same_scene(&floors[main])) {
+        return;
+    }
     let from = floors[main].clone();
     for (k, m) in floors.iter_mut().enumerate() {
         if k != main {
@@ -2318,14 +2325,37 @@ pub fn agree(floors: &mut [Map], owner: Option<usize>) {
 }
 
 /// То же для открытой карты. Карта до 0.2.65 не помнит, что этаж построен пещерой или подземельем:
-/// такой узнаём по звуку — разойтись звук этажей мог только у построенных.
+/// такой узнаём по звуку — разойтись звук этажей мог только у построенных. Свет на нём — от прежней
+/// карты: выбери его человек после постройки, и звук стал бы один на все этажи.
 pub fn agree_opened(floors: &mut [Map]) {
     if floors.windows(2).any(|w| w[0].ambience != w[1].ambience) {
-        for m in floors.iter_mut().filter(|m| m.sky.is_none() && ["cave-", "dungeon-"].iter().any(|k| m.ambience.starts_with(k))) {
+        let built = |m: &Map| m.sky.is_none() && ["cave-", "dungeon-"].iter().any(|k| m.ambience.starts_with(k));
+        let lit = floors.iter().any(|m| !built(m) && m.lights_scene());
+        for m in floors.iter_mut().filter(|m| built(m)) {
             m.sky = Some(false);
+            if lit {
+                m.scene_light.clear();
+                m.built_light = false;
+            }
         }
     }
     agree(floors, None);
+}
+
+/// Пещере и подземелью, под которыми или над которыми есть что-то ещё, — свой свет: под дневной улицей
+/// в них темно. Галочку, что снял человек, не ставим.
+pub fn part_light(floors: &mut [Map]) {
+    if floors.iter().any(Map::lights_scene) {
+        for m in floors.iter_mut().filter(|m| m.sky == Some(false) && m.own_light.is_none()) {
+            m.own_light = Some(true);
+        }
+    }
+}
+
+/// Этаж, чей свет — у всей сцены Foundry: нижний из тех, где он не свой.
+pub fn light_floor(floors: &[&Map]) -> usize {
+    let find = |ok: &dyn Fn(&Map) -> bool| floors.iter().position(|m| ok(m));
+    find(&|m| !m.has_own_light() && !m.is_bare()).or_else(|| find(&|m| !m.has_own_light())).unwrap_or(0)
 }
 
 fn at_start(o: &[i32; 2]) -> bool {
@@ -2378,6 +2408,10 @@ pub struct Map {
     /// Свет поставил генератор (день у руин), а не человек: с новой постройкой он уходит.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub built_light: bool,
+    /// Свет — только этого этажа, а не всей сцены. Пусто — никто не решал: пещере и подземелью
+    /// при других этажах ставится само ([`part_light`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_light: Option<bool>,
     /// Течение воды в «Wild Canvas», клеток в секунду: корабль на ходу стоит, а
     /// вода уходит мимо борта, за кормой след. 0 — вода стоит.
     #[serde(default, skip_serializing_if = "still")]
@@ -2613,6 +2647,7 @@ impl Map {
             indoor: String::new(),
             scene_light: String::new(),
             built_light: false,
+            own_light: None,
             sky: None,
             current: 0.0,
             drift: drift_down(),
@@ -3172,12 +3207,23 @@ impl Map {
         self.terrain.iter().all(|c| c.mask.is_empty()) && self.paths.is_empty() && self.props.is_empty() && self.walls.is_empty() && self.roofs.is_empty() && self.outline_roofs.is_empty() && self.platforms.is_empty() && self.rooms.is_empty()
     }
 
+    /// Свет этажа — только его.
+    pub fn has_own_light(&self) -> bool {
+        self.own_light == Some(true)
+    }
+
+    /// Этаж не пустой и не пещера с подземельем: по нему светло в сцене.
+    pub fn lights_scene(&self) -> bool {
+        self.sky != Some(false) && !self.is_bare()
+    }
+
     fn sets_scene(&self) -> bool {
         !(self.ambience.is_empty() && self.weather.is_empty() && self.particles.is_empty() && self.scene_light.is_empty())
     }
 
     fn same_scene(&self, o: &Map) -> bool {
-        self.ambience == o.ambience && self.scene_light == o.scene_light && self.built_light == o.built_light && self.particles == o.particles && self.weather == o.weather && self.current == o.current && self.drift == o.drift && self.shadows == o.shadows
+        let lit = self.has_own_light() || o.has_own_light() || self.scene_light == o.scene_light && self.built_light == o.built_light;
+        lit && self.ambience == o.ambience && self.particles == o.particles && self.weather == o.weather && self.current == o.current && self.drift == o.drift && self.shadows == o.shadows
     }
 
     /// Сцена берёт звук `from`: пещера и подземелье оставляют свой у себя в комнатах.
@@ -3189,16 +3235,22 @@ impl Map {
 
     /// Настройки сцены, а не этажа: звук места, свет сцены, что летит от крон, погода,
     /// течение всей воды и солнце. Выгрузка берёт их с открытого этажа — поэтому у всех
-    /// этажей они одни ([`agree`]). Пути вагонеток и участки течения — у своего этажа.
+    /// этажей они одни ([`agree`]). Пути вагонеток и участки течения — у своего этажа, свет — тоже, если он свой.
     pub fn take_scene(&mut self, from: &Map) {
         self.ambience = from.ambience.clone();
-        self.scene_light = from.scene_light.clone();
-        self.built_light = from.built_light;
+        if !self.has_own_light() && !from.has_own_light() {
+            self.take_light(from);
+        }
         self.particles = from.particles.clone();
         self.weather = from.weather.clone();
         self.current = from.current;
         self.drift = from.drift;
         self.shadows = from.shadows.clone();
+    }
+
+    pub fn take_light(&mut self, from: &Map) {
+        self.scene_light = from.scene_light.clone();
+        self.built_light = from.built_light;
     }
 
     /// Стены вокруг комнат: контур маски комнат.
@@ -3518,8 +3570,10 @@ mod tests {
             let mut all = vec![ruins.clone(), ruins.clone()];
             all[at] = cave.clone();
             agree(&mut all, Some(at));
-            assert_eq!(show(&all)[at], "forest-winter snow  cave-1");
+            assert_eq!(show(&all)[at], "forest-winter snow dark cave-1");
             assert_eq!(show(&all)[1 - at], "forest-winter snow  ");
+            // Свет у пещеры свой, у сцены — руин.
+            assert_eq!((all[at].own_light, all[1 - at].own_light, light_floor(&[&all[0], &all[1]])), (Some(true), None, 1 - at));
             let once = all.clone();
             agree(&mut all, None);
             assert!(all == once, "второй раз ничего не меняется");
@@ -3529,9 +3583,10 @@ mod tests {
         agree(&mut all, None);
         assert_eq!(show(&all), ["cave-1  dark ", "cave-1  dark ", "cave-1  dark dungeon-2"]);
         assert_eq!([&all[1], &all[2], &ruins].map(Map::owns_scene), [true, false, true]);
+        assert!(all.iter().all(|m| m.own_light.is_none()), "кроме подземелий, ничего нет — свет один на всех");
         // Нарисованный руками посёлок без крыш и деревьев своего снега пещере не отдаёт, а построенная
         // заново пещера, по которой сцена и была, — меняет её.
-        for (owner, scene) in [(None, "town-1 snow  "), (Some(0), "cave-1  dark ")] {
+        for (owner, scene) in [(None, "town-1 snow  "), (Some(0), "cave-1   ")] {
             let mut all = vec![cave.clone(), built("town-1", "snow", "", None)];
             agree(&mut all, owner);
             assert_eq!(show(&all)[1], scene);
@@ -3539,9 +3594,22 @@ mod tests {
         // Карта до 0.2.65 не помнит, кто как построен: пещеру узнаём по звуку, улицу — по крышам и кронам.
         let mut old = built("town-1", "rain", "", None);
         old.roofs.push(Roof::new([0.0, 0.0], [2.0, 2.0], RoofShape::ALL[0], "x".into()));
-        let mut all = vec![Map { sky: None, ..cave.clone() }, old];
+        // День, что достался пещере от посёлка до постройки, — не её.
+        old.scene_light = "day".into();
+        let mut all = vec![Map { sky: None, scene_light: "day".into(), ..cave.clone() }, old];
         agree_opened(&mut all);
-        assert_eq!(show(&all), ["town-1 rain  cave-1", "town-1 rain  "]);
+        assert_eq!(show(&all), ["town-1 rain  cave-1", "town-1 rain day "]);
+        // Выбранное на пещере остаётся ей и при новом открытии, а снятая галочка — снятой.
+        all[0].scene_light = "dim".into();
+        agree_opened(&mut all);
+        assert_eq!(show(&all), ["town-1 rain dim cave-1", "town-1 rain day "]);
+        all[0].own_light = Some(false);
+        agree_opened(&mut all);
+        assert_eq!((show(&all)[0].as_str(), all[0].own_light), ("town-1 rain day cave-1", Some(false)));
+        // Сцена — по пещере, а свет у неё свой: у прочих этажей он всё равно один, с нижнего.
+        let mut all = vec![cave.clone(), built("", "", "day", None), built("", "", "dark", None)];
+        agree(&mut all, Some(0));
+        assert_eq!(show(&all), ["cave-1  dark ", "cave-1  day ", "cave-1  day "]);
         // Своего звука комнат сцена не отнимает.
         let mut all = vec![ruins, Map { indoor: "tavern".into(), ..cave }];
         agree(&mut all, None);

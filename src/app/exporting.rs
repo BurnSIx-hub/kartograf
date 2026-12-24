@@ -1040,6 +1040,7 @@ impl App {
         }
         if n > 1 {
             export::level_surfaces(&mut scene, (0..n).map(|k| self.export_level(e, k)));
+            export::floor_lights(&mut scene, (0..n).map(|k| self.export_level(e, k)));
             export::mark_indoors(&mut scene, (0..n).map(|k| self.export_level(e, k)), &open.iter().map(|o| o.as_ref().is_none_or(|o| export::Solid::of(o).covers())).collect::<Vec<_>>());
         }
         // Пути картинок — с меткой содержимого: Foundry не покажет прежнюю под тем же именем.
@@ -2261,9 +2262,10 @@ impl App {
         }
         if n > 1 {
             export::level_surfaces(&mut full, (0..n).map(|k| self.whole_level(k)));
+            export::floor_lights(&mut full, (0..n).map(|k| self.whole_level(k)));
             export::mark_indoors(&mut full, (0..n).map(|k| self.whole_level(k)), &whole);
         }
-        (serde_json::json!({"regions": full["regions"], "flags": full["flags"], "weather": full["weather"], "levels": full["levels"]}), layers)
+        (serde_json::json!({"regions": full["regions"], "flags": full["flags"], "weather": full["weather"], "environment": full["environment"], "levels": full["levels"]}), layers)
     }
 
     /// Кусок снят: дальше следующий, а кончились — нижние уровни, манифест и сцена.

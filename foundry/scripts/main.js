@@ -82,7 +82,7 @@ export function close() {
 // Области Картографа узнаются по id: свои он нумерует `krtr…`, всё прочее на сцене — Мастера
 // (ловушка, телепорт, темнота) или шаблон заклинания: в Foundry 14 он тоже область.
 const KEEP = ["tokens", "notes", "sounds", "drawings"];
-const OWN_REGION = "krtr", OWN_MODEL = "krtm";
+const OWN = "krt", OWN_REGION = `${OWN}r`, OWN_MODEL = `${OWN}m`;
 const CANVAS3D = "levels-3d-preview";
 // Зоны осмотра 🔥 Cinema («🔥 Осмотр предметов»): область с этим поведением. Тексты — не в
 // сцене, а файлом в INSPECT_STORE данных Foundry (FORMAT.md модуля): сцену получает каждый игрок.
@@ -92,7 +92,7 @@ const INSPECT_STORE = "burn-inspect-secret";
 const LIVE = "burn-living-map";
 const LIVE_BEHAVIORS = [`${LIVE}.effect`, `${LIVE}.place`];
 // Мир «Boundless»: этажи — в его манифестах, у сцены только их адреса.
-const WORLD = "boundless";
+const WORLD = "boundless", WORLD_KEEP = ["walls", "lights", "tiles"];
 const KEEP_FIELDS = ["name", "navigation", "navName", "navOrder", "environment", "playlist", "playlistSound", "journal", "journalEntryPage", "fog"];
 const FOLDER = "Картограф";
 const tr = (key, data) => game.i18n.format(`KARTOGRAF.${key}`, data);
@@ -141,8 +141,8 @@ async function toScene(files, update) {
 // Новая сцена — в папку «Картограф», вне меню навигации; поверх старой — её
 // содержимое меняется на выгрузку, своё у сцены остаётся (см. KEEP). Потом —
 // сундуки и миниатюра. `source` — путь к .json выгрузки: по нему при следующем
-// импорте той же выгрузки сцена находится сама.
-async function applyScene(scene, old, { source } = {}) {
+// импорте той же выгрузки сцена находится сама. `id` — какой ей быть у новой, `worlds` — см. settleWorld.
+async function applyScene(scene, old, { source, id, worlds } = {}) {
   delete scene._id;
   noScripts(scene);
   inspectGate(scene);
@@ -151,12 +151,13 @@ async function applyScene(scene, old, { source } = {}) {
   scene.flags[MODULE_ID] = { ...(scene.flags[MODULE_ID] ?? {}), ...(source ? { source } : {}), live: livingOf(scene) };
   let doc;
   if (old) {
-    doc = await refresh(old, scene);
+    doc = await refresh(old, scene, worlds);
     ui.notifications.info(tr("SceneUpdated", { name: doc.name }));
   } else {
     const folder = game.folders.find((f) => f.type === "Scene" && f.name === FOLDER) ?? (await Folder.implementation.create({ name: FOLDER, type: "Scene" }));
-    Object.assign(scene, { folder: folder.id, navigation: false });
-    doc = await Scene.implementation.create(scene, { keepEmbeddedIds: true });
+    Object.assign(scene, { folder: folder.id, navigation: false, ...(id ? { _id: id } : {}) });
+    scene.flags[MODULE_ID].chestsPut = [];
+    doc = await Scene.implementation.create(scene, { keepEmbeddedIds: true, keepId: !!id });
     ui.notifications.info(tr("SceneCreated", { name: doc.name }));
   }
   await game.settings.set(MODULE_ID, "lastScene", doc.id);
@@ -304,15 +305,19 @@ export function mapEdge(scene, mine) {
 // Как «Import Data» у сцены (ClientDocument#importFromJSON), но своё остаётся:
 // то, что на сцене поставлено, её настройки и флаги других модулей. Ядро при
 // импорте само бережёт id, папку, права, сортировку и «активна».
-export async function refresh(old, scene) {
+export async function refresh(old, scene, worlds) {
   const mine = old.toObject();
-  renewWorld(mine, scene);
+  const edits = renewWorld(mine, scene);
   keepInspectMemory(old, scene);
   const kept = Object.fromEntries(KEEP.map((k) => [k, mine[k] ?? []]));
+  // У мира Boundless стены, свет и предметы карты — в манифесте, а на сцене — только поставленное Мастером.
+  if (scene.flags?.[WORLD] && mine.flags?.[WORLD]) for (const k of WORLD_KEEP) kept[k] = (mine[k] ?? []).filter((d) => !d._id?.startsWith(OWN));
   kept.regions = handmade(mine.regions);
-  refloor(mine, scene, kept);
-  const moved = relocate(old, scene, kept, mine);
+  const moves = floorMoves(mine, scene), way = wayOf(old, scene);
+  refloor(mine, moves, kept);
+  const moved = relocate(way, scene, kept, mine);
   Object.assign(scene, kept, { regions: [...(scene.regions ?? []), ...kept.regions] });
+  moveEdits(edits, worlds, moves, way, scene);
   settleLive(mine, scene);
   dropModel(mine, scene);
   // Полы под шагами и солнце — целиком из выгрузки: слитые со старыми, они оставляли полы убранных
@@ -321,10 +326,10 @@ export async function refresh(old, scene) {
   const relit = (scene.flags?.[MODULE_ID]?.light ?? "") !== (old.flags?.[MODULE_ID]?.light ?? "");
   for (const k of KEEP_FIELDS) if (k in mine && !(k === "environment" && relit)) scene[k] = mine[k];
   // Свои флаги сцены — целиком из выгрузки (иначе остались бы `credits` убранных ассетов); от
-  // старой сцены — путь выгрузки, начало карты, если выгрузка его не знает (см. relocate), и сундуки,
-  // что Мастер убрал.
+  // старой сцены — путь выгрузки, начало карты, если выгрузка его не знает (см. wayOf), и сундуки,
+  // что уже стояли.
   const was = mine.flags?.[MODULE_ID] ?? {};
-  const own = { ...Object.fromEntries(["source", "origin", "chestsGone"].filter((k) => was[k]).map((k) => [k, was[k]])), ...(scene.flags?.[MODULE_ID] ?? {}) };
+  const own = { ...Object.fromEntries(["source", "origin", "chestsPut"].filter((k) => was[k]).map((k) => [k, was[k]])), ...(scene.flags?.[MODULE_ID] ?? {}) };
   scene.flags = foundry.utils.mergeObject(mine.flags ?? {}, scene.flags ?? {}, { inplace: false });
   scene.flags[MODULE_ID] = own;
   mapEdge(scene, mine);
@@ -338,16 +343,158 @@ export async function refresh(old, scene) {
 }
 
 // Мир Boundless. Файл программы до 0.2.65 — без версии ядра: ядро сочло бы его старым и собрало этаж
-// заново, без манифестов. Правки стен, света, тайлов и двери Boundless помнит по номеру вещи в манифесте:
-// в новом под тем же номером другая. Как и в обычной сцене, вещи карты после обновления — с карты.
+// заново, без манифестов. Правки стен, света, звуков, тайлов и двери со сцены снимаются и возвращаются:
+// им ещё надо найти свои вещи на новой карте (`moveEdits`).
 const CORE = "14.355";
 const WORLD_EDITS = ["wallEdits", "lightEdits", "soundEdits", "tileEdits", "doorStates"];
 function renewWorld(mine, scene) {
-  if (!scene.flags?.[WORLD]) return;
-  for (const k of WORLD_EDITS) delete mine.flags?.[WORLD]?.[k];
-  if (scene._stats?.coreVersion) return;
+  if (!scene.flags?.[WORLD]) return {};
+  const was = mine.flags?.[WORLD] ?? {};
+  const edits = Object.fromEntries(WORLD_EDITS.filter((k) => Object.keys(was[k] ?? {}).length).map((k) => [k, was[k]]));
+  for (const k of WORLD_EDITS) delete was[k];
+  if (scene._stats?.coreVersion) return edits;
   scene._stats = { ...scene._stats, coreVersion: CORE };
   if (!scene.levels?.length) scene.levels = [{ _id: "defaultLevel0000", name: scene.name, elevation: { bottom: 0, top: 20 }, background: { color: "#000000" } }];
+  return edits;
+}
+
+// Правку Boundless держит номер вещи в манифесте, а в новом манифесте номера другие. Поэтому вещь ищется
+// по месту, куда уехала карта, и правка переходит к ней; вещи на карте больше нет — нет и правки.
+// `worlds` — манифесты этажей: `was` — прежние, `now` — новые (`settleWorld`).
+export function moveEdits(edits, worlds, moves, way, scene) {
+  if (!Object.keys(edits).length) return;
+  const out = {}, walls = [];
+  const near = way.g1 / 10, tight = way.g1 / 50;
+  const close = (a, b) => Math.abs(a[0] - b[0]) < near && Math.abs(a[1] - b[1]) < near;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  let lost = 0;
+  for (const m of moves) {
+    const of = (kind) => Object.entries(edits[kind]?.[m.from] ?? {});
+    const was = worlds?.was?.get(m.from), now = m.gone ? null : worlds?.now?.get(m.id);
+    if (!was || !now) {
+      for (const k of WORLD_EDITS) if (k !== "doorStates") lost += of(k).filter(([, v]) => v || !was).length;
+      continue;
+    }
+    const set = (kind, key, v) => { ((out[kind] ??= {})[m.id] ??= {})[key] = v; };
+    const rows = (k) => Object.entries(now.sectors ?? {}).flatMap(([sk, s]) => (s[k] ?? []).map((row, i) => ({ sk, i, row })));
+    const put = (v) => {
+      const [x, y] = way.at(v.x, v.y);
+      return { ...v, x, y, ...(typeof v.elevation === "number" ? { elevation: v.elevation + m.shift } : {}) };
+    };
+
+    for (const [kind, k] of [["lightEdits", "l"], ["soundEdits", "s"]]) {
+      const free = of(kind).length ? rows(k) : [];
+      for (const [key, v] of of(kind)) {
+        const [sk, , i] = key.split(":");
+        const row = was.sectors?.[sk]?.[k]?.[i];
+        // Две лампы в одной точке различаются остальным: силой, цветом.
+        const odds = (r) => r.row.filter((x, n) => n > 1 && !same(x, row[n])).length;
+        const found = row && free.filter((r) => close(r.row, way.to(row[0], row[1]))).sort((a, b) => odds(a) - odds(b))[0];
+        if (!found) { if (v) lost++; continue; }
+        free.splice(free.indexOf(found), 1);
+        set(kind, `${found.sk}:${k}:${found.i}`, v && put(v));
+      }
+    }
+
+    // У тайла Boundless x, y — левый верхний угол, а с якорем — сам якорь. Картинка одной и той же вещи в
+    // новой выгрузке может зваться иначе: место и размер важнее.
+    const mid = (t) => (t.anchorX == null ? [t.x + t.w / 2, t.y + t.h / 2] : [t.x, t.y]);
+    const name = (t) => t.src?.split("?")[0].split("/").pop();
+    const free = [...(now.tiles ?? []).entries()];
+    for (const [key, v] of of("tileEdits")) {
+      const t = was.tiles?.[key.split(":")[1]];
+      const fit = t ? free.filter(([, n]) => close(mid(n), way.to(...mid(t))) && close([n.w, n.h], [t.w * way.k, t.h * way.k])) : [];
+      const found = fit.find(([, n]) => name(n) === name(t)) ?? fit[0];
+      if (!found) { if (v) lost++; continue; }
+      free.splice(free.indexOf(found), 1);
+      set("tileEdits", `t:${found[0]}`, v && { ...put(v), w: v.w * way.k, h: v.h * way.k, src: v.src === t.src ? found[1].src : v.src });
+    }
+
+    // Двери: и правки, и состояние — открыта, заперта. Ключи состояния у Boundless бывали трёх видов.
+    const mine = edits.wallEdits?.[m.from] ?? {}, states = edits.doorStates ?? {};
+    const state = (sk, i, w) => states[`${m.from}::${sk}_${w}${i}`] ?? states[`${m.from}:${sk}:${w && "w:"}${i}`] ?? states[`${sk}_${w}${i}`];
+    const setState = (key, v) => { if (v !== undefined) (out.doorStates ??= {})[`${m.id}::${key}`] = v; };
+    const ends = (r) => [way.to(r[0], r[1]), way.to(r[2], r[3])];
+    const line = (c) => [...way.at(c[0], c[1]), ...way.at(c[2], c[3])];
+    const doors = rows("d");
+    for (const [sk, s] of Object.entries(was.sectors ?? {})) {
+      for (const [i, row] of (s.d ?? []).entries()) {
+        const v = mine[`${sk}:d:${i}`], open = state(sk, i, "");
+        if (v === undefined && open === undefined) continue;
+        const [a, b] = ends(row);
+        const found = doors.find(({ row: [x0, y0, x1, y1] }) => (close(a, [x0, y0]) && close(b, [x1, y1])) || (close(b, [x0, y0]) && close(a, [x1, y1])));
+        if (!found) { if (v) lost++; continue; }
+        if (v !== undefined) set("wallEdits", `${found.sk}:d:${found.i}`, v && { ...v, c: line(v.c) });
+        setState(`${found.sk}_${found.i}`, open);
+      }
+    }
+
+    // Длинную стену манифест режет по границам секторов, а они вместе с картой могли переехать. Правка
+    // ложится на ту же часть стены: целый кусок — под его номером, часть куска — кусок гаснет, и всё, что
+    // от него осталось, встаёт обычными стенами Foundry.
+    const cuts = Object.entries(mine).flatMap(([key, v]) => {
+      const [sk, k, i] = key.split(":");
+      const row = k === "w" && was.sectors?.[sk]?.w?.[i];
+      return row ? [{ v, ends: ends(row), open: state(sk, i, "w"), used: false }] : [];
+    });
+    const wall = (c, v) => walls.push({
+      _id: foundry.utils.randomID(), levels: [m.id], c: c.map(Math.round), move: v.move ?? 20, sight: v.sight ?? 20, light: v.light ?? 20, sound: v.sound ?? 20, dir: v.dir || 0,
+      door: v.door || 0, ds: v.ds || 0, ...Object.fromEntries(["doorSound", "threshold", "animation", "flags"].filter((k) => v[k]).map((k) => [k, v[k]]))
+    });
+    for (const { sk, i, row } of cuts.length ? rows("w") : []) {
+      const own = [[row[0], row[1]], [row[2], row[3]]];
+      const parts = cuts.map((cut) => ({ cut, span: overlap(own, cut.ends, tight) })).filter((p) => p.span).sort((a, b) => a.span[0] - b.span[0]);
+      if (!parts.length) continue;
+      // Правка на части куска — той же частью себя: передвинутая стена остаётся там, куда её увели.
+      const part = ({ cut, span }) => {
+        const [s0, s1] = overlap(cut.ends, span.map((t) => along(own, t)), tight) ?? [0, 1];
+        const c = line(cut.v.c), at = (t) => along([[c[0], c[1]], [c[2], c[3]]], t);
+        return { ...cut.v, c: [...at(s0), ...at(s1)] };
+      };
+      for (const p of parts) p.cut.used = true;
+      const [{ cut, span }] = parts;
+      if (parts.length === 1 && span[0] === 0 && span[1] === 1) {
+        const v = cut.v && part(parts[0]);
+        set("wallEdits", `${sk}:w:${i}`, v && { ...v, c: v.c.map(Math.round) });
+        if (v?.door) setState(`${sk}_w${i}`, cut.open);
+        continue;
+      }
+      set("wallEdits", `${sk}:w:${i}`, null);
+      const [move, sight, light, sound, dir] = row.slice(4);
+      const rest = (t0, t1) => { if (t1 > t0) wall([...along(own, t0), ...along(own, t1)], { move, sight, light, sound, dir }); };
+      let from = 0;
+      for (const p of parts) {
+        rest(from, p.span[0]);
+        if (p.cut.v) { const v = part(p); wall(v.c, { ...v, ds: p.cut.open ?? v.ds }); }
+        from = Math.max(from, p.span[1]);
+      }
+      rest(from, 1);
+    }
+    lost += cuts.filter((c) => c.v && !c.used).length;
+  }
+  Object.assign(scene.flags[WORLD], out);
+  if (walls.length) scene.walls = [...(scene.walls ?? []), ...walls];
+  if (lost) ui.notifications.warn(tr("EditsLost", { count: lost }), { permanent: true });
+}
+
+const along = ([a, b], t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+
+// Общая часть двух отрезков на одной прямой — долями первого; нет её — `null`. Меряем по длинному:
+// у короткого куска направление грубое, вдали он ушёл бы в сторону. `tight` — точность, точек.
+function overlap(one, two, tight) {
+  const size = ([a, b]) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+  const place = ([a, b], p) => {
+    const [x, y, len] = [b[0] - a[0], b[1] - a[1], size([a, b])];
+    return { t: ((p[0] - a[0]) * x + (p[1] - a[1]) * y) / len ** 2, off: Math.abs((p[0] - a[0]) * y - (p[1] - a[1]) * x) / len };
+  };
+  const len = size(one);
+  if (len < 1 || size(two) < 1) return null;
+  const [long, short] = len >= size(two) ? [one, two] : [two, one];
+  if (short.some((p) => place(long, p).off > tight)) return null;
+  let [t0, t1] = two.map((p) => Math.min(Math.max(place(one, p).t, 0), 1)).sort((a, b) => a - b);
+  if (t0 * len < tight) t0 = 0;
+  if ((1 - t1) * len < tight) t1 = 1;
+  return (t1 - t0) * len > Math.min(tight, len / 2) ? [t0, t1] : null;
 }
 
 // Области, что добавил Мастер. Поведение выключенного модуля ядро не примет — и не обновило бы
@@ -382,9 +529,8 @@ const floorsOf = (levels) => (levels?.length ? levels.map((l) => ({ id: l._id, f
   .sort((a, b) => a.bottom - b.bottom)
   .map((l, k) => ({ ...l, floor: l.floor ?? k }));
 
-// Поставленное в Foundry остаётся на своём этаже, где бы он теперь ни был; этажа больше нет —
-// переходит на ближайший, лучше нижний.
-function refloor(mine, scene, kept) {
+// Где теперь каждый прежний этаж; `gone` — его больше нет, и он сводится к ближайшему, лучше к нижнему.
+function floorMoves(mine, scene) {
   const before = floorsOf(mine.levels), after = floorsOf(scene.levels);
   const same = before.map((b) => after.find((a) => a.floor === b.floor));
   const moves = before.map((b, k) => {
@@ -393,7 +539,14 @@ function refloor(mine, scene, kept) {
     to ??= after[0];
     return { from: b.id, id: to.id, gone: !same[k], bottom: b.bottom, shift: to.bottom - b.bottom, to };
   });
-  const split = before.length === 1 && after.length > 1;
+  // Этаж был один, а стало несколько.
+  moves.split = before.length === 1 && after.length > 1;
+  return moves;
+}
+
+// Поставленное в Foundry остаётся на своём этаже, где бы он теперь ни был.
+function refloor(mine, moves, kept) {
+  const { split } = moves;
   if (!split && moves.every((m) => m.from === m.id && !m.shift)) return;
   const of = (id) => moves.find((m) => m.from === id);
   const at = (z) => moves.findLast((m) => m.bottom <= z) ?? moves[0];
@@ -424,7 +577,7 @@ function refloor(mine, scene, kept) {
     if (pit.level) pit.level = of(pit.level)?.id ?? pit.level;
     else if (split) pit.level = moves[0].id;
   }
-  for (const k of [...KEEP, "regions"]) {
+  for (const k of Object.keys(kept)) {
     if (k === "tokens") continue;
     for (const d of kept[k]) {
       const was = (d.levels ?? []).map(of).filter(Boolean), left = was.filter((m) => !m.gone);
@@ -460,10 +613,10 @@ function settleLive(mine, scene) {
 }
 
 // Карта выросла влево или вверх (флаг `origin` — клеток с начала карты) или
-// выгружена с другой клеткой: то, что стоит на сцене, едет туда же, куда уехала
-// карта под ним. Флага нет (выгрузка до 0.2.37) — считаем, что карта не росла.
-// Возвращает, сколько вещей сдвинулось, 0 — ничего не менялось.
-function relocate(old, scene, kept, mine) {
+// выгружена с другой клеткой: куда уехала точка сцены. `to` — точно, `at` — в целых
+// точках, `k` — во сколько раз выросла клетка. Флага нет (выгрузка до 0.2.37) — считаем,
+// что карта не росла.
+function wayOf(old, scene) {
   const o0 = old.flags?.[MODULE_ID]?.origin ?? [0, 0];
   const o1 = scene.flags?.[MODULE_ID]?.origin ?? o0;
   const g0 = old.grid.size;
@@ -476,11 +629,23 @@ function relocate(old, scene, kept, mine) {
   } catch (err) { console.warn(`${MODULE_ID} | отступ новой сцены`, err); }
   const [dx, dy] = [o1[0] - o0[0], o1[1] - o0[1]];
   const k = g1 / g0;
-  if (!dx && !dy && k === 1 && x0 === x1 && y0 === y1) return 0;
-  const at = (x, y) => [Math.round(x1 + ((x - x0) / g0 + dx) * g1), Math.round(y1 + ((y - y0) / g0 + dy) * g1)];
+  if (!dx && !dy && k === 1 && x0 === x1 && y0 === y1) return { g0, g1, k, still: true, to: (x, y) => [x, y], at: (x, y) => [x, y] };
+  const to = (x, y) => [x1 + ((x - x0) / g0 + dx) * g1, y1 + ((y - y0) / g0 + dy) * g1];
+  return { g0, g1, k, still: false, to, at: (x, y) => to(x, y).map((v) => Math.round(v)) };
+}
+
+// То, что стоит на сцене, едет туда же, куда уехала карта под ним. Возвращает, сколько вещей
+// сдвинулось, 0 — ничего не менялось.
+function relocate({ still, at, k, g0, g1 }, scene, kept, mine) {
+  if (still) return 0;
   let n = 0;
-  for (const key of KEEP) {
+  for (const key of Object.keys(kept)) {
+    if (key === "regions") continue;
     for (const d of kept[key]) {
+      if (key === "walls") {
+        d.c = [...at(d.c[0], d.c[1]), ...at(d.c[2], d.c[3])];
+        n++;
+      }
       if (typeof d.x !== "number" || typeof d.y !== "number") continue;
       [d.x, d.y] = at(d.x, d.y);
       // Рисунок задан в точках сцены — тянется вместе с клеткой.
@@ -488,6 +653,10 @@ function relocate(old, scene, kept, mine) {
         if (typeof d.shape.width === "number") d.shape.width *= k;
         if (typeof d.shape.height === "number") d.shape.height *= k;
         if (Array.isArray(d.shape.points)) d.shape.points = d.shape.points.map((v) => v * k);
+      }
+      if (key === "tiles") {
+        d.width *= k;
+        d.height *= k;
       }
       n++;
     }
@@ -554,8 +723,9 @@ async function importExport(path, target) {
   if (target === null) return;
   const old = target ? game.scenes.get(target) : null;
   if (target && !old) throw new Error(`сцены ${target} нет`);
-  await settleWorld(scene, dir);
-  return applyScene(scene, old, { source: path });
+  const id = old?.id ?? foundry.utils.randomID();
+  const worlds = await settleWorld(scene, dir, id, old);
+  return applyScene(scene, old, { source: path, id, worlds });
 }
 
 // Картинки выгрузки — рядом с её .json. Выгрузку, сделанную не прямо в данные
@@ -589,24 +759,47 @@ function movePaths(data, own, dir, folders = []) {
 }
 
 // Мир Boundless: земля, стены и предметы этажа — в манифесте рядом с .json сцены, и пути в нём свои.
-// Папку перенесли — манифест переписывается под новое место. Адрес — с меткой времени: прочитанный
-// манифест Boundless держит в памяти и после обновления сцены показывал бы прежнюю карту.
-async function settleWorld(scene, dir) {
-  const FP = foundry.applications.apps.FilePicker.implementation;
-  const stamp = Date.now(), seen = new Set();
-  for (const flag of [scene, ...(scene.levels ?? [])].map((d) => d.flags?.[WORLD])) {
-    if (!flag?.manifestUrl) continue;
-    const name = flag.manifestUrl.split("?")[0].split("/").pop(), path = `${dir}/${name}`;
-    flag.manifestUrl = `${path}?v=${stamp}`;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const manifest = await readManifest(flag.manifestUrl);
-    if (!manifest) throw Object.assign(new Error(`${path}: манифеста нет`), { tell: tr("WorldLost", { name }) });
-    if (!rebaseWorld(manifest, dir)) continue;
-    const r = await FP.upload("data", dir, new File([JSON.stringify(manifest)], name, { type: "application/json" }), {}, { notify: false });
-    if (!r?.path) throw new Error(`${path}: Foundry не принял файл`);
+// Сцене — его копия (`scenes/<id сцены>_<имя>`) с путями нынешней папки: свой манифест программа при
+// следующей выгрузке перепишет, а по прежнему ещё искать вещи, которые Мастер правил (`moveEdits`).
+// Адрес — с меткой времени: прочитанный манифест Boundless держит в памяти и показывал бы прежнюю карту.
+// Возвращает манифесты этажей, прежние и новые.
+const COPIES = "scenes";
+const fileOf = (url) => url.split("?")[0].split("/").pop();
+
+async function settleWorld(scene, dir, id, old) {
+  const flags = [scene, ...(scene.levels ?? [])].map((d) => d.flags?.[WORLD]).filter((f) => f?.manifestUrl);
+  if (!flags.length) return;
+  const stamp = Date.now(), fresh = new Map();
+  for (const name of new Set(flags.map((f) => fileOf(f.manifestUrl)))) {
+    const manifest = await readManifest(`${dir}/${name}?v=${stamp}`);
+    if (!manifest) throw Object.assign(new Error(`${dir}/${name}: манифеста нет`), { tell: tr("WorldLost", { name }) });
+    rebaseWorld(manifest, dir);
+    fresh.set(name, manifest);
   }
+  const now = new Map(manifestUrls(scene).filter(([, url]) => url).map(([level, url]) => [level, fresh.get(fileOf(url))]));
+  const was = new Map();
+  for (const [level, url] of old ? manifestUrls(old.toObject()) : []) {
+    if (!url) continue;
+    const [path] = url.split("?");
+    // Сцена, поставленная до 0.2.65, смотрит в саму выгрузку, а там уже новая карта: прежняя — если повезёт,
+    // в памяти Boundless.
+    const manifest = path.includes(`/${COPIES}/`) ? await readManifest(`${path}?v=${stamp}`)
+      : globalThis.Boundless?.manifestCache?.get?.(url) ?? ([...fresh.keys()].some((name) => path === `${dir}/${name}`) ? null : await readManifest(url));
+    if (manifest) was.set(level, manifest);
+  }
+  const FP = foundry.applications.apps.FilePicker.implementation;
+  try { await FP.createDirectory("data", `${dir}/${COPIES}`); } catch (err) { /* уже есть */ }
+  for (const [name, manifest] of fresh) {
+    const r = await FP.upload("data", `${dir}/${COPIES}`, new File([JSON.stringify(manifest)], `${id}_${name}`, { type: "application/json" }), {}, { notify: false });
+    if (!r?.path) throw new Error(`${dir}/${name}: Foundry не принял файл`);
+  }
+  for (const f of flags) f.manifestUrl = `${dir}/${COPIES}/${id}_${fileOf(f.manifestUrl)}?v=${stamp}`;
+  return { was, now };
 }
+
+// Манифест каждого этажа: свой, а у нижнего, если своего нет, — общий.
+const manifestUrls = (scene) => (scene.levels?.length ? scene.levels : [{ _id: "defaultLevel0000" }])
+  .map((l, k) => [l._id, l.flags?.[WORLD]?.manifestUrl ?? (k ? null : scene.flags?.[WORLD]?.manifestUrl)]);
 
 async function readManifest(url) {
   const [path, query] = url.split("?");
@@ -632,7 +825,7 @@ async function chooseScene(scene, path) {
     .map((s) => `<option value="${s.id}"${s === same ? " selected" : ""}>${esc(s.name)}${s.folder ? ` — ${esc(s.folder.name)}` : ""}</option>`).join("");
   const content = `<p>${tr("Export")} <b>${esc(path)}</b></p>
     <div class="form-group"><label>${tr("Target")}</label><select name="target"><option value=""${same ? "" : " selected"}>${tr("NewScene", { folder: FOLDER })}</option>${opts}</select></div>
-    <p class="hint">${tr("UpdateHint")}</p>`;
+    <p class="hint">${tr("UpdateHint")}${scene.flags?.[WORLD] ? ` ${tr("UpdateHintWorld")}` : ""}</p>`;
   const res = await foundry.applications.api.DialogV2.wait({
     window: { title: tr("ImportTitle") },
     position: { width: 520 },
@@ -679,88 +872,107 @@ export async function chests(scene) {
   // Метка тайла из выгрузки — картинки `{ open, empty }`; метка токена — его этаж `{ level }`, у прежних сборок `true`.
   // Снизу вверх: прежние сборки ставили все сундуки на нижний этаж, и безэтажный токен достаётся нижнему тайлу.
   const marked = [...chestTiles(scene), ...(await worldChests(scene))].sort((a, b) => a.elevation - b.elevation);
-  if (!marked.length) return;
+  // Места и этажи сундуков карты, что на сцене уже стояли. Есть в списке, а токена нет — его убрал Мастер, и
+  // обновление его не вернёт. Списка нет вовсе — сцену ставил модуль до 0.2.65.
+  const put = scene.flags?.[MODULE_ID]?.chestsPut;
   const gv = game.modules.get("gridventory");
   const api = gv?.active ? gv.api : null;
   const grid = scene.grid.size;
-  const done = [], taken = new Set(), known = [];
-  let failed = 0, closed = 0;
+  const taken = new Set();
   const origin = scene.flags?.[MODULE_ID]?.origin ?? [0, 0];
   const { sceneX = 0, sceneY = 0 } = scene.dimensions ?? {};
   const spotOf = (t) => [(t.x - sceneX) / grid - origin[0], (t.y - sceneY) / grid - origin[1]].map((v) => Math.round(v * 100) / 100);
   const stand = scene.tokens.filter((k) => k.flags?.[MODULE_ID]?.chest);
   const near = (a, b) => Array.isArray(a) && Math.abs(a[0] - b[0]) < 0.25 && Math.abs(a[1] - b[1]) < 0.25;
+  const floor = (k) => k.flags[MODULE_ID].chest.level;
+  const all = marked.map((t) => ({ t, spot: spotOf(t), floor: floorOf(scene, t.level) }));
   // Сначала — все, кто помнит своё место: иначе передвинутый сошёл бы за соседа, на чьё место встал.
-  const mineOf = new Map();
-  for (const t of marked) {
-    const spot = spotOf(t);
-    const k = stand.find((k) => !taken.has(k.id) && near(k.flags[MODULE_ID].chest.at, spot) && (k.flags[MODULE_ID].chest.level ?? t.level) === t.level);
-    if (k) { taken.add(k.id); mineOf.set(t, k); }
+  for (const c of all) {
+    c.token = stand.find((k) => !taken.has(k.id) && near(k.flags[MODULE_ID].chest.at, c.spot) && (floor(k) ?? c.t.level) === c.t.level);
+    if (c.token) taken.add(c.token.id);
   }
-  // Убранные Мастером не возвращаются. Сундука больше нет на карте — и помнить о нём незачем.
-  const gone = scene.flags?.[MODULE_ID]?.chestsGone ?? [], still = [];
-  for (const t of marked) {
-    const { open, empty, elevation, level } = t;
-    const spot = spotOf(t);
-    const x = Math.round(t.x - t.width / 2), y = Math.round(t.y - t.height / 2);
+  for (const c of all) {
+    if (c.token) continue;
+    const x = Math.round(c.t.x - c.t.width / 2), y = Math.round(c.t.y - c.t.height / 2);
     // Сундук после обновления сцены мог сдвинуться вслед за картой с округлением — допуск в четверть клетки.
     // Сундуки прежних сборок не помнят этаж (в метке `true`) — их узнаём по месту; новые — по месту и этажу.
     // Один токен — за один тайл: сундуки друг над другом на разных этажах иначе сочлись бы одним.
     const here = stand.filter((k) => !taken.has(k.id) && Math.abs(k.x - x) < grid / 4 && Math.abs(k.y - y) < grid / 4);
-    const floor = (k) => k.flags[MODULE_ID].chest.level;
-    const there = mineOf.get(t) ?? here.find((k) => floor(k) && floor(k) === level) ?? here.find((k) => !floor(k) || !level);
-    const out = there ? null : gone.find((g) => near(g, spot) && g[2] === floorOf(scene, level));
-    if (there) {
-      taken.add(there.id);
-      if (!near(there.flags[MODULE_ID].chest.at, spot)) known.push({ _id: there.id, [`flags.${MODULE_ID}.chest`]: { level: floor(there) ?? level, at: spot } });
-    } else if (out) {
-      still.push(out);
+    c.token = here.find((k) => floor(k) && floor(k) === c.t.level) ?? here.find((k) => !floor(k) || !c.t.level);
+    if (c.token) taken.add(c.token.id);
+    else c.out = !!put?.some((g) => near(g, c.spot) && g[2] === c.floor);
+  }
+  // Без списка не понять, убрал сундук Мастер или его только что добавили на карту, — спросить, один раз.
+  const lone = all.filter((c) => !c.token && !c.out);
+  let sure = !!put || !lone.length;
+  if (!sure && api?.createLootPile) {
+    const answer = await askChests(lone.length);
+    sure = answer !== null;
+    if (answer !== "put") for (const c of lone) c.out = true;
+  }
+  let failed = 0, closed = 0;
+  for (const c of all) {
+    const { t, spot } = c;
+    if (c.token || c.out) {
+      c.done = true;
     } else if (!api?.createLootPile) {
       closed++;
-      continue;
     } else {
       // Токен без своего актёра: Gridventory держит содержимое в данных токена.
       const made = await api.createLootPile({
         sceneId: scene.id,
-        position: { x, y },
+        position: { x: Math.round(t.x - t.width / 2), y: Math.round(t.y - t.height / 2) },
         name: tr("Chest"),
         // Этаж — только здесь: поле `level` самого createLootPile Gridventory 14.2 не передаёт дальше.
         tokenOverrides: {
-          ...(level ? { level } : {}),
-          elevation,
+          ...(t.level ? { level: t.level } : {}),
+          elevation: t.elevation,
           name: tr("Chest"),
           displayName: CONST.TOKEN_DISPLAY_MODES.OWNER,
           width: t.width / grid, height: t.height / grid,
           rotation: t.rotation,
           texture: { src: t.src, scaleX: t.scaleX, scaleY: t.scaleY, tint: t.tint },
-          flags: { [MODULE_ID]: { chest: { level, at: spot } } }
+          flags: { [MODULE_ID]: { chest: { level: t.level, at: spot } } }
         },
         storage: {
           type: "container", closed: true, pickupable: false, deleteWhenEmpty: false,
-          visuals: { closedImg: t.src, openImg: open, emptyImg: empty, lockedImg: t.src, defaultImg: t.src },
+          visuals: { closedImg: t.src, openImg: t.open, emptyImg: t.empty, lockedImg: t.src, defaultImg: t.src },
           sounds: { open: CHEST_SFX_OPEN, close: CHEST_SFX_CLOSE }
         }
       }).catch((error) => ({ ok: false, error }));
+      c.done = !!made && made.ok !== false;
       // Не вышло — тайл остаётся, как был: сундук не пропадёт с карты.
-      if (!made || made.ok === false) {
+      if (!c.done) {
         console.warn(`${MODULE_ID} | сундук не создан`, made);
         failed++;
-        continue;
       }
-      if (made.data?.tokenId) taken.add(made.data.tokenId);
     }
-    done.push(t);
   }
-  if (known.length) await scene.updateEmbeddedDocuments("Token", known);
-  const tiles = done.filter((t) => t.id).map((t) => t.id);
+  const moved = all.filter((c) => c.token && !near(c.token.flags[MODULE_ID].chest.at, c.spot));
+  if (moved.length) await scene.updateEmbeddedDocuments("Token", moved.map((c) => ({ _id: c.token.id, [`flags.${MODULE_ID}.chest`]: { level: floor(c.token) ?? c.t.level, at: c.spot } })));
+  const done = all.filter((c) => c.done);
+  const tiles = done.filter((c) => c.t.id).map((c) => c.t.id);
   if (tiles.length) await scene.deleteEmbeddedDocuments("Tile", tiles);
   // Картинку мира Boundless убирает сам Boundless — в этой сцене, а не в манифесте.
-  const changes = Object.fromEntries(done.filter((t) => t.key).map((t) => [`flags.${WORLD}.tileEdits.${t.level}.${t.key}`, null]));
-  if (still.length !== gone.length) changes[`flags.${MODULE_ID}.chestsGone`] = still;
+  const changes = Object.fromEntries(done.filter((c) => c.t.key).map((c) => [`flags.${WORLD}.tileEdits.${c.t.level}.${c.t.key}`, null]));
+  // Сундука больше нет на карте — и помнить о нём незачем.
+  const seen = done.map((c) => [...c.spot, c.floor]);
+  if (sure && JSON.stringify(seen) !== JSON.stringify(put)) changes[`flags.${MODULE_ID}.chestsPut`] = seen;
   if (Object.keys(changes).length) await scene.update(changes);
   if (closed) ui.notifications.info(tr("NeedGridventory"));
   if (failed) ui.notifications.warn(tr("ChestFailed", { n: failed }));
 }
+
+// "put", "skip"; окно закрыли — `null`: сундуки не ставятся, а при следующем обновлении вопрос будет снова.
+const askChests = (count) => foundry.applications.api.DialogV2.wait({
+  window: { title: tr("ChestsTitle") },
+  content: `<p>${tr("ChestsAsk", { count })}</p>`,
+  buttons: [
+    { action: "put", label: tr("ChestsPut"), icon: "fa-solid fa-check", default: true },
+    { action: "skip", label: tr("ChestsSkip"), icon: "fa-solid fa-xmark" }
+  ],
+  rejectClose: false
+});
 
 // Сундуки сцены в одном виде: `x`, `y` — середина, `id` — тайл сцены, `key` — тайл мира Boundless.
 const chestTiles = (scene) => scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest && typeof t.flags[MODULE_ID].chest === "object").map((t) => ({
@@ -791,27 +1003,6 @@ async function worldChests(scene) {
 }
 
 const floorOf = (scene, level) => floorsOf([...(scene.levels ?? [])].map((l) => ({ _id: l.id, elevation: l.elevation, flags: l.flags }))).find((l) => l.id === level)?.floor ?? 0;
-
-// Мастер убрал сундук — сцена запоминает его место на карте и этаж, и обновление его не вернёт.
-// Убирают и по многу сразу: сцена меняется один раз.
-let cleared = [], clearing = Promise.resolve();
-export function chestRemoved(token) {
-  const chest = token.flags?.[MODULE_ID]?.chest, scene = token.parent;
-  if (!Array.isArray(chest?.at) || game.user !== game.users.activeGM || game.scenes.get(scene?.id) !== scene) return clearing;
-  cleared.push({ scene, spot: [...chest.at, floorOf(scene, chest.level)] });
-  if (cleared.length === 1) clearing = clearing.then(rememberCleared).catch((err) => console.error(`${MODULE_ID} | убранные сундуки`, err));
-  return clearing;
-}
-
-async function rememberCleared() {
-  const list = cleared;
-  cleared = [];
-  for (const scene of new Set(list.map((c) => c.scene))) {
-    const spots = list.filter((c) => c.scene === scene).map((c) => c.spot);
-    await scene.update({ [`flags.${MODULE_ID}.chestsGone`]: [...(scene.flags?.[MODULE_ID]?.chestsGone ?? []), ...spots] });
-  }
-}
-Hooks.on("deleteToken", (token) => { chestRemoved(token); });
 
 async function chestFolder() {
   return game.folders.find((f) => f.type === "Actor" && f.name === FOLDER) ?? (await Folder.implementation.create({ name: FOLDER, type: "Actor" }));
@@ -1784,6 +1975,15 @@ export function weatherByFloor() {
   if (canvas.weather) canvas.weather.visible = !canvas.level?.flags?.[MODULE_ID]?.indoors;
 }
 Hooks.on("canvasReady", weatherByFloor);
+
+// Общий свет Foundry — тоже один на сцену: под дневной улицей светло было и в пещере. Этажу со своим светом
+// выгрузка пишет, горит ли на нём общий (`light`); насколько там темно — её область «Свет этажа». Ядро
+// настраивает свет заново при каждой смене тьмы, этажа и настроек сцены — и каждый раз зовёт этот хук.
+export function lightByFloor() {
+  const own = canvas.level?.flags?.[MODULE_ID]?.light;
+  if (typeof own === "boolean") canvas.environment?.globalLightSource?.initialize({ disabled: !own });
+}
+Hooks.on("initializeCanvasEnvironment", lightByFloor);
 
 Hooks.once("3DCanvasReady", (L) => {
   const lay = L?.createTable;

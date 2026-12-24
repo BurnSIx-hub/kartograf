@@ -95,6 +95,11 @@ impl App {
     /// Настройки сцены с открытого этажа — на все остальные ([`Map::take_scene`]).
     pub fn share_scene(&mut self) {
         let at = self.level;
+        if self.levels.len() > 1 {
+            std::mem::swap(&mut self.map, &mut self.levels[at]);
+            map::part_light(&mut self.levels);
+            std::mem::swap(&mut self.map, &mut self.levels[at]);
+        }
         for (k, other) in self.levels.iter_mut().enumerate() {
             if k != at {
                 if self.map.sky != Some(false) {
@@ -116,12 +121,22 @@ impl App {
         }
     }
 
+    /// Свет открытого этажа — свой или, как у прочих, один на сцену.
+    pub fn set_own_light(&mut self, own: bool) {
+        self.map.own_light = Some(own);
+        let shared = self.levels.iter().enumerate().find(|(k, m)| *k != self.level && !m.has_own_light());
+        if let Some((_, from)) = shared.filter(|_| !own) {
+            self.map.take_light(from);
+        }
+    }
+
     /// Новый этаж выше текущего (`above`) или ниже; история правок сбрасывается.
     pub fn add_level(&mut self, above: bool) {
         let mut fresh = self.map.new_level();
         fresh.floor = map::next_floor(&self.levels);
         let at = if above { self.level + 1 } else { self.level };
         self.levels[self.level] = self.map.clone();
+        fresh.take_light(&self.levels[map::light_floor(&self.levels.iter().collect::<Vec<_>>())]);
         self.levels.insert(at, fresh);
         self.level = if above { self.level } else { self.level + 1 };
         self.undo.clear();

@@ -260,6 +260,14 @@ impl App {
             self.map.built_light = false;
             self.share_scene();
         }
+        if self.levels.len() > 1 {
+            let mut own = self.map.has_own_light();
+            if ui.checkbox(&mut own, "Только на этом этаже").on_hover_text("У этажа свой свет: под дневной улицей в пещере темно. Пещере и подземелью из генератора ставится само").changed() {
+                self.checkpoint();
+                self.set_own_light(own);
+                self.share_scene();
+            }
+        }
         ui.separator();
         ui.label("От крон");
         let mut particles = self.map.particles.clone();

@@ -418,7 +418,7 @@ pub fn manifest(scene: &Value, world: &World, pyramid: &str) -> Value {
 /// манифест в `flags.boundless.manifestUrl`, картинок уровня нет — их даёт пирамида.
 ///
 /// `live` — области (вода, звуки мест, потолки, переходы между этажами) и флаги сцены обычной
-/// выгрузки всей карты: Wild Canvas оживляет их и в сцене Boundless; оттуда же погода и этажи
+/// выгрузки всей карты: Wild Canvas оживляет их и в сцене Boundless; оттуда же погода, свет и этажи
 /// (что сквозь этаж видно, решает вся карта: в одном куске пол бывает сплошным, а в другом — нет).
 ///
 /// `_stats` — как у обычной выгрузки: файл без версии ядро при обновлении сцены мигрирует как старый,
@@ -428,7 +428,7 @@ pub fn scene(scene: &Value, world: &World, manifests: &[String], live: &Value) -
         "name": format!("{} (Boundless)", scene["name"].as_str().unwrap_or("Картограф")),
         "width": world.side, "height": world.side, "padding": 0,
         "grid": scene["grid"], "tokenVision": true,
-        "environment": scene["environment"],
+        "environment": if live["environment"].is_object() { &live["environment"] } else { &scene["environment"] },
         "weather": live["weather"].as_str().unwrap_or_default(),
         "backgroundColor": "#000000",
         "flags": {"boundless": {"enabled": true, "manifestUrl": manifests.first()}}
@@ -1077,10 +1077,10 @@ mod tests {
         assert_eq!((l["lights"].as_array().unwrap().len(), u["lights"].as_array().unwrap().len()), (0, 1));
         assert_eq!((l["tiles"].as_array().unwrap().len(), u["tiles"].as_array().unwrap().len()), (1, 0), "тайл лежит на своём этаже, хоть виден и сверху");
         let world = World::new(1000, 1000, 100);
-        let live = json!({"flags": {"burn-living-map": {"ambience": "town-1"}}, "regions": [{"name": "Вода"}], "weather": "snow"});
+        let live = json!({"flags": {"burn-living-map": {"ambience": "town-1"}}, "regions": [{"name": "Вода"}], "weather": "snow", "environment": {"darknessLevel": 0.5}});
         let s = super::scene(&scene, &world, &["k/a.json".into(), "k/b.json".into()], &live);
         assert_eq!((s["flags"]["burn-living-map"]["ambience"].as_str(), s["regions"][0]["name"].as_str()), (Some("town-1"), Some("Вода")), "живое — в сцене");
-        assert_eq!(s["weather"], "snow", "погода карты — в сцене");
+        assert_eq!((s["weather"].as_str(), s["environment"]["darknessLevel"].as_f64()), (Some("snow"), Some(0.5)), "погода и свет карты — в сцене");
         assert_eq!(s["flags"]["boundless"]["manifestUrl"], "k/a.json");
         assert_eq!(s["levels"][1]["flags"]["boundless"]["manifestUrl"], "k/b.json");
         assert_eq!(s["levels"][1]["visibility"]["levels"], json!(["L0"]), "сверху виден низ");

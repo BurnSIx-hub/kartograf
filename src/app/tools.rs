@@ -390,7 +390,7 @@ impl App {
             "level": self.level, "levels": self.levels.len(),
             "level_names": (0..self.levels.len()).map(|k| self.level_name(k)).collect::<Vec<_>>(),
             "seed": m.seed,
-            "scene": {"ambience": m.ambience, "light": m.scene_light, "particles": m.particles, "weather": m.weather, "current": m.current, "drift": m.drift,
+            "scene": {"ambience": m.ambience, "light": m.scene_light, "own_light": m.has_own_light(), "particles": m.particles, "weather": m.weather, "current": m.current, "drift": m.drift,
                 "shadows": {"on": m.shadows.on, "angle": m.shadows.angle, "dist": m.shadows.dist, "blur": m.shadows.blur, "opacity": m.shadows.opacity, "fade": m.shadows.fade}},
             "objects": m.props.len(), "walls": m.walls.len(), "doors": m.portals.len(),
             "labels": m.labels.len(), "paths": m.paths.len(), "roofs": m.roofs.len() + m.outline_roofs.len(), "platforms": m.platforms.len(),
@@ -1425,6 +1425,10 @@ impl App {
                     .collect::<Result<Vec<_>, String>>()?,
             ),
         };
+        let own_light = a["own_light"].as_bool();
+        if own_light.is_some() && self.levels.len() < 2 {
+            return Err("own_light: свой свет бывает у этажа, когда их несколько".into());
+        }
         let sun = &a["shadows"];
         if !sun.is_null() && !sun.is_object() {
             return Err("shadows: {on, angle, dist, blur, opacity, fade}".into());
@@ -1452,6 +1456,10 @@ impl App {
         if let Some(v) = ambience {
             m.ambience = v;
         }
+        if let Some(own) = own_light {
+            self.set_own_light(own);
+        }
+        let m = &mut self.map;
         if let Some(v) = light {
             m.scene_light = v;
             m.built_light = false;
@@ -1478,7 +1486,7 @@ impl App {
         let m = &self.map;
         let flows: Vec<Value> = m.flows.iter().map(|f| json!({"points": f.points, "current": f.current, "drift": f.drift})).collect();
         let s = &m.shadows;
-        Ok(json!({"ambience": m.ambience, "light": m.scene_light, "particles": m.particles, "weather": m.weather, "current": m.current, "drift": m.drift, "flows": flows, "rails": m.rails,
+        Ok(json!({"ambience": m.ambience, "light": m.scene_light, "own_light": m.has_own_light(), "particles": m.particles, "weather": m.weather, "current": m.current, "drift": m.drift, "flows": flows, "rails": m.rails,
             "shadows": {"on": s.on, "angle": s.angle, "dist": s.dist, "blur": s.blur, "opacity": s.opacity, "fade": s.fade}}))
     }
 

@@ -282,13 +282,13 @@ pub fn dry_part(img: &image::RgbaImage, sunk: f32) -> image::RgbaImage {
 const DIM_DARKNESS: f64 = 0.5;
 
 /// Свет сцены Foundry: включён ли общий свет и насколько сцена притемнена. Выбор карты
-/// (`scene_light`) — прежде догадки по звуку места.
+/// (`scene_light`) — прежде догадки по звуку места; он у этажей один, поэтому в пещере со своим светом темно.
 pub fn scene_light(map: &Map) -> (bool, f64) {
     match map.scene_light.as_str() {
         "day" => (true, 0.0),
         "dim" => (true, DIM_DARKNESS),
         "dark" => (false, 0.0),
-        _ => (open_sky(map), 0.0),
+        _ => (open_sky(map) && !(map.has_own_light() && map.sky == Some(false)), 0.0),
     }
 }
 
@@ -396,15 +396,39 @@ pub fn mark_indoors<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>
     for (k, map) in levels.enumerate() {
         if !map.has_outdoors() && (map.sky == Some(false) || whole.iter().skip(k + 1).any(|&w| w)) && scene["levels"][k].is_object() {
             scene["levels"][k]["flags"][OWN_MODULE]["indoors"] = json!(true);
-            let (w, h) = (scene["width"].clone(), scene["height"].clone());
-            let Some(regions) = scene["regions"].as_array_mut() else { continue };
-            let n = regions.len();
-            regions.push(json!({
-                "_id": doc_id('r', n), "name": "Без погоды", "color": "#7a6a5a",
-                "shapes": [{"type": "polygon", "points": [0, 0, w, 0, w, h, 0, h], "hole": false}],
-                "elevation": {"bottom": null, "top": null}, "levels": [level_id(k)],
-                "behaviors": [{"_id": doc_id('n', n), "type": "suppressWeather", "system": {}}]
-            }));
+            floor_region(scene, k, "Без погоды", "suppressWeather", json!({}));
+        }
+    }
+}
+
+/// Область ядра во весь этаж `k`.
+fn floor_region(scene: &mut Value, k: usize, name: &str, kind: &str, system: Value) {
+    let (w, h) = (scene["width"].clone(), scene["height"].clone());
+    let Some(regions) = scene["regions"].as_array_mut() else { return };
+    let n = regions.len();
+    regions.push(json!({
+        "_id": doc_id('r', n), "name": name, "color": "#7a6a5a",
+        "shapes": [{"type": "polygon", "points": [0, 0, w, 0, w, h, 0, h], "hole": false}],
+        "elevation": {"bottom": null, "top": null}, "levels": [level_id(k)],
+        "behaviors": [{"_id": doc_id('n', n), "type": kind, "system": system}]
+    }));
+}
+
+/// Свет сцены многоэтажной карты — с этажа, где он не свой ([`crate::map::light_floor`]), какой бы ни был открыт.
+/// Этаж со своим светом: включён ли общий — флаг уровня `light`, его слушает модуль Картографа (у сцены
+/// Foundry общий свет один); насколько притемнён — область ядра «Уровень темноты».
+pub fn floor_lights<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>) {
+    let levels: Vec<&Map> = levels.collect();
+    let at = crate::map::light_floor(&levels);
+    let main = levels[at];
+    let (on, darkness) = scene_light(main);
+    scene["environment"] = json!({"darknessLevel": darkness, "globalLight": {"enabled": on}});
+    scene["flags"][OWN_MODULE]["light"] = json!(main.scene_light);
+    for (k, map) in levels.iter().enumerate().filter(|(k, m)| *k != at && m.has_own_light()) {
+        let (on, darkness) = scene_light(map);
+        scene["levels"][k]["flags"][OWN_MODULE]["light"] = json!(on);
+        if on {
+            floor_region(scene, k, "Свет этажа", "adjustDarknessLevel", json!({"mode": 0, "modifier": darkness}));
         }
     }
 }
@@ -3149,6 +3173,26 @@ mod tests {
         assert_eq!(marks([&street, &upper, &upper], [true, true, true]), [false, true, false], "улица под закрашенным этажом — улица");
         let cave = Map { sky: Some(false), ..Map::new(8, 6) };
         assert_eq!(marks([&cave, &street, &cave], [false; 3]), [true, false, true], "пещера — всегда без погоды");
+    }
+
+    #[test]
+    fn a_cave_under_a_day_street_is_dark() {
+        let street = |light: &str| Map { ambience: "town-1".into(), scene_light: light.into(), sky: Some(true), rooms: crate::mask::Mask::filled(8 * crate::mask::RES, 6 * crate::mask::RES, 255), ..Map::new(8, 6) };
+        let cave = |light: &str, own: Option<bool>| Map { sky: Some(false), own_light: own, ..street(light) };
+        // Свет сцены; флаг `light` каждого этажа; притемнённые области.
+        let lit = |maps: [&Map; 2]| {
+            let mut s = json!({"levels": [{}, {}], "regions": [], "width": 800, "height": 600, "flags": {}});
+            floor_lights(&mut s, maps.into_iter());
+            let flag = |k: usize| s["levels"][k]["flags"][OWN_MODULE]["light"].as_bool();
+            let dim: Vec<_> = s["regions"].as_array().unwrap().iter().map(|r| (r["levels"][0].as_str().unwrap().to_owned(), r["behaviors"][0]["system"]["modifier"].as_f64().unwrap())).collect();
+            ((s["environment"]["globalLight"]["enabled"] == true, s["environment"]["darknessLevel"].as_f64().unwrap(), s["flags"][OWN_MODULE]["light"].as_str().unwrap().to_owned()), [flag(0), flag(1)], dim)
+        };
+        let day = (true, 0.0, "day".to_owned());
+        assert_eq!(lit([&cave("", Some(true)), &street("day")]), (day.clone(), [Some(false), None], vec![]), "пещера снизу");
+        assert_eq!(lit([&street("day"), &cave("", Some(true))]), (day.clone(), [None, Some(false)], vec![]), "и сверху");
+        assert_eq!(lit([&cave("dim", Some(true)), &street("day")]), (day.clone(), [Some(true), None], vec![(level_id(0), DIM_DARKNESS)]), "полумрак — выбран на ней");
+        assert_eq!(lit([&cave("day", Some(false)), &street("day")]), (day, [None, None], vec![]), "галочка снята — как у сцены");
+        assert_eq!(lit([&cave("day", Some(true)), &street("dark")]), ((false, 0.0, "dark".to_owned()), [Some(true), None], vec![(level_id(0), 0.0)]), "светлый подвал ночью");
     }
 
     #[test]

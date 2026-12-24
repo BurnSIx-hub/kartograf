@@ -39,6 +39,15 @@ impl App {
         self.checkpoint();
         self.sel = None;
         let owned = self.map.owns_scene();
+        // Улица стала пещерой (а сцену освещает другой этаж) или пещера улицей: прежний свет не про новую постройку.
+        let (closed, own) = (self.map.sky == Some(false), self.map.has_own_light());
+        let parts = self.levels.iter().enumerate().any(|(k, m)| k != self.level && m.lights_scene());
+        let stale = if plan.kind.sky() { closed && own } else { !closed && !own && parts };
+        if stale {
+            self.map.own_light = None;
+            self.map.scene_light.clear();
+            self.map.built_light = false;
+        }
         if size != [self.map.width, self.map.height] {
             let mut fresh = Map::new(size[0], size[1]);
             fresh.materials = self.map.materials.clone();
