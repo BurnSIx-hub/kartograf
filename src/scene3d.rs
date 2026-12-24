@@ -19,6 +19,8 @@ use crate::map::{PortalKind, Segment};
 pub const FOOT: f32 = 0.2;
 /// Высота этажа: уровни Foundry в выгрузке идут через 10 футов.
 pub const STOREY: f32 = 10.0 * FOOT;
+/// Ниже этого пол верхнего этажа не проседает: под ним потолок и пол нижнего.
+const SAG: f32 = 1.0 * FOOT - STOREY;
 /// Верх дверного и оконного проёма.
 pub const DOOR: f32 = 7.0 * FOOT;
 /// Подоконник.
@@ -391,6 +393,18 @@ impl Cover {
         Self { w, h, per, data: vec![true; w * h] }
     }
 
+    /// Пол, раздутый на точку: край дыры в картинке — вырез по прозрачности, щели у него нет.
+    fn swollen(&self) -> Vec<bool> {
+        let (w, h) = (self.w, self.h);
+        let at = |i: isize, j: isize| i >= 0 && j >= 0 && (i as usize) < w && (j as usize) < h && self.data[j as usize * w + i as usize];
+        (0..w * h)
+            .map(|k| {
+                let (i, j) = ((k % w) as isize, (k / w) as isize);
+                at(i, j) || at(i - 1, j) || at(i + 1, j) || at(i, j - 1) || at(i, j + 1)
+            })
+            .collect()
+    }
+
     /// Есть ли пол в точке карты (за краем — нет).
     pub fn has(&self, p: [f32; 2]) -> bool {
         let (i, j) = ((p[0] * self.per).floor(), (p[1] * self.per).floor());
@@ -586,14 +600,17 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         // На рельефе пол — сетка высот (кручи — своей картинкой), выше первого этажа — плита
         // там, где пол есть, иначе плита во всю карту.
         let mut prims = Vec::new();
-        match (&st.ground.relief, st.cover.as_ref().filter(|_| k > 0)) {
-            (Some(f), _) => {
+        // Самая глубокая яма верхнего этажа не доходит до пола нижнего.
+        let sunk = st.ground.relief.as_ref().filter(|_| k > 0).map(|f| Field { data: f.data.iter().map(|v| v.max(SAG)).collect(), ..*f });
+        let relief = sunk.as_ref().or(st.ground.relief.as_ref());
+        match (relief, st.cover.as_ref().filter(|_| k > 0)) {
+            (Some(f), cover) => {
                 let cliff = st.ground.cliff.as_ref().map(|p| {
                     let pic = s.picture(p);
                     let mat = s.material(Material { look: Look::Picture(pic), alpha: Alpha::Opaque, two_sided: true, repeat: true, opacity: 1.0, maps: None });
                     (mat, p.size[0] as f32 / p.size[1].max(1) as f32)
                 });
-                let (gentle, steep) = field_mesh(f, size, y0, cliff.map(|c| c.1));
+                let (gentle, steep) = field_mesh(f, size, y0, cliff.map(|c| c.1), cover);
                 prims.push((floor_mat, gentle));
                 if !steep.idx.is_empty() {
                     prims.push((cliff.map_or(floor_mat, |c| c.0), steep));
@@ -610,7 +627,6 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         s.nodes.push(Node { name: format!("floor_{}", k + 1), part: Part::Floor, storey: k, at: [0.0; 3], yaw: 0.0, prims, door: None });
         blocks_node(&mut s, k, &st.ground.blocks, size, y0, floor_mat);
         // Низ стен и створок — по земле: на рельефе стена стоит на склоне.
-        let relief = st.ground.relief.as_ref();
         let base = |p: [f32; 2]| relief.map_or(0.0, |f| f.at(p));
         let fine = |line: &[[f32; 2]]| if relief.is_some() { subdivide(line, RELIEF_PIECE) } else { line.to_vec() };
 
@@ -810,7 +826,9 @@ const CLIFF_PERIOD: f32 = 1.0;
 /// Пол на рельефе: сетка высот поля во всю карту, картинка пола — по рамке карты. С картинкой
 /// круч (`cliff` — отношение её сторон) кручи отдельно: по ширине — вдоль склона, по высоте —
 /// по высоте, а не растянутый сверху пол.
-fn field_mesh(f: &Field, size: [f32; 2], y0: f32, cliff: Option<f32>) -> (Mesh, Mesh) {
+///
+/// `cover` — где у верхнего этажа пол: дыры в нём настоящие, как в [`holed_mesh`].
+fn field_mesh(f: &Field, size: [f32; 2], y0: f32, cliff: Option<f32>, cover: Option<&Cover>) -> (Mesh, Mesh) {
     let mut m = Mesh::default();
     let mut steep = Mesh::default();
     let h = |i: isize, j: isize| f.get(i, j);
@@ -822,10 +840,38 @@ fn field_mesh(f: &Field, size: [f32; 2], y0: f32, cliff: Option<f32>) -> (Mesh, 
             m.v.push(Vertex { p: [x, y0 + h(ii, jj), z], n, uv: [x / size[0].max(1e-6), z / size[1].max(1e-6)] });
         }
     }
+    // Клетка сетки над дырой пропущена, а у края дыры выложена точками карты пола.
+    let solid = cover.map(|c| (c, c.swollen()));
+    let mut patches = Mesh::default();
+    let mut whole = |i: usize, j: usize| {
+        let Some((c, solid)) = &solid else { return true };
+        let span = |k: usize, n: usize| ((k as f32 * f.step * c.per).floor() as usize).min(n)..(((k + 1) as f32 * f.step * c.per).ceil() as usize).min(n);
+        let (across, down) = (span(i, c.w), span(j, c.h));
+        let full = across.len() * down.len();
+        let there: Vec<(usize, usize)> = down.flat_map(|v| across.clone().map(move |u| (u, v))).filter(|&(u, v)| solid[v * c.w + u]).collect();
+        if there.len() == full {
+            return true;
+        }
+        let inside = |v: f32, k: usize, n: f32| v.clamp(k as f32 * f.step, (k + 1) as f32 * f.step).min(n);
+        for (u, v) in there {
+            let [x0, x1] = [u, u + 1].map(|u| inside(u as f32 / c.per, i, size[0]));
+            let [z0, z1] = [v, v + 1].map(|v| inside(v as f32 / c.per, j, size[1]));
+            if x1 - x0 < 1e-4 || z1 - z0 < 1e-4 {
+                continue;
+            }
+            let p = |x: f32, z: f32| [x, y0 + f.at([x, z]), z];
+            let uv = |x: f32, z: f32| [x / size[0].max(1e-6), z / size[1].max(1e-6)];
+            quad(&mut patches, [p(x0, z0), p(x1, z0), p(x1, z1), p(x0, z1)], [0.0, 1.0, 0.0], [uv(x0, z0), uv(x1, z0), uv(x1, z1), uv(x0, z1)]);
+        }
+        false
+    };
     // Треугольники сетки и нормаль каждого.
     let mut tris: Vec<([u32; 3], [f32; 3])> = Vec::with_capacity(f.w * f.h * 2);
     for j in 0..f.h.saturating_sub(1) {
         for i in 0..f.w.saturating_sub(1) {
+            if !whole(i, j) {
+                continue;
+            }
             let a = (j * f.w + i) as u32;
             let (b, c, d) = (a + 1, a + 1 + f.w as u32, a + f.w as u32);
             // Лицом вверх: x — вправо, z — на юг. Клетка режется по той диагонали, где высоты ближе:
@@ -859,21 +905,17 @@ fn field_mesh(f: &Field, size: [f32; 2], y0: f32, cliff: Option<f32>) -> (Mesh, 
             None => m.idx.extend(t),
         }
     }
+    let base = m.v.len() as u32;
+    m.v.extend(patches.v);
+    m.idx.extend(patches.idx.into_iter().map(|i| i + base));
     (m, steep)
 }
 
 /// Пол верхнего этажа там, где он есть (`cover`), прямоугольниками: дыры — настоящие, лучи 3D
-/// Canvas (ход фишки по маршу, взгляд вниз) проходят в них, а не упираются в плиту. Пол раздут
-/// на точку карты пола: край дыры в картинке — вырез по прозрачности, щели у края нет.
+/// Canvas (ход фишки по маршу, взгляд вниз) проходят в них, а не упираются в плиту.
 fn holed_mesh(c: &Cover, size: [f32; 2], y0: f32) -> Mesh {
     let (w, h) = (c.w, c.h);
-    let at = |i: isize, j: isize| i >= 0 && j >= 0 && (i as usize) < w && (j as usize) < h && c.data[j as usize * w + i as usize];
-    let solid: Vec<bool> = (0..w * h)
-        .map(|k| {
-            let (i, j) = ((k % w) as isize, (k / w) as isize);
-            at(i, j) || at(i - 1, j) || at(i + 1, j) || at(i, j - 1) || at(i, j + 1)
-        })
-        .collect();
+    let solid = c.swollen();
     let cell = 1.0 / c.per;
     let mut m = Mesh::default();
     let mut emit = |i0: usize, i1: usize, j0: usize, j1: usize| {
@@ -1586,13 +1628,38 @@ mod tests {
     }
 
     #[test]
+    fn an_upper_floor_with_pits_keeps_its_holes_and_never_sags_through_the_ceiling() {
+        // Дыра над маршем x 3..5, y 1..4; яма глубже этажа в другом углу и мелкая у самой дыры.
+        let cover = Cover { w: 32, h: 24, per: 4.0, data: (0..32 * 24).map(|k| !((12..20).contains(&(k % 32)) && (4..16).contains(&(k / 32)))).collect() };
+        let pits = Field { w: 33, h: 25, step: 0.25, data: (0..33 * 25).map(|k| if (24..30).contains(&(k % 33)) && (10..20).contains(&(k / 33)) { -4.0 } else if (4..11).contains(&(k % 33)) { -0.2 } else { 0.0 }).collect() };
+        let mut up = storey(Vec::new(), Vec::new());
+        up.cover = Some(cover.clone());
+        up.ground.relief = Some(pits.clone());
+        let mut ground = storey(Vec::new(), Vec::new());
+        ground.cover = Some(cover);
+        ground.ground.relief = Some(pits);
+        let s = build([8.0, 6.0], &[ground, up]);
+        let floor = |name: &str| s.nodes.iter().find(|n| n.name == name).unwrap().prims.iter().map(|p| p.1.clone()).collect::<Vec<_>>();
+        let (f1, f2) = (floor("floor_1"), floor("floor_2"));
+        let hits = |f: &[Mesh], p: [f32; 2]| f.iter().any(|m| hits_from_above(m, p));
+        assert!(hits(&f1, [4.0, 2.5]) && !hits(&f2, [4.0, 2.5]), "дыра — только наверху");
+        assert!(!hits(&f2, [3.4, 1.4]) && !hits(&f2, [4.6, 3.6]));
+        for p in [[1.0, 1.0], [2.9, 2.5], [5.1, 2.5], [4.0, 0.9], [4.0, 4.1], [6.7, 3.6], [7.9, 5.9]] {
+            assert!(hits(&f2, p), "пол в {p:?}");
+        }
+        assert!(f2.iter().all(faces_follow_normals));
+        let lowest = |f: &[Mesh]| f.iter().flat_map(|m| &m.v).map(|v| v.p[1]).fold(f32::MAX, f32::min);
+        assert!(lowest(&f2) > 0.1 && lowest(&f1) < -3.9, "{} и {}", lowest(&f2), lowest(&f1));
+    }
+
+    #[test]
     fn a_slanting_edge_of_a_pit_is_cut_along_it_both_ways() {
         // Край ямы наискосок, в одну сторону и в другую: круча — ровная полоса, без зубцов,
         // то есть у обеих карт одинаковая.
         let steep = |mirror: bool| {
             let h = |i: usize, j: usize| if (if mirror { 8 - i } else { i }) + j > 8 { -1.0 } else { 0.0 };
             let f = Field { w: 9, h: 9, step: 0.5, data: (0..81).map(|k| h(k % 9, k / 9)).collect() };
-            let (_, m) = field_mesh(&f, [4.0, 4.0], 0.0, Some(4.0));
+            let (_, m) = field_mesh(&f, [4.0, 4.0], 0.0, Some(4.0), None);
             assert!(faces_follow_normals(&m));
             m.idx.len() / 3
         };

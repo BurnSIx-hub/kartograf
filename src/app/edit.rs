@@ -468,7 +468,20 @@ impl App {
 
     /// Картинка из библиотеки становится материалом пола и выбирается.
     pub fn use_floor_texture(&mut self, key: &str) {
+        // У мелкого рельефа пол с полки — голая земля в ямах.
         let m = Material { name: library::label(key), paint: Paint::Texture(key.to_owned()), vary: false, live: map::Live::Auto, rot: 0.0 };
+        if self.small_relief() {
+            // Вода, лава и болото — то, что наливают в ямы.
+            if self.take_liquid(&m) {
+                return;
+            }
+            if self.pouring {
+                self.notice = Some("Налить можно воду, лаву или болото".to_owned());
+                return;
+            }
+            self.set_dents_soil(key.to_owned());
+            return;
+        }
         if !self.map.materials.iter().any(|x| x.paint == m.paint) {
             self.checkpoint();
         }

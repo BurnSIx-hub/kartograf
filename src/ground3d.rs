@@ -95,13 +95,44 @@ pub fn ground(map: &Map, upper: Option<&Cover>, picture: &dyn Fn(&str) -> Option
     (g, flights)
 }
 
-/// Рельеф карты сеткой высот; ровный — нет.
+/// Рельеф карты сеткой высот — ярусы вместе с ямами и кочками; ровный — нет.
 fn field(map: &Map) -> Option<Field> {
-    let r = map.relief.as_ref().filter(|r| !r.is_flat())?;
+    let tiers = map.relief.as_ref().filter(|r| !r.is_flat());
+    let dents = map.dents.as_ref().filter(|d| d.layers().any(|l| !l.power.is_empty()));
+    if tiers.is_none() && dents.is_none() {
+        return None;
+    }
     let (w, h) = (map.width as f32, map.height as f32);
     let step = FIELD_STEP.max((w * h / FIELD_MAX).sqrt());
     let (nw, nh) = ((w / step).ceil() as usize + 1, (h / step).ceil() as usize + 1);
-    let data = (0..nw * nh).map(|k| r.at([((k % nw) as f32 * step).min(w), ((k / nw) as f32 * step).min(h)])).collect();
+    let spot = |k: usize| [((k % nw) as f32 * step).min(w), ((k / nw) as f32 * step).min(h)];
+    let small: Vec<f32> = dents
+        .map(|d| {
+            // На воде рельефа нет и на картинке: яма у берега не прогибает озеро.
+            let every = ((step * crate::mask::RES as f32) as usize).max(1);
+            let g = crate::dents::ground(map, [0, 0], [map.rooms.w.div_ceil(every), map.rooms.h.div_ceil(every)], every);
+            // Узел сетки — угол четырёх точек карты: вода хоть в одной — берег не проседает, с
+            // какой стороны она ни лежит.
+            let land = |p: [f32; 2]| {
+                let [i, j] = p.map(|v| (v * crate::mask::RES as f32) as usize / every);
+                let at = |i: usize, j: usize| g.land[(j.min(g.h - 1) * g.w + i.min(g.w - 1)) * 4];
+                let (l, t) = (i.saturating_sub(1), j.saturating_sub(1));
+                at(l, t).min(at(i, t)).min(at(l, j)).min(at(i, j)) as f32 / 255.0
+            };
+            (0..nw * nh)
+                .map(|k| {
+                    // Налитое — ровной поверхностью: дно под ним видно на картинке.
+                    let (p, land) = (spot(k), land(spot(k)));
+                    if land > 0.5 { d.wet_height(p, d.height(p) * land) } else { d.height(p) * land }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let small = (small.iter().any(|v| v.abs() >= crate::dents::RISE_3D)).then_some(small);
+    if tiers.is_none() && small.is_none() {
+        return None;
+    }
+    let data = (0..nw * nh).map(|k| tiers.map_or(0.0, |r| r.at(spot(k))) + small.as_ref().map_or(0.0, |s| s[k])).collect();
     Some(Field { w: nw, h: nh, step, data })
 }
 
@@ -277,6 +308,44 @@ mod tests {
             feet = g.step([6.0, y], feet).expect("ступень не выше шага");
         }
         assert!((feet - top).abs() < 1e-5, "поднялись на помост: {feet}");
+    }
+
+    #[test]
+    fn a_pit_by_the_shore_dips_the_meadow_and_not_the_lake() {
+        use crate::dents::{Brush, Dents, Dig, Look};
+        use crate::map::{Layer, Paint};
+        let mut m = map(12, 12);
+        let of = |m: &Map, id: &str| m.materials.iter().position(|x| matches!(&x.paint, Paint::Texture(t) if t == &format!("builtin:{id}")));
+        let (grass, water) = (of(&m, "grass_green"), of(&m, "water_deep"));
+        assert!(grass.is_some() && water.is_some());
+        m.paint_rect(Layer::Floor, (0, 0), (5, 11), grass);
+        m.paint_rect(Layer::Floor, (6, 0), (11, 11), water);
+        let mut d = Dents::for_cells(12, 12, Look::default(), String::new());
+        d.draw(Brush { dig: Dig::Pit, size: 3.0, depth: 4.0, add: false }, None, &[[6.0, 3.0], [6.0, 9.0]]);
+        m.dents = Some(d);
+        let (g, _) = ground(&m, None, &none, &no);
+        assert!(g.at([5.0, 6.0]) < -0.2, "луг просел: {}", g.at([5.0, 6.0]));
+        assert_eq!(g.at([7.0, 6.0]), 0.0, "вода ровная");
+    }
+
+    #[test]
+    fn poured_water_lies_flat_in_its_pit() {
+        use crate::dents::{Brush, Dents, Dig, Look};
+        let mut m = map(12, 12);
+        let grass = m.materials.iter().position(|x| matches!(&x.paint, crate::map::Paint::Texture(t) if t == "builtin:grass_green"));
+        m.paint_rect(crate::map::Layer::Floor, (0, 0), (11, 11), grass);
+        let mut d = Dents::for_cells(12, 12, Look::default(), String::new());
+        d.draw(Brush { dig: Dig::Pit, size: 5.0, depth: 6.0, add: false }, None, &[[6.0, 6.0]]);
+        d.pour([6.0, 6.0], 0, false, 0.7).unwrap();
+        let (at, level) = (d.pools[0].at, d.pools[0].level);
+        m.dents = Some(d);
+        let (g, _) = ground(&m, None, &none, &no);
+        let wet = |p| m.dents.as_ref().unwrap().pool_at(p).is_some();
+        let spots: Vec<[f32; 2]> = (0..40).map(|k| [4.0 + k as f32 * 0.1, 6.0]).filter(|&p| wet([p[0] - 0.3, 6.0]) && wet([p[0] + 0.3, 6.0])).collect();
+        assert!(spots.len() > 10 && level < -0.05, "{} точек, уровень {level}", spots.len());
+        for p in spots.iter().chain([&at]) {
+            assert!((g.at(*p) - level).abs() < 0.03, "{p:?}: {} вместо {level}", g.at(*p));
+        }
     }
 
     #[test]

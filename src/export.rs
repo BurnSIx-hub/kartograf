@@ -373,6 +373,16 @@ pub fn surfaces(map: &Map) -> Option<Value> {
             }
         }
     }
+    // Налитое в ямы — поверх всего, кроме живой воды и лавы: её [`Map::material_under`] и вернёт.
+    for (k, cell) in cells.iter_mut().enumerate().filter(|_| map.dents.as_ref().is_some_and(|d| !d.pools.is_empty())) {
+        let mid = [(k % w) as f32 + 0.5, (k / w) as f32 + 0.5];
+        // Река и озеро над ямой остаются собой: налитого под ними не видно.
+        if map.dents.as_ref().is_some_and(|d| d.pool_at(mid).is_some()) && crate::dents::on_ground(map, mid) {
+            let s = map.material_under(mid).and_then(|m| map.materials.get(m)).and_then(|m| m.surface());
+            known |= s.is_some();
+            *cell = s.unwrap_or('.');
+        }
+    }
     known.then(|| json!({"w": w, "h": h, "cells": cells.into_iter().collect::<String>()}))
 }
 
@@ -2869,6 +2879,40 @@ mod tests {
         assert_eq!(r["behaviors"][0]["system"]["difficulties"]["walk"], 2);
         assert_eq!(r["shapes"].as_array().unwrap().len(), 2);
         assert_eq!(r["shapes"][0]["type"], "polygon");
+    }
+
+    #[test]
+    fn water_poured_into_a_pit_is_a_living_region_of_its_shape() {
+        use crate::dents::{Brush, Dents, Dig, Look};
+        let mut m = Map::new(16, 12);
+        let water = m.materials.iter().position(|x| x.name == "Мелководье").unwrap();
+        let all = crate::mask::cells(m.rooms.w, m.rooms.h, (0, 0), (15, 11));
+        m.paint(crate::map::Layer::Floor, 3, &all);
+        let mut d = Dents::for_cells(16, 12, Look::default(), String::new());
+        d.draw(Brush { dig: Dig::Pit, size: 4.0, depth: 6.0, add: false }, None, &[[5.0, 6.0], [10.0, 6.0]]);
+        d.pour([7.0, 6.0], water as u8, false, 0.8).unwrap();
+        let area = d.pools[0].area();
+        m.dents = Some(d);
+        let lay = layout(&m, &[]);
+        assert_eq!((lay.zones.len(), lay.zones[0].effect), (1, "water"));
+        // Край области — берег налитого, на десятую клетки внутрь: пена ляжет на воду, а не на склон.
+        let outline = |z: &Zone| z.loops.iter().map(|(p, hole)| (if *hole { -1.0 } else { 1.0 }) * (0..p.len()).map(|k| { let (a, b) = (p[k], p[(k + 1) % p.len()]); a[0] * b[1] - b[0] * a[1] }).sum::<f32>().abs() / 2.0).sum::<f32>();
+        let got = outline(&lay.zones[0]);
+        let round = lay.zones[0].loops.iter().map(|(p, _)| (0..p.len()).map(|k| { let (a, b) = (p[k], p[(k + 1) % p.len()]); (a[0] - b[0]).hypot(a[1] - b[1]) }).sum::<f32>()).sum::<f32>();
+        let edge = (area - got) / round;
+        assert!((0.06..0.16).contains(&edge), "{got} из {area}, край отступил на {edge}");
+        // Шаги по налитому — по воде, и дорога под ямой их не меняет.
+        m.paths.push(crate::map::Path { points: vec![[1.0, 6.5], [14.0, 6.5]], width: 1.0, ..crate::map::Path::template(0) });
+        let steps = surfaces(&m).unwrap()["cells"].as_str().unwrap().to_owned();
+        let (wet, dry) = (steps.as_bytes()[6 * 16 + 7], steps.as_bytes()[2 * 16 + 7]);
+        assert_eq!(Some(wet as char), m.materials[water].surface(), "{steps}");
+        assert_ne!(wet, dry);
+        m.paths.clear();
+        // Ту же землю залили водой кистью: она одна, налитого под ней не видно.
+        let top = crate::mask::cells(m.rooms.w, m.rooms.h, (0, 0), (15, 11));
+        m.paint(crate::map::Layer::Floor, water, &top);
+        let lay = layout(&m, &[]);
+        assert!((outline(&lay.zones[0]) - 192.0).abs() < 1.0 && lay.zones.len() == 1);
     }
 
     #[test]

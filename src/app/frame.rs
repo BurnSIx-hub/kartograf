@@ -627,10 +627,18 @@ impl App {
             }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::OpenBracket)) {
-            self.brush.radius = (self.brush.radius / 1.25).max(0.25);
+            if self.small_relief() {
+                self.size_dents(1.0 / 1.25);
+            } else {
+                self.brush.radius = (self.brush.radius / 1.25).max(0.25);
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::CloseBracket)) {
-            self.brush.radius = (self.brush.radius * 1.25).min(10.0);
+            if self.small_relief() {
+                self.size_dents(1.25);
+            } else {
+                self.brush.radius = (self.brush.radius * 1.25).min(10.0);
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             self.finish_wall(false);

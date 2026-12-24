@@ -11,6 +11,9 @@ mod boundless;
 mod check;
 #[cfg(not(target_arch = "wasm32"))]
 mod control;
+mod dents;
+mod dents_gl;
+mod pools;
 mod doors3d;
 mod export;
 #[cfg(not(target_arch = "wasm32"))]

@@ -207,6 +207,24 @@ impl App {
     fn take_floor(&mut self, m: usize, natural: Tool) {
         let to = if matches!(self.pick_from, Tool::Dungeon | Tool::Floor | Tool::Path | Tool::Relief) { self.pick_from } else { natural };
         self.leave_pick(to);
+        // У «Ям и кочек» пол — голая земля на дне: ею и становится, а ярусов не касается.
+        if self.small_relief() {
+            if let Some(m) = self.map.materials.get(m).cloned()
+                && self.take_liquid(&m)
+            {
+                self.notice = Some(format!("Взято: {}", m.name));
+                return;
+            }
+            self.pouring = false;
+            self.notice = match self.map.materials.get(m).map(|x| (x.name.clone(), x.paint.clone())) {
+                Some((name, Paint::Texture(key))) => {
+                    self.set_dents_soil(key);
+                    Some(format!("Взято: {name}"))
+                }
+                _ => Some("Земля в ямах бывает только картинкой, а этот пол — цветом".to_owned()),
+            };
+            return;
+        }
         self.material = m.min(self.map.materials.len().saturating_sub(1));
         if to == Tool::Relief {
             self.relief_fill = true;
@@ -235,6 +253,7 @@ impl App {
             Tool::Door if self.door_asset.is_some() => sel(Target::Door),
             Tool::Object if self.object_asset.is_some() && self.object_prefab.is_none() => sel(Target::Object),
             Tool::Scatter if !self.scatter.set.is_empty() => sel(Target::Scatter),
+            Tool::Relief if self.relief_small => None,
             Tool::Dungeon | Tool::Floor | Tool::Path | Tool::Relief if self.material < self.map.materials.len() => sel(Target::Floor),
             _ => None,
         }

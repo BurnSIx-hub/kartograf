@@ -40,6 +40,7 @@ impl App {
             // у кисти размер, у объекта поворот (с Z — медленный), Alt — размер объекта,
             // Shift — следующая картинка с полки. Где колесу дела нет — масштаб.
             let brush = matches!(self.tool, Tool::Dungeon | Tool::Floor | Tool::Erase | Tool::Shade | Tool::Relief) && !self.brush.shape.drags();
+            let small = self.small_relief();
             let (ctrl, alt, shift, slow) = ui.input(|i| (i.modifiers.command, i.modifiers.alt, i.modifiers.shift, i.key_down(Key::Z)));
             let prop = matches!(self.tool, Tool::Select | Tool::Object);
             let turns = self.tool == Tool::Object || (self.tool == Tool::Select && matches!(self.sel, Some(Sel::Prop(_))));
@@ -54,6 +55,8 @@ impl App {
                 self.cam.zoom_at(rect, p, WHEEL_STEP.powf(notches));
             } else if notches != 0.0 && self.tool == Tool::Scatter {
                 self.scatter.radius = (self.scatter.radius * 1.25f32.powf(notches)).clamp(0.25, 10.0);
+            } else if notches != 0.0 && small {
+                self.size_dents(1.25f32.powf(notches));
             } else if notches != 0.0 && brush {
                 self.brush.radius = (self.brush.radius * 1.25f32.powf(notches)).clamp(0.25, 10.0);
             } else if notches != 0.0 && self.tool == Tool::Object && shift {
@@ -353,7 +356,7 @@ impl App {
         }
         let tap = self.tap(ui, resp);
         match self.tool {
-            Tool::Floor | Tool::Erase | Tool::Dungeon | Tool::Shade | Tool::Relief if !self.brush.shape.drags() => {
+            Tool::Floor | Tool::Erase | Tool::Dungeon | Tool::Shade | Tool::Relief if !self.brush.shape.drags() || self.small_relief() => {
                 // Мазок начинается сразу по нажатию, а не после порога протяжки.
                 let (pressed, down, at) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
                 if pressed

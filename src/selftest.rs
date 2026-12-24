@@ -39,6 +39,9 @@ pub struct SelfTest {
     spot: [f32; 2],
     /// Ждать чего-то (снимка для окна 3D) не дольше этого времени.
     deadline: f64,
+    /// Шагов отмены и высота земли до шага.
+    steps: usize,
+    held: f32,
 }
 
 impl SelfTest {
@@ -61,6 +64,8 @@ impl SelfTest {
             hover_at: None,
             spot: [0.0, 0.0],
             deadline: 0.0,
+            steps: 0,
+            held: 0.0,
         }
     }
 
@@ -163,6 +168,19 @@ impl SelfTest {
 
     fn drag(&mut self, from: Pos2, to: Pos2, button: PointerButton) {
         self.drag_with(from, to, button, Modifiers::NONE);
+    }
+
+    /// Нажать, провести и держать; отпускает [`Self::let_go`].
+    fn press_and_drag(&mut self, from: Pos2, to: Pos2) {
+        self.drag(from, to, PointerButton::Primary);
+        // Последние два кадра протяжки — отпускание кнопки.
+        self.frames.truncate(self.frames.len() - 2);
+    }
+
+    fn let_go(&mut self, p: Pos2) {
+        self.frames.push_back((Modifiers::NONE, vec![Event::PointerMoved(p)]));
+        self.frames.push_back((Modifiers::NONE, vec![Self::button(p, PointerButton::Primary, false)]));
+        self.frames.push_back((Modifiers::NONE, vec![]));
     }
 
     /// Протяжка с зажатыми клавишами.
@@ -1936,6 +1954,328 @@ impl SelfTest {
             }
             189 => self.snap(ctx, "часть земли"),
             190 => self.floors_and_the_scene(app),
+            191 => {
+                // Ямы и кочки: кистью «Рельеф» во втором её виде, настоящей мышью.
+                app.reset_doc(Map::new(20, 12), None);
+                app.map.paint_rect(Layer::Floor, (0, 0), (19, 11), app.map.materials.iter().position(|m| matches!(&m.paint, Paint::Texture(t) if t == "builtin:grass_green")));
+                app.set_tool(Tool::Relief);
+                app.relief_small = true;
+                app.brush.shape = Tip::Cells;
+                app.dents_brush = crate::dents::Brush { dig: crate::dents::Dig::Pit, size: 1.6, depth: 2.0, add: false };
+                // Новая карта ещё не вписана в окно: мышь — когда камера встанет.
+                self.resume_at = now + 0.3;
+            }
+            192 => {
+                let (a, b) = (at(app, [4.0, 4.0]), at(app, [6.0, 4.0]));
+                self.drag(a, b, PointerButton::Primary);
+                self.resume_at = now + 0.3;
+            }
+            193 => {
+                let h = app.map.dents.as_ref().map_or(0.0, |d| d.height([5.0, 4.0]));
+                self.check("«Рельеф», «Яма»: протяжка вырыла яму, а ярусов не тронула", h < -0.2 && app.map.relief.is_none(), &format!("высота {h}, ярусы {}", app.map.relief.is_some()));
+                let (a, b) = (at(app, [12.0, 4.0]), at(app, [13.0, 4.0]));
+                self.drag_with(a, b, PointerButton::Primary, Modifiers::ALT);
+                self.resume_at = now + 0.3;
+            }
+            194 => {
+                let h = app.map.dents.as_ref().map_or(0.0, |d| d.height([12.5, 4.0]));
+                self.check("Alt у «Ямы» — кочка", h > 0.2, &format!("высота {h}"));
+                self.key(Key::Z, Modifiers::COMMAND);
+                self.key(Key::CloseBracket, Modifiers::NONE);
+            }
+            195 => {
+                let at_ = |p| app.map.dents.as_ref().map_or(0.0, |d| d.height(p));
+                self.check("Ctrl+Z убрал кочку и оставил яму", at_([12.5, 4.0]) == 0.0 && at_([5.0, 4.0]) < -0.2, &format!("{} и {}", at_([12.5, 4.0]), at_([5.0, 4.0])));
+                self.check("скобка меняет размер кисти ям", (app.dents_brush.size - 2.0).abs() < 0.01, &format!("{}", app.dents_brush.size));
+                // Щелчок по полу на полке — земля в ямах, а не пол под кистью.
+                let floors = app.map.materials.len();
+                app.use_floor_texture("builtin:mud");
+                self.check("пол с полки — земля в ямах", app.dents_soil() == "builtin:mud" && app.map.materials.len() == floors && app.small_relief(), app.dents_soil());
+                app.set_dents_soil(String::new());
+                app.set_dents_look(crate::dents::PRESETS[0].1, true);
+                app.dents_brush = crate::dents::Brush { dig: crate::dents::Dig::Ruts, size: 1.4, depth: 1.5, add: false };
+                let (a, b) = (at(app, [2.0, 9.0]), at(app, [17.0, 7.5]));
+                self.drag(a, b, PointerButton::Primary);
+                self.resume_at = now + 0.4;
+            }
+            196 => {
+                let worn = app.map.dents.as_ref().map_or(0, |d| d.worn.values().filter(|&v| v > 200).count());
+                self.check("«Колеи» вытоптали два следа", worn > 1000 && !app.dents_failed(), &format!("точек {worn}, рисование сломано: {}", app.dents_failed()));
+                // «Вид менять: у следующих»: готовое остаётся как есть.
+                app.dents_next = true;
+                app.choose_dents_look(crate::dents::PRESETS[3].1, true);
+                self.resume_at = now + 0.3;
+            }
+            197 => self.snap(ctx, "мелкий рельеф"),
+            198 => {
+                // Двумя мазками — до самого предела: такой её увидит и 3D.
+                app.dents_brush = crate::dents::Brush { dig: crate::dents::Dig::Pit, size: 3.0, depth: 5.0, add: true };
+                let (a, b) = (at(app, [13.0, 4.0]), at(app, [15.0, 4.0]));
+                self.drag(a, b, PointerButton::Primary);
+                self.drag(a, b, PointerButton::Primary);
+                self.resume_at = now + 0.3;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            199 => {
+                use crate::dents::{Look, PRESETS};
+                let looks = |app: &App| {
+                    app.map.dents.as_ref().map(|d| {
+                        let at = |x: isize, y: isize| match d.whose.as_ref().map_or(0, |m| m.get(x * crate::dents::PER as isize, y * crate::dents::PER as isize)) {
+                            0 => d.look,
+                            k => d.styles[k as usize - 1].look,
+                        };
+                        (at(5, 4), at(14, 4))
+                    })
+                };
+                let (old, new) = looks(app).unwrap_or_default();
+                self.check("«У следующих»: новая яма своего вида, прежняя — какой была", old.same_pits(&PRESETS[0].1) && new.same_pits(&PRESETS[3].1), &format!("{old:?}, {new:?}"));
+                app.dents_next = false;
+                app.checkpoint();
+                app.choose_dents_look(Look { bare: 0.2, ..app.dents_look() }, false);
+                let both = looks(app).unwrap_or_default();
+                app.undo();
+                self.check("«У всего» меняет обе, и это отменяется", both.0.bare == 0.2 && both.1.bare == 0.2 && both.1.slope == new.slope && looks(app) == Some((old, new)), &format!("{both:?}"));
+                // Те же ямы в 3D: земля проседает, а вид собирается без сбоев.
+                app.start_view3d();
+                self.deadline = now + 15.0;
+                self.resume_at = now + 0.5;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            200 => {
+                let ready = app.view3d_probe().is_some_and(|p| p.painted >= 3 && p.rect.width() > 100.0 && p.error.is_none());
+                if !ready && now < self.deadline {
+                    self.step = 200;
+                    self.resume_at = now + 0.2;
+                    return true;
+                }
+                self.check("ямы открылись в 3D", ready, "окно 3D не собралось");
+                self.resume_at = now + 1.0;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            201 => self.snap(ctx, "мелкий рельеф в 3D"),
+            #[cfg(not(target_arch = "wasm32"))]
+            202 => app.close_view3d(),
+            #[cfg(not(target_arch = "wasm32"))]
+            203 => {
+                // Слоями: мазок по готовой яме копает дальше, кочка в неё — засыпает.
+                app.reset_doc(Map::new(20, 12), None);
+                app.dents_brush = crate::dents::Brush { dig: crate::dents::Dig::Pit, size: 3.0, depth: 3.0, add: true };
+                self.resume_at = now + 0.3;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            204 => {
+                self.drag(at(app, [4.5, 4.0]), at(app, [6.5, 4.0]), PointerButton::Primary);
+                self.drag(at(app, [4.8, 4.4]), at(app, [6.0, 4.4]), PointerButton::Primary);
+                self.drag_with(at(app, [12.0, 4.0]), at(app, [14.0, 4.0]), PointerButton::Primary, Modifiers::ALT);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            205 => self.snap(ctx, "мелкий рельеф слоями"),
+            #[cfg(not(target_arch = "wasm32"))]
+            206 => {
+                let (at_, over) = (|p| app.map.dents.as_ref().map_or(0.0, |d| d.lift_at(p)), app.map.dents.as_ref().map_or(0, |d| d.over.len()));
+                let (pit, mound) = (at_([5.4, 4.2]), at_([13.0, 4.0]));
+                self.check("слоями: два мазка — яма в 6 футов, Alt рядом — бугор в 3", (pit + 1.2).abs() < 0.03 && (mound - 0.6).abs() < 0.03 && over > 0, &format!("яма {pit}, бугор {mound} кл., слоёв сверху {over}"));
+                self.drag_with(at(app, [4.5, 4.0]), at(app, [6.5, 4.0]), PointerButton::Primary, Modifiers::ALT);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            207 => {
+                let pit = app.map.dents.as_ref().map_or(0.0, |d| d.lift_at([5.4, 4.2]));
+                self.check("бугор поверх ямы засыпал её наполовину", (pit + 0.6).abs() < 0.03, &format!("{pit}"));
+                // «До глубины»: ровно число с ползунка, что бы там ни накопали.
+                app.dents_brush.add = false;
+                app.dents_brush.depth = 4.0;
+                self.drag(at(app, [4.5, 4.2]), at(app, [6.5, 4.2]), PointerButton::Primary);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            208 => {
+                let pit = app.map.dents.as_ref().map_or(0.0, |d| d.lift_at([5.4, 4.2]));
+                self.check("«До глубины» ставит ровно 4 фута", (pit + 0.8).abs() < 0.03 && !app.dents_failed(), &format!("{pit}, рисование сломано: {}", app.dents_failed()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            209 => {
+                // Посреди мазка слоями — отмена с клавиатуры: мазок закончен и отменён, а кнопка ещё нажата.
+                app.dents_brush.add = true;
+                self.steps = app.undo_len();
+                self.held = app.map.dents.as_ref().map_or(0.0, |d| d.lift_at([5.4, 4.2]));
+                self.press_and_drag(at(app, [4.6, 4.2]), at(app, [6.2, 4.2]));
+                self.key(Key::Z, Modifiers::COMMAND);
+                self.let_go(at(app, [6.6, 4.2]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            210 => {
+                let pit = app.map.dents.as_ref().map_or(0.0, |d| d.lift_at([5.4, 4.2]));
+                self.check("отмена посреди мазка убирает его, и только его", (pit - self.held).abs() < 0.01 && app.undo_len() == self.steps, &format!("{pit} вместо {}, шагов {} вместо {}", self.held, app.undo_len(), self.steps));
+                // Посреди мазка — на другой этаж.
+                app.add_level(true);
+                app.switch_level(0);
+                self.steps = app.undo_len();
+                self.press_and_drag(at(app, [4.6, 4.2]), at(app, [6.2, 4.2]));
+                self.key(Key::PageUp, Modifiers::NONE);
+                self.let_go(at(app, [6.6, 4.2]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            211 => {
+                let up = app.map.dents.is_none();
+                let level = app.level;
+                app.switch_level(0);
+                let pit = app.map.dents.as_ref().map_or(0.0, |d| d.lift_at([5.4, 4.2]));
+                self.check("мазок остался на своём этаже", level == 1 && up && (pit - self.held + 0.8).abs() < 0.03 && app.undo_len() == self.steps + 1, &format!("этаж {level}, наверху чисто: {up}, яма {pit} после {}, шагов {} после {}", self.held, app.undo_len(), self.steps));
+                // До предела и ещё раз: вхолостую шага отмены нет.
+                app.dents_brush = crate::dents::Brush { dig: crate::dents::Dig::Pit, size: 2.0, depth: 10.0, add: true };
+                self.click(at(app, [12.0, 9.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            212 => {
+                self.steps = app.undo_len();
+                self.click(at(app, [12.0, 9.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            213 => {
+                let pit = app.map.dents.as_ref().map_or(0.0, |d| d.lift_at([12.0, 9.0]));
+                self.check("щелчок у предела не оставляет пустого шага отмены", (pit + 2.0).abs() < 0.03 && app.undo_len() == self.steps, &format!("{pit}, шагов {} вместо {}", app.undo_len(), self.steps));
+                // Земли с такой картинкой на этом компьютере нет: ямы видны на простой.
+                self.steps = app.dents_shown();
+                app.set_dents_soil("pack:нет такого|Floors/нет.webp".into());
+                self.deadline = now + 8.0;
+                self.resume_at = now + 0.5;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            214 => {
+                let shown = app.dents_shown();
+                if shown < self.steps + 3 && now < self.deadline {
+                    ctx.request_repaint();
+                    self.step = 214;
+                    self.resume_at = now + 0.1;
+                    return true;
+                }
+                self.check("без картинки земли ямы всё равно видны", shown >= self.steps + 3, &format!("кадров с рельефом {} после {}", shown, self.steps));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            215 => {
+                // Новая карта — вид кисти прежней не тянется следом.
+                app.reset_doc(Map::new(20, 12), None);
+                self.check("новая карта — земля в ямах снова под пол", app.next_dents_soil().is_empty(), app.next_dents_soil());
+                // «Налить»: вырыть яму и налить в неё, всё мышью.
+                app.map.paint_rect(Layer::Floor, (0, 0), (19, 11), app.map.materials.iter().position(|m| matches!(&m.paint, Paint::Texture(t) if t == "builtin:grass_green")));
+                app.set_tool(Tool::Relief);
+                app.relief_small = true;
+                app.dents_brush = crate::dents::Brush { dig: crate::dents::Dig::Pit, size: 4.0, depth: 6.0, add: false };
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            216 => {
+                let (a, b) = (at(app, [5.0, 6.0]), at(app, [10.0, 6.0]));
+                self.drag(a, b, PointerButton::Primary);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            217 => {
+                self.steps = app.undo_len();
+                (app.pouring, app.pour) = (true, crate::app::small_relief::Pour::Water);
+                app.set_pour_part(0.8);
+                self.click(at(app, [7.5, 6.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            218 => {
+                let got = app.map.dents.as_ref().and_then(|d| d.pools.first()).map(|p| (p.area(), app.map.materials[p.material as usize].live()));
+                // Клеток, где вырыто хоть на полфута: вода — внутри ямы и заняла её почти всю.
+                let dug = app.map.dents.as_ref().map_or(0, |d| (0..80 * 48).filter(|k| d.lift_at([(k % 80) as f32 / 4.0 + 0.125, (k / 80) as f32 / 4.0 + 0.125]) < -0.1).count()) as f32 / 16.0;
+                let ok = got.is_some_and(|(area, live)| area > dug * 0.7 && area < dug * 1.02 && live == crate::map::Live::Water);
+                self.check("«Налить»: щелчок наполнил яму водой одним шагом отмены", ok && app.poured().is_some() && app.undo_len() == self.steps + 1, &format!("{got:?} в яме на {dug}, шагов {} после {}", app.undo_len(), self.steps));
+                // Мимо ямы воде не удержаться.
+                app.notice = None;
+                self.click(at(app, [16.0, 2.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            219 => {
+                let pools = app.map.dents.as_ref().map_or(0, |d| d.pools.len());
+                self.check("«Налить» мимо ямы — подсказка и ни шага отмены", pools == 1 && app.notice.is_some() && app.undo_len() == self.steps + 1, &format!("налитого {pools}, {:?}, шагов {}", app.notice, app.undo_len()));
+                self.click(at(app, [7.5, 6.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            220 => {
+                let of = |app: &App| app.map.dents.as_ref().and_then(|d| d.pools.first()).map_or((0.0, 0.0), |p| (p.level, p.area()));
+                let was = of(app);
+                self.check("щелчок по налитому выбирает его и ничего не меняет", app.poured().is_some() && app.undo_len() == self.steps + 1, &format!("{:?}, шагов {}", app.poured(), app.undo_len()));
+                app.set_pour_part(0.3);
+                let low = of(app);
+                self.check("ползунок опускает уровень, и берег сходится", low.0 < was.0 - 0.1 && low.1 < was.1 - 1.0 && low.1 > 0.5, &format!("{was:?} → {low:?}"));
+                app.set_pour_part(0.8);
+                // Ползунок вида туда и обратно: вода возвращается, какой была.
+                let look = app.dents_look();
+                for k in 1..=20 {
+                    app.set_dents_look(crate::dents::Look { wave: 1.0 - (k as f32 - 10.0).abs() / 10.0, slope: k as f32 / 20.0, ..look }, false);
+                }
+                app.set_dents_look(look, false);
+                let back = of(app);
+                self.check("вид земли туда и обратно воду не спускает", (back.0 - was.0).abs() < 1e-3 && (back.1 - was.1).abs() < 0.05, &format!("{was:?} → {back:?}"));
+                // Пруд другой картинкой: щелчок без выбранной картинки его только выбирает.
+                let (map, dirty) = (app.map.clone(), app.undo_len());
+                let other = crate::map::Material { name: "Озеро".into(), paint: Paint::Texture("builtin:water_deep".into()), vary: false, live: crate::map::Live::Water, rot: 0.0 };
+                if let (Some(m), Some(d)) = (app.map.material_index(other), &mut app.map.dents) {
+                    d.pools[0].material = m as u8;
+                    let shallow = crate::map::Material { name: "Вода".into(), paint: Paint::Texture("builtin:water_shallow".into()), vary: false, live: crate::map::Live::Auto, rot: 0.0 };
+                    app.map.material_index(shallow);
+                    let chosen = app.pour_into([7.5, 6.0], false);
+                    let kept = app.map.dents.as_ref().is_some_and(|d| d.pools[0].material == m as u8);
+                    self.check("щелчок по чужому пруду картинку не меняет", chosen && kept && app.undo_len() == dirty, &format!("выбран {chosen}, прежний {kept}, шагов {}", app.undo_len()));
+                }
+                app.map = map;
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            221 => self.snap(ctx, "налитое"),
+            #[cfg(not(target_arch = "wasm32"))]
+            222 => {
+                self.click_with(at(app, [7.5, 6.0]), Modifiers::ALT);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            223 => {
+                let pools = app.map.dents.as_ref().map_or(9, |d| d.pools.len());
+                self.check("Alt в режиме «Налить» выливает, а яма остаётся", pools == 0, &format!("налитого {pools}"));
+                self.key(Key::Z, Modifiers::COMMAND);
+                self.resume_at = now + 0.3;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            224 => {
+                let pools = app.map.dents.as_ref().map_or(0, |d| d.pools.len());
+                self.check("Ctrl+Z возвращает вылитое", pools == 1 && !app.dents_failed(), &format!("налитого {pools}, рисование сломано: {}", app.dents_failed()));
+                // Лава с полки полов — ею и нальётся; трава с полки — нет.
+                app.use_floor_texture("builtin:lava");
+                app.use_floor_texture("builtin:grass_green");
+                self.check("жидкость с полки — то, что наливают", app.pouring && app.pour == crate::app::small_relief::Pour::Lava && app.pour_picture(app.pour) == ("builtin:lava".into(), true), &format!("{:?}", app.pour));
+                self.click(at(app, [7.5, 6.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            225 => {
+                let live: Vec<_> = app.map.dents.iter().flat_map(|d| &d.pools).map(|p| app.map.materials[p.material as usize].live()).collect();
+                self.check("другая жидкость заменяет налитое", live == [crate::map::Live::Lava], &format!("{live:?}"));
+                // То же командами нейросети: ошибка не оставляет следа.
+                let run = |app: &mut App, v: serde_json::Value| match app.run_tool("small_relief", &v) {
+                    crate::app::tools::Out::Done(r) => r,
+                    crate::app::tools::Out::Wait(_) => Err("команда ждёт".into()),
+                };
+                let steps = app.undo_len();
+                let miss = run(app, serde_json::json!({"mode": "pour", "points": [[7.5, 6.0], [16.0, 2.0]]}));
+                let clean = miss.is_err() && app.undo_len() == steps && app.map.dents.iter().flat_map(|d| &d.pools).count() == 1;
+                let fill = run(app, serde_json::json!({"mode": "pour", "points": [[7.5, 6.0]], "liquid": "swamp", "level": 1.0}));
+                let full = app.map.dents.iter().flat_map(|d| &d.pools).map(|p| (app.map.materials[p.material as usize].live(), p.part() > 0.98)).collect::<Vec<_>>();
+                let dry = run(app, serde_json::json!({"mode": "drain", "points": [[7.5, 6.0]]}));
+                let left = app.map.dents.iter().flat_map(|d| &d.pools).count();
+                self.check("команда наливает и выливает, ошибка следа не оставляет", clean && fill.is_ok() && full == [(crate::map::Live::Swamp, true)] && dry.is_ok() && left == 0, &format!("{miss:?}; {fill:?}; {full:?}; {dry:?}; осталось {left}"));
+            }
             _ => {
                 // Дыра в номерах шагов или лишний выход оборвали бы сценарий молча.
                 if cfg!(not(target_arch = "wasm32")) {
@@ -2013,7 +2353,7 @@ impl SelfTest {
 }
 
 /// Последний шаг сценария: новый шаг — новое число.
-const LAST: usize = 190;
+const LAST: usize = 225;
 
 /// Ящик 1×0,6×0,7 клетки: вид сверху и модель рядом, как их кладёт перенос набора CC0.
 /// Картинка и размер в клетках.

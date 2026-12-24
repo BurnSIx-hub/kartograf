@@ -1264,6 +1264,7 @@ fn clear(m: &mut Map) {
     m.rails.clear();
     m.shade = None;
     m.relief = None;
+    m.dents = None;
     // День от прежних руин остался бы и в подземелье; выбранный человеком свет — его.
     if std::mem::take(&mut m.built_light) {
         m.scene_light.clear();

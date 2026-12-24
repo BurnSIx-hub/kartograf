@@ -72,7 +72,8 @@ fn tools() -> Value {
         "key": {"type": "string", "description": "Text key (8–64 of A–Z a–z 0–9 _ -). Set automatically and kept for the zone's life — the GM's edits in Foundry survive a new export; give it only to keep a zone's key when rebuilding a map from a script"}
     });
     let inspect = json!({"type": ["object", "boolean", "null"], "properties": inspect_fields.clone(), "description": "Make the object inspectable (🔥 Cinema «Осмотр предметов»): a player clicks it in Foundry and a plaque with the GM's text appears over it. The zone follows the outline of the picture. Object — the fields (on edit only those given change); true — inspectable with what it has; false or null — not inspectable. The texts go to Foundry in a separate file the players cannot list, never into the scene"});
-    json!([
+    // Не `json!`: у него предел вложенности, и инструментов уже больше.
+    Value::Array(vec![
         tool("list_prefabs", "Prefabs saved in the data folder: name, number of objects, size in cells.", json!({}), &[]),
         tool("save_prefab", "Save objects of the map (indices from describe) as a prefab under a name: a set that is placed again in one go — a table with chairs, a kitchen corner, a console with its chair. The person sees it on the shelf, tab «Префабы».", json!({
             "name": text("Prefab name"), "indices": {"type": "array", "items": {"type": "integer"}, "description": "Object indices"}
@@ -221,6 +222,23 @@ fn tools() -> Value {
             "ridge": text("Picture of a ridge step (kind wall); '' — built-in. Whole map"),
             "under": text("Picture of the scree under a cliff (kind wall); '' — built-in. Whole map"),
             "natural": {"type": "boolean", "description": "Real terrain look: lower tiers are not darkened by depth and gentle slopes get no ridge lines; only the cliffs and their shadows show. Whole map"}
+        }), &[]),
+        tool("small_relief", "Natural unevenness of the ground, up to 10 ft down or up: pits and potholes, mounds, wheel ruts, dented ground — the editor's «Ямы и кочки» mode of the «Рельеф» brush. It changes the ground itself (worn grass, bare damp soil, pebbles, uneven edge, light and shadow) and is baked into the picture and the Foundry background; it does not block walking or sight. Works on terrain, paths and room floors, not on water, lava or void. Points make one stroke, like dragging the brush; one point is one pit. A stroke brings the ground to its depth; with add it lies on top of what is there, so pits get deeper, a mound fills a pit, and a smaller pit inside a big one makes a step. heights in the answer is the ground at the points, ft (null where there is no ground to dig: water, lava, void). By default preset, look and soil change the whole level, also what is already there, and can be given without points; only_new keeps the rest as it is and gives them to this stroke alone. pour fills pits already dug: the shore follows the pit, a ditch joined to it fills too where its bottom is below the surface, and later digging moves the shore by itself; in Foundry it becomes a living region like any water. For cliffs and 5-ft tiers use relief.", json!({
+            "mode": {"type": "string", "enum": ["pit", "hump", "ruts", "rough", "level", "pour", "drain"], "description": "pit (default); hump — a mound; ruts — two wheel tracks along the stroke, size is the distance between them; rough — small dents without one big pit; level — removes small relief; pour — fill the pit at each point with water, lava or swamp; drain — empty it"},
+            "points": {"type": "array", "items": point.clone(), "minItems": 1, "description": "Points of the stroke, [x, y] in cells: one point is one pit; ruts need two or more"},
+            "separate": {"type": "boolean", "description": "true — every point is a pit (or mound) of its own instead of one stroke"},
+            "size": num("0.3..5, default 1.6: width of the pit or stroke in cells"),
+            "depth": num("Default 1.5: depth or height in feet, 0.3..10; for ruts 0.3..5; for rough — its strength, 0.3..5"),
+            "add": {"type": "boolean", "description": "pit and hump: true — add depth to what is already there, down to 10 ft and up to 10 ft in all; false (default) — bring the ground exactly to depth"},
+            "only_new": {"type": "boolean", "description": "true — preset, look and soil are for this stroke only, everything already there keeps its own; needs points"},
+            "preset": {"type": "string", "enum": ["normal", "meadow", "gullies", "fresh", "faint"], "description": "Ready look for all small relief of the level, including the waves of the whole ground; look overrides it"},
+            "look": {"type": "object", "description": "Look of all small relief of the level (with only_new — of this stroke), each 0..1; what is not given stays as it is", "properties": {
+                "slope": num("0 steep, 1 gentle"), "ragged": num("Ragged edge"), "bare": num("How much bare soil shows"), "stones": num("Pebbles on the bottom"),
+                "rim": num("Bank of thrown-out soil around pits"), "waves": num("Unevenness of the whole open ground, also where no stroke was; 0 — only the strokes; always of the whole level, not with only_new"), "shade": num("Strength of light and shadow")
+            }},
+            "soil": text("Bare soil picture, a floor asset key from find_assets (kind floor); '' — picked to match the floor of the map"),
+            "liquid": text("pour: water (default), lava, swamp — or a floor asset key of water, lava or swamp"),
+            "level": num("pour: how full, 0 — a puddle on the bottom, 1 — to the brim; default 0.8")
         }), &[]),
         tool("add_wall", "Add a free-standing wall through points (cells). Room walls come from painting with target 'room' instead.", json!({
             "points": {"type": "array", "items": point, "minItems": 2}, "closed": {"type": "boolean", "description": "Connect the last point to the first"},
@@ -431,6 +449,10 @@ mod tests {
         for k in ["mode", "height", "feather", "face", "points", "natural"] {
             assert!(props("relief").get(k).is_some(), "relief {k}");
         }
+        for k in ["mode", "points", "separate", "size", "depth", "add", "only_new", "preset", "look", "soil", "liquid", "level"] {
+            assert!(props("small_relief").get(k).is_some(), "small_relief {k}");
+        }
+        assert_eq!(props("small_relief")["points"]["minItems"], 1, "одна точка — одна яма");
         assert!(props("find_assets").get("exclude").is_some() && props("view").get("grid").is_some());
         for k in ["front", "look_at", "against_wall", "inset"] {
             assert!(props("add_object").get(k).is_some() && props("edit_object").get(k).is_some(), "{k}");

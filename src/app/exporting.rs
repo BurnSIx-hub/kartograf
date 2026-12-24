@@ -26,6 +26,7 @@ impl App {
             name,
             px,
             tile: [0, 0],
+            pad: 0,
             tiles: Vec::new(),
             next: 0,
             image: image::RgbImage::new(w, h),
@@ -144,6 +145,7 @@ impl App {
             stem: String::new(),
             px,
             tile: [0, 0],
+            pad: 0,
             tiles: Vec::new(),
             next: 0,
             image: image::RgbImage::new(w, h),
@@ -227,7 +229,12 @@ impl App {
                 return;
             }
             // Плитки — по холсту развёрнутого окна. Кэш — если в окно влезает кусок.
-            e.tile = [((canvas.width() * ppp).floor() as u32).saturating_sub(2).max(64), ((canvas.height() * ppp).floor() as u32).saturating_sub(2).max(64)];
+            let room = [canvas.width(), canvas.height()].map(|v| ((v * ppp).floor() as u32).saturating_sub(2).max(64));
+            // Мелкий рельеф смотрит на нарисованное вокруг: край плитки без полей не сошёлся бы
+            // с соседней.
+            let dented = std::iter::once(&self.map).chain(&self.levels).any(|m| m.dents.is_some());
+            e.pad = if dented { e.px.min(room[0].min(room[1]).saturating_sub(shotcache::CELL) / 2) } else { 0 };
+            e.tile = room.map(|v| v - 2 * e.pad);
             e.cached = !e.picture && cfg!(not(target_arch = "wasm32")) && e.tile[0] >= shotcache::CELL && e.tile[1] >= shotcache::CELL;
         }
         if !e.planned {
@@ -243,7 +250,8 @@ impl App {
         // Начало плитки ложится на целый пиксель экрана: плитки стыкуются без шва.
         let origin = [(canvas.min.x * ppp).ceil(), (canvas.min.y * ppp).ceil()];
         let scale = e.px as f32 / ppp;
-        let world = [e.origin[0] + tx as f32 / e.px as f32, e.origin[1] + ty as f32 / e.px as f32];
+        let at = [tx, ty].map(|v| (v as f32 - e.pad as f32) / e.px as f32);
+        let world = [e.origin[0] + at[0], e.origin[1] + at[1]];
         self.cam.scale = scale;
         self.cam.pan = vec2(origin[0] / ppp - canvas.min.x - world[0] * scale, origin[1] / ppp - canvas.min.y - world[1] * scale);
         // Подряд: миниатюра пола пришла — всё «загружено», а полную картинку закажет только
@@ -274,6 +282,9 @@ impl App {
             if let Some(c) = self.wall_corners(&wall) {
                 used.extend(c.pieces.iter().flatten().map(|p| p.key.clone()));
             }
+        }
+        if self.map.dents.is_some() {
+            used.extend(self.dents_soils().0.into_iter().flat_map(|s| s.0));
         }
         let keys = used.iter().map(String::as_str).chain(e.stumps.iter().map(String::as_str));
         (shotcache::program_stamp(), shotcache::assets_stamp(keys, &self.textures.sources)).hash(&mut h);
@@ -400,7 +411,7 @@ impl App {
         let canvas = self.canvas;
         let Some(e) = &mut self.export else { return };
         let [x0, y0] = e.tiles[e.next];
-        let (ox, oy) = ((canvas.min.x * ppp).ceil() as usize, (canvas.min.y * ppp).ceil() as usize);
+        let (ox, oy) = ((canvas.min.x * ppp).ceil() as usize + e.pad as usize, (canvas.min.y * ppp).ceil() as usize + e.pad as usize);
         let w = e.tile[0].min(e.image.width() - x0);
         let h = e.tile[1].min(e.image.height() - y0);
         let [sw, sh] = shot.size;

@@ -4,6 +4,9 @@ use super::*;
 
 impl App {
     pub fn set_tool(&mut self, tool: Tool) {
+        if tool != self.tool {
+            self.end_dents();
+        }
         if tool != Tool::Wall {
             self.finish_wall(false);
         }
@@ -39,7 +42,7 @@ impl App {
             Tool::Object | Tool::Scatter => self.browse = Kind::Object,
             Tool::Wall => self.browse = Kind::Wall,
             Tool::Dungeon | Tool::Floor | Tool::Path if self.browse != Kind::Floor => self.browse = Kind::Floor,
-            Tool::Relief if self.relief_strip.is_some() => self.browse = Kind::Wall,
+            Tool::Relief if self.strip_wanted().is_some() => self.browse = Kind::Wall,
             _ => {}
         }
     }
@@ -347,6 +350,7 @@ impl App {
             Tool::Text => "Щелчок по пустому месту ставит подпись, по подписи — выбирает её; протяжка двигает. Текст, размер и цвет — в строке над картой.",
             Tool::Inspect => "Что игрок может осмотреть в Foundry (🔥 Cinema): щелчок по предмету делает его осматриваемым, зона — по его контуру. Протяжка по пустому месту рисует зону-место: пятно, тайник, надпись. Зону тащат целиком и за вершины; двойной щелчок у края — новая вершина, по вершине — убрать. Тексты — в строке над картой; игрокам они уходят только при осмотре.",
             Tool::Shade => "Темнит пол: углы, ниши, под навесом. Ступени — как тени-узоры FA: повторный мазок не темнее ступени. Alt — стирать.",
+            Tool::Relief if self.relief_small => "Ямы, кочки, колеи и неровная земля. Кисть меняет саму землю: сходит трава, на дне сырость и камешки. Колесо — размер, Alt — наоборот. Вид меняется у всего рельефа этажа или только у следующих мазков. Пол с полки — земля в ямах. «Налить» — вода, лава или болото в яму.",
             Tool::Relief => "Ярусы по 5 футов. Жёсткая кисть поднимает плато с обрывом — полоса скалы, в Foundry стена; мягкая — пологий склон уступами-гребнями. Нижние ярусы темнее. «Выровнять» тянет к ярусу, с которого начат мазок. Alt — наоборот.",
             Tool::Path => "Щелчки ставят точки — линия через них плавная; протяжка рисует от руки; Shift — ровная линия. Enter, двойной щелчок или правая кнопка — закончить. Материал — в строке над картой: земля — тропа, вода — ручей, ткань — ковёр.",
             Tool::Scatter => "Ведите кистью — объекты из набора ложатся вразнобой. Alt — стирать их. Колесо — размер кисти. Объекты в набор — щелчком на полке.",
@@ -687,8 +691,10 @@ impl App {
                     Tool::Pick => self.pick_panel(ui),
                     Tool::Select if matches!(self.sel, Some(Sel::Platform(_) | Sel::PlatformEdge(..))) => self.platform_panel(ui),
                     Tool::Select if self.ground_sel().is_some() => self.ground_panel(ui),
+                    Tool::Relief if self.relief_small => self.dents_panel(ui),
                     Tool::Dungeon | Tool::Floor | Tool::Erase | Tool::Shade | Tool::Relief => {
                         if self.tool == Tool::Relief {
+                            self.relief_switch(ui);
                             ui.horizontal_wrapped(|ui| {
                                 for mode in ReliefMode::ALL {
                                     ui.selectable_value(&mut self.relief_mode, mode, mode.label());

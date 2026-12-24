@@ -81,6 +81,9 @@ impl PartialEq for Mask {
 }
 
 impl Mask {
+    /// Отпечаток пустого куска ([`Mask::chunk_gen`]).
+    pub const EMPTY_GEN: u64 = 1 << 63;
+
     /// Маска `w × h` точек одной силы `v`.
     pub fn filled(w: usize, h: usize, v: u8) -> Self {
         let nx = w.div_ceil(CHUNK);
@@ -136,7 +139,7 @@ impl Mask {
 
     /// Значение точки внутри маски.
     #[inline]
-    fn get_u(&self, i: usize, j: usize) -> u8 {
+    pub fn get_u(&self, i: usize, j: usize) -> u8 {
         let (c, o) = self.locate(i, j);
         match &self.chunks[c] {
             Chunk::Fill(v) => *v,
@@ -299,6 +302,76 @@ impl Mask {
         (self.nx, self.chunks.len() / self.nx.max(1))
     }
 
+    /// Точки прямоугольником `w × h` от `(x, y)`, строками; за краем — крайняя точка (`edge`)
+    /// или 0. `None` — там всюду 0.
+    pub fn window(&self, x: isize, y: isize, w: usize, h: usize, edge: bool) -> Option<Vec<u8>> {
+        if self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let fit = |v: isize, n: usize| v.clamp(0, n as isize) as usize;
+        // Столбцы внутри маски; остальные — за краем.
+        let (i0, i1) = (fit(x, self.w), fit(x + w as isize, self.w));
+        let (left, inner) = ((i0 as isize - x).clamp(0, w as isize) as usize, i1.saturating_sub(i0));
+        let near = |v: isize, n: usize| v.clamp(0, n as isize - 1) as usize >> SHIFT;
+        let empty = |c: usize| matches!(self.chunks[c], Chunk::Fill(0));
+        if (near(y, self.h)..=near(y + h as isize - 1, self.h)).all(|r| (near(x, self.w)..=near(x + w as isize - 1, self.w)).all(|q| empty(r * self.nx + q))) {
+            return None;
+        }
+        let mut out = vec![0; w * h];
+        for (k, row) in out.chunks_exact_mut(w).enumerate() {
+            let j = y + k as isize;
+            if !edge && !(0..self.h as isize).contains(&j) {
+                continue;
+            }
+            let j = j.clamp(0, self.h as isize - 1) as usize;
+            let (mut i, mut to) = (i0, left);
+            while i < i1 {
+                let (c, o) = self.locate(i, j);
+                let n = (CHUNK - (i & (CHUNK - 1))).min(i1 - i);
+                match &self.chunks[c] {
+                    Chunk::Fill(v) => row[to..to + n].fill(*v),
+                    Chunk::Data(d) => row[to..to + n].copy_from_slice(&d[o..o + n]),
+                }
+                (i, to) = (i + n, to + n);
+            }
+            if edge {
+                row[..left].fill(self.get_u(0, j));
+                row[left + inner..].fill(self.get_u(self.w - 1, j));
+            }
+        }
+        Some(out)
+    }
+
+    /// Где кусок `c` отличается от того же куска прежней маски: точки `[x0, y0, x1, y1)`.
+    /// `None` у `was` — прежде здесь было пусто.
+    pub fn changed<'a>(&'a self, was: Option<&'a Mask>, c: usize) -> Option<[usize; 4]> {
+        if was.map_or(Self::EMPTY_GEN, |m| m.chunk_gen(c)) == self.chunk_gen(c) {
+            return None;
+        }
+        // Точки куска; у куска одной силы вместо них сама сила.
+        let of = |m: &'a Mask| match &m.chunks[c] {
+            Chunk::Fill(v) => (&[][..], *v),
+            Chunk::Data(d) => (&d[..], 0),
+        };
+        let (a, b) = (of(self), was.map_or((&[][..], 0), of));
+        let at = |(d, v): (&[u8], u8), k: usize| d.get(k).copied().unwrap_or(v);
+        let (cx, cy) = (c % self.nx * CHUNK, c / self.nx * CHUNK);
+        let (w, h) = ((self.w - cx).min(CHUNK), (self.h - cy).min(CHUNK));
+        let mut out: Option<[usize; 4]> = None;
+        for j in 0..h {
+            let o = j * CHUNK;
+            if !a.0.is_empty() && !b.0.is_empty() && a.0[o..o + w] == b.0[o..o + w] {
+                continue;
+            }
+            let differs = |i: &usize| at(a, o + i) != at(b, o + i);
+            let Some(first) = (0..w).find(differs) else { continue };
+            let last = (first..w).rfind(differs).unwrap_or(first);
+            let (y, x0, x1) = (cy + j, cx + first, cx + last + 1);
+            out = Some(out.map_or([x0, y, x1, y + 1], |o| [o[0].min(x0), o[1], o[2].max(x1), y + 1]));
+        }
+        out
+    }
+
     /// Отпечаток куска `c`: тот же — содержимое куска то же. У куска одной силы он по
     /// самой силе: одинаковые залитые куски разных слоёв и шагов отмены совпадают.
     pub fn chunk_gen(&self, c: usize) -> u64 {
@@ -375,18 +448,25 @@ impl Mask {
         })
     }
 
+    /// Точки строки `j` от `i0` до `i1` без пустых кусков: их на большой карте большинство.
+    fn filled_in(&self, j: usize, i0: usize, i1: usize, mut f: impl FnMut(usize, u8)) {
+        let mut i = i0;
+        while i < i1 {
+            let end = (i / CHUNK * CHUNK + CHUNK).min(i1);
+            if self.uniform_at(i, j) != Some(0) {
+                (i..end).for_each(|i| f(i, self.get_u(i, j)));
+            }
+            i = end;
+        }
+    }
+
     /// Та же маска на холсте `cells_w × cells_h` клеток, сдвинутая на `dx`, `dy`
     /// клеток; новые поля пустые. Холст не меньше прежнего со сдвигом.
     pub fn padded(&self, cells_w: u32, cells_h: u32, dx: u32, dy: u32) -> Self {
         let mut out = Self::for_cells(cells_w, cells_h);
         let (ox, oy) = (dx as usize * RES, dy as usize * RES);
         for j in 0..self.h.min(out.h.saturating_sub(oy)) {
-            for i in 0..self.w.min(out.w.saturating_sub(ox)) {
-                if self.uniform_at(i, j) == Some(0) {
-                    continue;
-                }
-                out.set(i + ox, j + oy, self.get_u(i, j));
-            }
+            self.filled_in(j, 0, self.w.min(out.w.saturating_sub(ox)), |i, v| out.set(i + ox, j + oy, v));
         }
         out.compact();
         out
@@ -398,12 +478,7 @@ impl Mask {
         let mut out = Self::for_cells(cells_w, cells_h);
         let (ox, oy) = (x0 as usize * RES, y0 as usize * RES);
         for j in 0..out.h.min(self.h.saturating_sub(oy)) {
-            for i in 0..out.w.min(self.w.saturating_sub(ox)) {
-                if self.uniform_at(i + ox, j + oy) == Some(0) {
-                    continue;
-                }
-                out.set(i, j, self.get_u(i + ox, j + oy));
-            }
+            self.filled_in(j + oy, ox, self.w.min(ox + out.w), |i, v| out.set(i - ox, j, v));
         }
         out.compact();
         out
@@ -1248,6 +1323,36 @@ mod tests {
     fn fill_cells(m: &mut Mask, a: (i32, i32), b: (i32, i32)) {
         let w = cells(m.w, m.h, a, b);
         fill(m, &w);
+    }
+
+    #[test]
+    fn a_window_reads_the_same_points_as_get_and_changes_are_found() {
+        let mut m = Mask::new(300, 170);
+        assert_eq!(m.window(-5, -5, 400, 300, true), None, "пусто");
+        for k in 0..400 {
+            m.set(k * 37 % 300, k * 53 % 170, (k % 255 + 1) as u8);
+        }
+        for (x, y, w, h) in [(-7, -9, 40, 30), (100, 60, 150, 90), (280, 150, 60, 50), (0, 0, 300, 170)] {
+            for edge in [false, true] {
+                let all = m.window(x, y, w, h, edge).unwrap();
+                for (k, v) in all.into_iter().enumerate() {
+                    let (i, j) = (x + (k % w) as isize, y + (k / w) as isize);
+                    let want = if edge { m.get(i.clamp(0, 299), j.clamp(0, 169)) } else { m.get(i, j) };
+                    assert_eq!(v, want, "{i}, {j}, край {edge}");
+                }
+            }
+        }
+        let was = m.clone();
+        assert_eq!(m.changed(Some(&was), 0), None);
+        for (i, j) in [(130, 20), (141, 33)] {
+            m.set(i, j, m.get(i as isize, j as isize) ^ 1);
+        }
+        assert_eq!(m.changed(Some(&was), 1), Some([130, 20, 142, 34]));
+        assert_eq!(m.changed(Some(&was), 0), None, "соседний кусок прежний");
+        let mut dot = Mask::new(300, 170);
+        dot.set(299, 169, 9);
+        assert_eq!(dot.changed(None, 5), Some([299, 169, 300, 170]), "прежде было пусто");
+        assert_eq!(Mask::new(300, 170).changed(Some(&dot), 5), Some([299, 169, 300, 170]), "и обратно");
     }
 
     #[test]

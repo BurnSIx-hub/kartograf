@@ -391,6 +391,8 @@ struct Export {
     px: u32,
     /// Размер плитки в пикселях экрана: по холсту на первом шаге, когда окно развёрнуто.
     tile: [u32; 2],
+    /// Точек вокруг плитки, что снимаются, но в картинку не идут.
+    pad: u32,
     tiles: Vec<[u32; 2]>,
     next: usize,
     image: image::RgbImage,
@@ -619,6 +621,28 @@ pub struct App {
     pub relief_strip: Option<library::Strip>,
     /// Заливать поднятое и опущенное кистью выбранным полом.
     pub relief_fill: bool,
+    /// Кисть «Рельеф» рисует мелкий: ямы, кочки, колеи ([`crate::dents`]).
+    pub relief_small: bool,
+    pub dents_brush: crate::dents::Brush,
+    /// Вид и голая земля следующих мазков; пока мелкого рельефа на этаже нет — и того, каким он
+    /// появится.
+    dents_look: crate::dents::Look,
+    dents_soil: String,
+    /// Вид в панели меняется только у следующих мазков, готовое остаётся как есть.
+    pub dents_next: bool,
+    /// Вместо кисти — «Налить»: что, до какой доли ямы и какой картинкой (пусто — подобрать).
+    pub pouring: bool,
+    pub pour: small_relief::Pour,
+    pour_part: f32,
+    pour_pictures: [String; 3],
+    /// Налитое, что правит ползунок: его самое глубокое место.
+    pour_at: Option<[f32; 2]>,
+    /// Лужи до череды правок ползунком (см. [`small_relief::PoolsWas`]).
+    pools_was: Option<small_relief::PoolsWas>,
+    dents_stroke: Option<crate::dents::Stroke>,
+    dents_gl: crate::dents_gl::Painter,
+    /// Подобранная голая земля по этажам: отпечаток пола и ключи картинок.
+    dents_auto: std::collections::HashMap<usize, (u64, [String; 2])>,
     /// Картинки образца и эскиза по файлам ([`reference`]).
     ref_pics: std::collections::HashMap<String, reference::RefPic>,
     /// Окошко эскиза открыто; приближение и сдвиг картинки в нём.
@@ -991,6 +1015,20 @@ impl App {
             relief_strips: Default::default(),
             relief_strip: None,
             relief_fill: false,
+            relief_small: false,
+            dents_brush: Default::default(),
+            dents_look: Default::default(),
+            dents_soil: String::new(),
+            dents_next: false,
+            pouring: false,
+            pour: small_relief::Pour::Water,
+            pour_part: 0.8,
+            pour_pictures: Default::default(),
+            pour_at: None,
+            pools_was: None,
+            dents_stroke: None,
+            dents_gl: Default::default(),
+            dents_auto: Default::default(),
             ref_pics: Default::default(),
             sketch_open: true,
             sketch_view: (1.0, egui::Vec2::ZERO),
@@ -1203,6 +1241,7 @@ mod input;
 mod draw;
 mod corners;
 mod draw_ground;
+pub mod small_relief;
 mod draw_platform;
 mod platform_edit;
 mod ground_edit;
@@ -1218,7 +1257,7 @@ mod reference;
 
 /// Команды ИИ (MCP) — отдельным файлом: `app.rs` и так велик.
 #[cfg(not(target_arch = "wasm32"))]
-mod tools;
+pub(crate) mod tools;
 /// Предметы из клиента World of Warcraft: окно и перенос на полку.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod wow_import;

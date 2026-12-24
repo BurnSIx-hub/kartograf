@@ -51,6 +51,20 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
+/// Вид мелкого рельефа словами команды `small_relief`.
+fn dents_json(l: &crate::dents::Look) -> Value {
+    let r = |v: f32| (v as f64 * 100.0).round() / 100.0;
+    json!({"slope": r(l.slope), "ragged": r(l.rag), "bare": r(l.bare), "stones": r(l.stones), "rim": r(l.lip), "waves": r(l.wave), "shade": r(l.shade)})
+}
+
+/// Налитое в ямы: где самое глубокое место, чем, уровень и глубина в футах, сколько клеток.
+fn pools_json(m: &Map) -> Value {
+    let r = |v: f32| (v as f64 * 100.0).round() / 100.0;
+    let ft = crate::dents::FT;
+    let one = |p: &crate::pools::Pool| json!({"at": [r(p.at[0]), r(p.at[1])], "liquid": m.materials.get(p.material as usize).map(|x| x.name.clone()), "level": r(p.part()), "surface_ft": r(p.level * ft), "depth_ft": r((p.level - p.low) * ft), "cells": r(p.area())});
+    m.dents.iter().flat_map(|d| &d.pools).map(one).collect()
+}
+
 impl App {
     /// Кадр управления: досмотреть ожидание, иначе взять следующую команду.
     pub(super) fn control_step(&mut self, ctx: &egui::Context) {
@@ -186,7 +200,7 @@ impl App {
                 // Память масок всех этажей: только куски с точками (пустые и залитые — без неё).
                 let masks: usize = std::iter::once(&self.map)
                     .chain(self.levels.iter().enumerate().filter(|(k, _)| *k != self.level).map(|(_, m)| m))
-                    .map(|m| m.rooms.bytes() + m.shade.as_ref().map_or(0, |s| s.bytes()) + m.terrain.iter().chain(&m.room_floor).map(|c| c.mask.bytes()).sum::<usize>())
+                    .map(|m| m.rooms.bytes() + m.shade.as_ref().map_or(0, |s| s.bytes()) + m.dents.as_ref().map_or(0, |d| d.bytes()) + m.terrain.iter().chain(&m.room_floor).map(|c| c.mask.bytes()).sum::<usize>())
                     .sum();
                 info["mask_mb"] = json!((masks as f64 / 1048576.0 * 10.0).round() / 10.0);
                 info["textures"] = self.textures.stats();
@@ -239,6 +253,7 @@ impl App {
             "erase" => self.tool_paint(a, true),
             "shade" => self.tool_shade(a),
             "relief" => self.tool_relief(a),
+            "small_relief" => self.tool_small_relief(a),
             "add_wall" => self.tool_add_wall(a),
             "add_door" => self.tool_add_door(a),
             "edit_door" => self.tool_edit_door(a),
@@ -398,6 +413,16 @@ impl App {
             "relief": m.relief.as_ref().map(|r| {
                 let (lo, hi) = r.data.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
                 json!({"lowest": (lo * 100.0).round() / 100.0, "highest": (hi * 100.0).round() / 100.0, "face": r.face_key(), "ridge": r.ridge_key(), "under": r.under_key(), "natural": r.natural})
+            }),
+            "small_relief": m.dents.as_ref().map(|d| {
+                let mut v = json!({"look": dents_json(&d.look), "soil": d.soil});
+                if !d.styles.is_empty() {
+                    v["own_looks"] = d.styles.iter().map(|s| json!({"look": dents_json(&s.look), "soil": s.soil})).collect();
+                }
+                if !d.pools.is_empty() {
+                    v["pools"] = pools_json(m);
+                }
+                v
             }),
             "materials": m.materials.iter().enumerate().map(|(i, x)| {
                 let mut j = json!({"index": i, "name": x.name, "texture": match &x.paint { Paint::Texture(t) => Some(t.clone()), Paint::Color(_) => None }});
@@ -983,6 +1008,163 @@ impl App {
         Ok(summary)
     }
 
+    /// Мелкий рельеф — как кисть «Ямы и кочки» в окне: мазок по точкам, вид и голая земля.
+    fn tool_small_relief(&mut self, a: &Value) -> Res {
+        use crate::dents::{self, Brush, Dents, Dig};
+        // Мазок мыши, если он идёт, — раньше этого.
+        self.end_dents();
+        for (k, ok) in [("mode", a["mode"].is_string()), ("preset", a["preset"].is_string()), ("soil", a["soil"].is_string()), ("look", a["look"].is_object()), ("points", a["points"].is_array())] {
+            if !ok && !a[k].is_null() {
+                return Err(format!("{k}: значение не того вида — {}", a[k]));
+            }
+        }
+        if let Some(mode @ ("pour" | "drain")) = a["mode"].as_str() {
+            return self.tool_pour(a, mode == "drain");
+        }
+        if let Some(k) = ["liquid", "level"].iter().find(|k| !a[**k].is_null()) {
+            return Err(format!("{k} — только вместе с mode pour"));
+        }
+        let dig = match a["mode"].as_str().unwrap_or("pit") {
+            "pit" => Dig::Pit,
+            "hump" => Dig::Hump,
+            "ruts" => Dig::Ruts,
+            "rough" => Dig::Rough,
+            "level" => Dig::Level,
+            other => return Err(format!("mode «{other}»: pit, hump, ruts, rough, level, pour или drain")),
+        };
+        let points = points_of(a);
+        let only_new = a["only_new"].as_bool() == Some(true);
+        if only_new && (points.is_empty() || dig == Dig::Level) {
+            return Err("only_new — вид только этого мазка: нужны points и любой mode, кроме level".into());
+        }
+        if only_new && !a["look"]["waves"].is_null() {
+            return Err("waves — неровность всей земли этажа: вместе с only_new не меняется".into());
+        }
+        let was = self.dents_look();
+        let mut look = was;
+        if let Some(name) = a["preset"].as_str() {
+            let k = ["normal", "meadow", "gullies", "fresh", "faint"].iter().position(|n| *n == name).ok_or_else(|| format!("preset «{name}»: normal, meadow, gullies, fresh или faint"))?;
+            look = dents::PRESETS[k].1;
+        }
+        if only_new {
+            look.wave = was.wave;
+        }
+        for (k, v) in [("slope", &mut look.slope), ("ragged", &mut look.rag), ("bare", &mut look.bare), ("stones", &mut look.stones), ("rim", &mut look.lip), ("waves", &mut look.wave), ("shade", &mut look.shade)] {
+            if let Some(x) = f(&a["look"], k) {
+                *v = x;
+            }
+        }
+        let look = look.clamped();
+        let soil = match a["soil"].as_str() {
+            None => self.dents_soil().to_owned(),
+            Some("") => String::new(),
+            Some(s) => self.asset_key(s)?,
+        };
+        if points.is_empty() && ["preset", "look", "soil"].iter().all(|k| a[*k].is_null()) {
+            return Err("нужны points — точки мазка [x, y] — или вид: preset, look, soil".into());
+        }
+        if dig == Dig::Ruts && points.len() == 1 {
+            return Err("колеям нужны хотя бы две точки".into());
+        }
+        let usual = Brush::default();
+        let brush = Brush { dig, size: f(a, "size").unwrap_or(usual.size), depth: f(a, "depth").unwrap_or(usual.depth), add: a["add"].as_bool() == Some(true) };
+        let (w, h, r) = (self.map.width as f32, self.map.height as f32, brush.size.clamp(*dents::SIZE.start(), *dents::SIZE.end()));
+        if !points.is_empty() && points.iter().all(|p| p[0] < -r || p[1] < -r || p[0] > w + r || p[1] > h + r) {
+            return Err(format!("все точки за краем карты {w}×{h}"));
+        }
+        let mut d = self.map.dents.clone().unwrap_or_else(|| Dents::for_cells(self.map.width, self.map.height, look, soil.clone()));
+        let own = only_new.then(|| dents::Style::new(look, soil.clone()));
+        d.lay_on(&self.map);
+        if !only_new {
+            // Как в панели: перемена у всего — и у следующих мазков.
+            let alike = !a["preset"].is_null();
+            if alike || look != was {
+                self.from_pools_was(&mut d, "вид", |d| if alike { d.dress(look) } else { d.tune(&was, &look) });
+            }
+            if !alike {
+                self.dents_look = self.dents_look.tuned(&was, &look);
+            } else {
+                self.dents_look = look;
+            }
+            if !a["soil"].is_null() {
+                d.soil_all(&soil);
+                self.dents_soil = soil.clone();
+            }
+        }
+        if a["separate"].as_bool() == Some(true) && dig != Dig::Ruts {
+            points.iter().for_each(|p| d.draw(brush, own.as_ref(), &[*p]));
+        } else {
+            d.draw(brush, own.as_ref(), &points);
+        }
+        // Высота в точках мазка, футы: по ней видно, сколько уже набралось слоями.
+        // Где земли нет (вода, лава, пустота), рельефа не видно — там null.
+        let heights: Vec<Option<f64>> = points.iter().take(20).map(|p| dents::on_ground(&self.map, *p).then(|| ((d.lift_at(*p) * dents::FT) as f64 * 10.0).round() / 10.0)).collect();
+        // Ничего не поменялось (ровняли ровное, копали у предела) — и шага отмены нет.
+        let d = (!d.is_empty()).then_some(d);
+        if d != self.map.dents {
+            self.checkpoint();
+            self.map.dents = d;
+            self.rev += 1;
+        }
+        Ok(json!({"mode": a["mode"].as_str().unwrap_or("pit"), "points": points.len(), "heights": heights, "look": dents_json(&look), "soil": soil, "any": self.map.dents.is_some()}))
+    }
+
+    /// «Налить» и «Вылить»: каждая точка — своя яма.
+    fn tool_pour(&mut self, a: &Value, drain: bool) -> Res {
+        use super::small_relief::Pour;
+        use crate::dents::Dents;
+        let points = points_of(a);
+        if points.is_empty() {
+            return Err("нужны points — по точке в каждой яме".into());
+        }
+        if let Some(k) = ["preset", "look", "soil", "size", "depth", "add", "separate", "only_new"].iter().find(|k| !a[**k].is_null()) {
+            return Err(format!("{k} — для мазка, а не для pour и drain"));
+        }
+        let mut map = self.map.clone();
+        let Some(d) = &mut map.dents else { return Err("ям на этаже нет: сначала выкопай их (mode pit)".into()) };
+        if drain {
+            let had = d.pools.len();
+            d.pools.retain(|o| !points.iter().any(|p| o.covers(*p)));
+            if d.pools.len() == had {
+                return Err("в этих точках ничего не налито".into());
+            }
+        } else {
+            let part = match &a["level"] {
+                Value::Null => 0.8,
+                v => v.as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or("level — от 0 (лужа на дне) до 1 (до краёв)")? as f32,
+            };
+            let (key, own) = match a["liquid"].as_str() {
+                None if !a["liquid"].is_null() => return Err("liquid: water, lava, swamp или картинка пола".into()),
+                None | Some("water") => self.pour_picture(Pour::Water),
+                Some("lava") => self.pour_picture(Pour::Lava),
+                Some("swamp") => self.pour_picture(Pour::Swamp),
+                Some(k) => (self.asset_key(k)?, true),
+            };
+            let m = Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: map::Live::Auto, rot: 0.0 };
+            if Pour::of(&m).is_none() {
+                return Err(format!("«{}» — не вода, не лава и не болото", m.name));
+            }
+            let m = map.material_index(m).ok_or("в карте уже 255 материалов")?;
+            for p in &points {
+                if !crate::dents::on_ground(&self.map, *p) {
+                    return Err(format!("[{}, {}]: здесь нет земли — вода, лава, пустота или край карты", p[0], p[1]));
+                }
+                if map.dents.as_ref().is_some_and(|d| d.pools.len() >= crate::pools::MOST && d.pool_at(*p).is_none()) {
+                    return Err(format!("на этаже уже {} луж", crate::pools::MOST));
+                }
+                let mut d = map.dents.take().unwrap_or_else(|| Dents::for_cells(map.width, map.height, Default::default(), String::new()));
+                d.lay_on(&map);
+                let made = d.pour(*p, m as u8, own, part);
+                map.dents = Some(d);
+                made.ok_or_else(|| format!("[{}, {}]: не удержится — это не яма или её край где-то открыт", p[0], p[1]))?;
+            }
+        }
+        self.checkpoint();
+        self.map = map;
+        self.rev += 1;
+        Ok(json!({"mode": if drain { "drain" } else { "pour" }, "pools": pools_json(&self.map)}))
+    }
+
     fn tool_add_wall(&mut self, a: &Value) -> Res {
         let points = points_of(a);
         if points.len() < 2 {
@@ -1183,7 +1365,9 @@ impl App {
             }
             list.push((tool.to_owned(), op.get("arguments").or_else(|| op.get("args")).cloned().unwrap_or(json!({}))));
         }
+        self.end_dents();
         let start = self.level;
+        let brush = (self.dents_look, self.dents_soil.clone());
         self.batch = Some(Vec::new());
         let mut results = Vec::new();
         let mut failed = None;
@@ -1207,6 +1391,7 @@ impl App {
             }
             self.redo.clear();
             self.switch_level(start);
+            (self.dents_look, self.dents_soil) = brush;
             return Err(format!("{e} — пачка откатана, карта как была"));
         }
         Ok(json!({"done": results.len(), "results": results, "undo_steps": touched.len()}))

@@ -22,6 +22,8 @@ pub(super) struct Step {
 impl App {
     /// Запомнить карту перед правкой.
     pub fn checkpoint(&mut self) {
+        // Посреди мазка ямы пришла другая правка: мазок закончен — у него шаг отмены свой.
+        self.end_dents();
         // В пачке правок (`batch`) этаж запоминается один раз — до первой правки.
         if let Some(seen) = &mut self.batch {
             if seen.contains(&self.level) {
@@ -53,7 +55,13 @@ impl App {
         self.edges_dirty = true;
     }
 
+    /// Сколько шагов можно отменить.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
     pub fn undo(&mut self) {
+        self.end_dents();
         if let Some(step) = self.undo.pop() {
             let back = self.take_step(step);
             self.redo.push(back);
@@ -61,6 +69,7 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        self.end_dents();
         if let Some(step) = self.redo.pop() {
             let back = self.take_step(step);
             self.undo.push(back);
@@ -99,6 +108,8 @@ impl App {
         if k == self.level || k >= self.levels.len() {
             return;
         }
+        // Мазок остаётся на своём этаже.
+        self.end_dents();
         std::mem::swap(&mut self.map, &mut self.levels[self.level]);
         std::mem::swap(&mut self.map, &mut self.levels[k]);
         self.level = k;
@@ -109,6 +120,7 @@ impl App {
         self.wall_join = None;
         self.path_draft.clear();
         self.moving = None;
+        self.pour_at = None;
         self.edges_dirty = true;
         self.material = self.material.min(self.map.materials.len().saturating_sub(1));
         self.refresh_below();
@@ -179,6 +191,7 @@ impl App {
         if self.levels.len() < 2 {
             return;
         }
+        self.end_dents();
         let led = self.leads_scene();
         map::drop_floor(&mut self.levels, self.level);
         if led {

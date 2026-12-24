@@ -237,8 +237,8 @@ impl App {
         match kind {
             _ if as_floor => self.use_floor_texture(&key),
             Kind::Floor => self.use_floor_texture(&key),
-            Kind::Wall if self.tool == Tool::Relief && self.relief_strip.is_some() => {
-                if let Some(s) = self.relief_strip {
+            Kind::Wall if self.strip_wanted().is_some() => {
+                if let Some(s) = self.strip_wanted() {
                     self.set_relief_strip(s, key);
                 }
             }

@@ -2553,6 +2553,9 @@ pub struct Map {
     /// Высота земли; нет — карта ровная.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relief: Option<crate::relief::Relief>,
+    /// Мелкий рельеф: ямы, кочки, колеи и неровная земля; нет — земля ровная.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dents: Option<crate::dents::Dents>,
     /// Образец: картинка, по которой обводят карту своими кистями. Только в
     /// редакторе — в выгрузку и на снимки не идёт.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2735,6 +2738,7 @@ impl Map {
             shadows: Shadows { on: true, ..Shadows::default() },
             shade: None,
             relief: None,
+            dents: None,
             trace: None,
             sketch: String::new(),
             inspects: Vec::new(),
@@ -2821,6 +2825,12 @@ impl Map {
         if let Some(r) = &mut self.relief {
             r.quantize();
         }
+        if self.dents.as_ref().is_some_and(|d| d.is_empty()) {
+            self.dents = None;
+        }
+        if let Some(d) = &mut self.dents {
+            d.tidy();
+        }
         self.terrain.retain(|c| !c.mask.is_empty());
         self.room_floor.retain(|c| !c.mask.is_empty());
     }
@@ -2833,6 +2843,9 @@ impl Map {
         self.rooms.compact();
         if let Some(s) = &mut self.shade {
             s.compact();
+        }
+        if let Some(d) = &mut self.dents {
+            d.compact();
         }
     }
 
@@ -3001,6 +3014,13 @@ impl Map {
     /// Материал, что виден сверху в точке (номер): пол комнаты, иначе местность.
     pub fn material_under(&self, p: [f32; 2]) -> Option<usize> {
         let (i, j) = ((p[0] * mask::RES as f32).floor() as isize, (p[1] * mask::RES as f32).floor() as isize);
+        // Налитое в яму — поверх пола, если под ним есть земля.
+        if let Some(d) = &self.dents
+            && let Some(k) = d.pool_at(p)
+            && crate::dents::on_ground(self, p)
+        {
+            return Some(d.pools[k].material as usize);
+        }
         let room = if self.rooms.get(i, j) >= 128 { dominant(&self.room_floor, i, j) } else { 0 };
         let m = if room != 0 { room } else { dominant(&self.terrain, i, j) };
         (m != 0).then(|| m as usize - 1)
@@ -3051,6 +3071,23 @@ impl Map {
                 }
             }
         }
+        if let Some(d) = self.dents.as_ref().filter(|d| d.pools.iter().any(|p| p.material as usize == m)) {
+            let poured = d.pool_mask(m as u8, self.rooms.blank_like());
+            // Где поверх ямы уже вода, лава или пустота, налитого не видно.
+            let (side, (nx, ny)) = (mask::CHUNK, poured.chunks_wh());
+            for c in (0..nx * ny).filter(|&c| poured.chunk_gen(c) != Mask::EMPTY_GEN) {
+                let (x0, y0) = (c % nx * side, c / nx * side);
+                let (w, h) = (side.min(out.w - x0), side.min(out.h - y0));
+                let land = crate::dents::ground(self, [x0, y0], [w, h], 1).land;
+                for (k, l) in land.chunks_exact(4).enumerate() {
+                    let (x, y) = (x0 + k % w, y0 + k / w);
+                    let v = poured.get_u(x, y);
+                    if l[0] > 127 && v > out.get_u(x, y) {
+                        out.set(x, y, v);
+                    }
+                }
+            }
+        }
         out.compact();
         out
     }
@@ -3075,6 +3112,9 @@ impl Map {
         }
         if let Some(r) = &mut self.relief {
             *r = r.padded(w, h, left, top);
+        }
+        if let Some(d) = &mut self.dents {
+            *d = d.padded(w, h, left, top);
         }
         if let Some(t) = &mut self.trace {
             mv(&mut t.pos);
@@ -3122,6 +3162,10 @@ impl Map {
         self.height = h;
         self.origin[0] += left as i32;
         self.origin[1] += top as i32;
+        // Рваный край ямы — от её места на карте: сдвинулась — и берег чуть другой.
+        if (left, top) != (0, 0) {
+            self.settle_pools();
+        }
         for l in &mut self.levels {
             l.grow(left, top, right, bottom);
         }
@@ -3181,6 +3225,7 @@ impl Map {
         }
         m.shade = self.shade.as_ref().map(|s| s.cropped(w, h, x0, y0));
         m.relief = self.relief.as_ref().map(|r| r.cropped(w, h, x0, y0));
+        m.dents = self.dents.as_ref().map(|d| d.cropped(w, h, x0, y0)).filter(|d| !d.is_empty());
         if let Some(t) = &mut m.trace {
             mv(&mut t.pos);
         }
@@ -3238,7 +3283,17 @@ impl Map {
         m.width = w;
         m.height = h;
         m.origin = [self.origin[0] - x0 as i32, self.origin[1] - y0 as i32];
+        m.settle_pools();
         m
+    }
+
+    /// Берега налитого — заново по нынешней земле.
+    fn settle_pools(&mut self) {
+        if let Some(mut d) = self.dents.take_if(|d| !d.pools.is_empty()) {
+            d.lay_on(self);
+            d.refill(None);
+            self.dents = Some(d);
+        }
     }
 
     pub fn new_level(&self) -> Map {
@@ -3413,6 +3468,7 @@ impl Map {
         }
         out.extend(self.props.iter().map(|p| p.asset.clone()));
         out.extend(self.roofs.iter().map(|r| r.paint.clone()));
+        out.extend(self.dents.iter().flat_map(|d| std::iter::once(&d.soil).chain(d.styles.iter().map(|s| &s.soil))).filter(|s| !s.is_empty()).cloned());
         out
     }
 
@@ -3461,10 +3517,10 @@ impl Map {
         }
         let (w, h) = (map.width as usize * mask::RES, map.height as usize * mask::RES);
         let fits = |m: &Mask| m.w == w && m.h == h;
-        if map.width == 0 || map.height == 0 || !fits(&map.rooms) || map.shade.as_ref().is_some_and(|m| !fits(m)) || map.relief.as_ref().is_some_and(|r| r.w != map.rooms.w || r.h != map.rooms.h) || !map.terrain.iter().chain(&map.room_floor).all(|c| fits(&c.mask)) {
+        if map.width == 0 || map.height == 0 || !fits(&map.rooms) || map.shade.as_ref().is_some_and(|m| !fits(m)) || map.relief.as_ref().is_some_and(|r| r.w != map.rooms.w || r.h != map.rooms.h) || map.dents.as_ref().is_some_and(|d| !d.fits(map.width, map.height)) || !map.terrain.iter().chain(&map.room_floor).all(|c| fits(&c.mask)) {
             return Err("размер карты не сходится с размером слоёв".into());
         }
-        if map.terrain.iter().chain(&map.room_floor).any(|c| c.material as usize >= map.materials.len()) || map.paths.iter().any(|p| p.material >= map.materials.len()) {
+        if map.terrain.iter().chain(&map.room_floor).any(|c| c.material as usize >= map.materials.len()) || map.paths.iter().any(|p| p.material >= map.materials.len()) || map.dents.iter().flat_map(|d| &d.pools).any(|p| p.material as usize >= map.materials.len()) {
             return Err("в карте неизвестный материал пола".into());
         }
         for (k, l) in map.levels.iter().enumerate() {
@@ -3475,6 +3531,7 @@ impl Map {
             v["format"] = serde_json::json!(FORMAT);
             Self::from_json(&v.to_string()).map_err(|e| format!("этаж {}: {e}", k + 2))?;
         }
+        std::iter::once(&mut map.dents).chain(map.levels.iter_mut().map(|l| &mut l.dents)).flatten().for_each(|d| d.tidy());
         Ok(map)
     }
 

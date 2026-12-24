@@ -342,6 +342,12 @@ impl App {
         }
         self.map.paths = paths;
         self.prof.add("paths", t);
+
+        // Мелкий рельеф: ямы, кочки, колеи — на всей земле, вместе с дорогами. Он меняет то, что
+        // уже нарисовано, поэтому — сразу за полом и до всего, что на полу стоит.
+        let t = crate::plat::Instant::now();
+        self.draw_dents(painter, canvas, view);
+        self.prof.add("small relief", t);
         let t = crate::plat::Instant::now();
 
         // Затемнение ярусов и их тени — поверх пола и дорог.
@@ -718,6 +724,7 @@ impl App {
                 let color = if alt { Color32::from_rgb(255, 130, 110) } else { Color32::from_rgb(140, 220, 160) };
                 painter.circle_stroke(h, self.scatter.radius * s, Stroke::new(1.5, color));
             }
+            (Tool::Relief, Some(h)) if self.relief_small => self.dents_cursor(painter, h),
             (Tool::Dungeon | Tool::Floor | Tool::Erase | Tool::Shade | Tool::Relief, Some(h)) if !self.brush.shape.drags() => {
                 // Контур кисти: куда ляжет мазок.
                 let r = self.brush.radius * s;

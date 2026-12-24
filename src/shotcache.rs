@@ -111,18 +111,24 @@ pub fn assets_stamp<'a>(keys: impl Iterator<Item = &'a str>, sources: &crate::li
     h.finish()
 }
 
-/// Отпечатки плиток маски ([`Mask::chunk_tiles`]) — сеткой по всей карте.
+/// Плиток на сторону куска маски.
+const TILES: usize = mask::CHUNK / mask::PRINT_TILE;
+
+/// Отпечатки плиток маски ([`Mask::chunk_tiles`]): сетка по всей карте, по кускам. У пустых
+/// кусков отпечатки общие — огромная карта с парой ям памяти почти не просит.
 struct MaskPrint {
     tag: u64,
     nx: usize,
     ny: usize,
-    tiles: Vec<u64>,
+    tiles: Vec<std::sync::Arc<Vec<u64>>>,
     /// На сколько клеток вокруг куска картинки маска сказывается в нём: земля — на шаг
     /// кривой, комнаты — на тень стен по их краю.
     reach: f32,
     /// Слой земли или пола: где он пуст, его как бы и нет — новый слой в другом конце
     /// карты не трогает куски здесь.
     coat: bool,
+    /// Точек маски на клетку.
+    per: usize,
 }
 
 /// Отпечатки этажа: общее для всех кусков картинки и разложенное по месту.
@@ -155,6 +161,7 @@ impl Prints {
             *s = empty.clone();
         }
         let relief = bare.relief.take();
+        let dents = bare.dents.take();
         bare.walls.clear();
         bare.portals.clear();
         bare.props.clear();
@@ -172,35 +179,45 @@ impl Prints {
                 v.to_bits().hash(&mut g);
             }
         }
+        // Вид мелкого рельефа — общий, только если неровна вся земля; иначе он меняет лишь
+        // куски у ям.
+        let dents_look = dents.as_ref().map(|d| json_hash(&(d.look, &d.soil)));
+        if dents.as_ref().is_some_and(|d| d.look.wave > 0.0) {
+            dents_look.hash(&mut g);
+        }
         let global = g.finish();
 
         let sh = &map.shadows;
         let margin = (4.0 + 3.0 * sh.dist.abs() + 3.0 * sh.blur.abs()).min(32.0);
         let mut masks = Vec::new();
-        let mut add = |tag: u64, m: &Mask, coat: bool, reach: f32| {
+        let mut add = |tag: u64, m: &Mask, coat: bool, reach: f32, per: usize| {
             let (cx, cy) = m.chunks_wh();
-            const N: usize = mask::CHUNK / mask::PRINT_TILE;
-            let (nx, ny) = (cx * N, cy * N);
-            let mut tiles = vec![0u64; nx * ny];
-            for c in 0..cx * cy {
-                let part = memo.entry(m.chunk_gen(c)).or_insert_with(|| std::sync::Arc::new(m.chunk_tiles(c))).clone();
-                let (ox, oy) = ((c % cx) * N, (c / cx) * N);
-                for (t, v) in part.iter().enumerate() {
-                    tiles[(oy + t / N) * nx + ox + t % N] = *v;
-                }
-            }
-            masks.push(MaskPrint { tag, nx, ny, tiles, reach, coat });
+            let tiles = (0..cx * cy).map(|c| memo.entry(m.chunk_gen(c)).or_insert_with(|| std::sync::Arc::new(m.chunk_tiles(c))).clone()).collect();
+            masks.push(MaskPrint { tag, nx: cx * TILES, ny: cy * TILES, tiles, reach, coat, per });
         };
+        // Земля сказывается и на тени рельефа: залили бугор водой — пропала вся его тень.
+        let land = map.dents.as_ref().map_or(2.0, |d| (crate::dents_gl::reach(d) + 0.5).max(2.0));
         // Слой — по материалу, а не по номеру: удалённый слой снизу не сдвигает верхние.
         for c in &map.terrain {
-            add(1 << 32 | c.material as u64, &c.mask, true, 2.0);
+            add(1 << 32 | c.material as u64, &c.mask, true, land, mask::RES);
         }
         for c in &map.room_floor {
-            add(2 << 32 | c.material as u64, &c.mask, true, 2.0);
+            add(2 << 32 | c.material as u64, &c.mask, true, land, mask::RES);
         }
-        add(3 << 32, &map.rooms, false, margin + 2.0);
+        add(3 << 32, &map.rooms, false, margin + 2.0, mask::RES);
         if let Some(s) = &map.shade {
-            add(4 << 32, s, false, 2.0);
+            add(4 << 32, s, false, 2.0, mask::RES);
+        }
+        if let Some(d) = &map.dents {
+            let look = dents_look.unwrap_or_default();
+            // Свои виды мазков меняют только куски у ям.
+            let look = json_hash(&(look, &d.styles));
+            for (k, m) in d.masks() {
+                add(h64(&(5u8, k, look)), m, true, crate::dents_gl::reach(d).max(crate::dents_gl::AROUND) + 0.5, crate::dents::PER);
+            }
+            for p in &d.pools {
+                add(h64(&(6u8, p.material, p.level.to_bits(), p.own)), &p.shore, true, 1.5, crate::dents::PER);
+            }
         }
         let zero = Mask::empty_tile();
 
@@ -251,14 +268,14 @@ impl Prints {
         (self.global, salt).hash(&mut h);
         r.map(f32::to_bits).hash(&mut h);
         // Плитки масок под прямоугольником и вокруг, насколько маска сказывается.
-        let at = |v: f32| ((v * mask::RES as f32 / mask::PRINT_TILE as f32).floor().max(0.0)) as usize;
         for m in &self.masks {
+            let at = |v: f32| ((v * m.per as f32 / mask::PRINT_TILE as f32).floor().max(0.0)) as usize;
             if m.nx == 0 || m.ny == 0 {
                 continue;
             }
             let (x0, x1) = (at(r[0] - m.reach).min(m.nx - 1), at(r[2] + m.reach).min(m.nx - 1));
             let (y0, y1) = (at(r[1] - m.reach).min(m.ny - 1), at(r[3] + m.reach).min(m.ny - 1));
-            let near = (y0..=y1).flat_map(|cy| (x0..=x1).map(move |cx| m.tiles[cy * m.nx + cx]));
+            let near = (y0..=y1).flat_map(|cy| (x0..=x1).map(move |cx| m.tiles[cy / TILES * (m.nx / TILES) + cx / TILES][cy % TILES * TILES + cx % TILES]));
             if m.coat && near.clone().all(|c| c == self.zero) {
                 continue;
             }
@@ -471,6 +488,42 @@ fn prune_dir(dir: &Path, limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prints_near_a_pit_change_as_far_as_the_pit_is_seen() {
+        use crate::dents::{Brush, Dents, Dig, Look};
+        let mut map = Map::new(64, 64);
+        let mut d = Dents::for_cells(64, 64, Look::default(), String::new());
+        d.draw(Brush { dig: Dig::Pit, size: 6.0, depth: 10.0, add: true }, None, &[[20.0, 20.0], [40.0, 20.0]]);
+        map.dents = Some(d.clone());
+        let mut memo = HashMap::new();
+        let was = Prints::new(&map, &mut memo);
+        // Другой край широкой ямы копнули: у дна свой уровень «нетронутой земли», он виден за 3,5 клетки.
+        d.draw(Brush { dig: Dig::Pit, size: 1.0, depth: 2.0, add: false }, None, &[[30.0, 24.5]]);
+        map.dents = Some(d);
+        let now = Prints::new(&map, &mut memo);
+        let same = |r: grid::Rect| was.cell(r, 1) == now.cell(r, 1);
+        assert!(!same([29.0, 24.0, 31.0, 25.0]) && !same([29.0, 20.0, 31.0, 21.0]));
+        assert!(same([0.0, 50.0, 8.0, 58.0]) && same([28.0, 40.0, 32.0, 44.0]), "вдали картинка та же");
+        // Налили — меняется картинка у ямы; другой уровень и другая жидкость — тоже.
+        let mut d = map.dents.clone().unwrap();
+        let mut print = |d: &Dents, map: &mut Map| {
+            map.dents = Some(d.clone());
+            let p = Prints::new(map, &mut memo);
+            [p.cell([19.0, 19.0, 21.0, 21.0], 1), p.cell([0.0, 50.0, 8.0, 58.0], 1)]
+        };
+        let dry = print(&d, &mut map);
+        d.pour([20.0, 20.0], 1, false, 0.5).unwrap();
+        let half = print(&d, &mut map);
+        d.set_level(0, 0.9).unwrap();
+        let full = print(&d, &mut map);
+        d.pools.clear();
+        d.pour([20.0, 20.0], 2, false, 0.9).unwrap();
+        let lava = print(&d, &mut map);
+        assert!(dry[0] != half[0] && half[0] != full[0] && full[0] != lava[0] && dry[1] == half[1] && half[1] == full[1] && full[1] == lava[1]);
+        // Кусков у масок здесь под семь сотен, а отпечатков — сколько тронутых: пустой один на всех.
+        assert!(memo.len() < 100, "{}", memo.len());
+    }
 
     fn town() -> Map {
         let mut m = Map::new(200, 120);

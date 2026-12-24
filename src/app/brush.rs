@@ -155,6 +155,11 @@ impl App {
         self.relief_fill && self.relief_mode != ReliefMode::Smooth && self.material < self.map.materials.len()
     }
 
+    /// Какой полосе кромки ярусов ждут картинку с полки. У «Ям и кочек» полос нет.
+    pub(super) fn strip_wanted(&self) -> Option<library::Strip> {
+        self.relief_strip.filter(|_| self.tool == Tool::Relief && !self.relief_small)
+    }
+
     /// Полоса кромки с полки: в образец нового рельефа и в рельеф карты, если он есть.
     pub fn set_relief_strip(&mut self, s: library::Strip, key: String) {
         self.relief_strips[s as usize] = key.clone();
@@ -196,6 +201,10 @@ impl App {
 
     /// Начало мазка: одна правка в истории на весь мазок.
     pub fn begin_stroke(&mut self, w: [f32; 2]) {
+        if self.small_relief() {
+            self.begin_dents(w);
+            return;
+        }
         self.checkpoint();
         if self.tool == Tool::Relief {
             let base = self.map.relief.clone().unwrap_or_else(|| self.new_relief());
@@ -211,6 +220,10 @@ impl App {
     /// Ведение мазка: отпечатки через равные промежутки, чтобы след был сплошным
     /// при любой скорости мыши.
     pub fn stroke_to(&mut self, w: [f32; 2]) {
+        if self.dents_stroke.is_some() {
+            self.dents_to(w);
+            return;
+        }
         let Some(last) = self.stroke_last else { return };
         self.stroke_tip = w;
         let gap = (self.brush.radius * if self.brush.shape == Tip::Spray { 0.8 } else { 0.3 }).max(0.08);
@@ -228,6 +241,10 @@ impl App {
     }
 
     pub fn end_stroke(&mut self) {
+        if self.dents_stroke.is_some() {
+            self.end_dents();
+            return;
+        }
         if let Some(last) = self.stroke_last {
             // Последний отпечаток — под курсором, иначе мазок короче, чем вели.
             // Спрей не добиваем: лишнее пятно в конце заметно.
