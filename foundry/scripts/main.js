@@ -734,7 +734,10 @@ function rebuildSwitches() {
   if (switches && !switches.destroyed) switches.destroy({ children: true });
   switches = null;
   if (!canvas.ready || !canvas.scene) return;
-  const lights = canvas.scene.lights.filter((l) => l.flags?.[MODULE_ID]?.toggle);
+  // Только огни открытого этажа: чужие кнопки висели бы в пустоте и посреди чужих комнат.
+  const level = canvas.level?.id;
+  const here = (l) => !level || typeof l.includedInLevel !== "function" || l.includedInLevel(level);
+  const lights = canvas.scene.lights.filter((l) => l.flags?.[MODULE_ID]?.toggle && here(l));
   if (!lights.length) return;
   switches = new PIXI.Container();
   switches.sortableChildren = false;
