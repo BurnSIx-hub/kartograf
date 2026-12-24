@@ -1535,6 +1535,13 @@ impl Prop {
         !on_bottom && !self.in_ground() && !self.is_canopy() && !t.bush && !t.awning && !t.line && !t.bridge && (!t.floor || over_stairs || alive)
     }
 
+    /// Плоская вещь на полу — ковёр, лужа, люк, кабель: в Foundry свой тайл, но не везде
+    /// (`exporting::floor_bound`): под мостом и на неровной земле она остаётся рисунком пола.
+    pub fn flat_thing(&self) -> bool {
+        let t = name_traits(&self.asset);
+        t.flat && !t.floor && !t.stairs_shade && !t.living && self.layer() < ABOVE_WALLS && self.own_tile()
+    }
+
     /// Слой «над стенами» — колонны, столбики перил: в Foundry они в тайле стен
     /// этажа (поверх стен, над токенами), своего тайла у них нет.
     pub fn with_walls(&self) -> bool {
@@ -2261,6 +2268,22 @@ fn drift_down() -> f32 {
     90.0
 }
 
+fn ground_floor(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Номера этажей ([`Map::floor`]) без повторов: первый с таким номером остаётся при своём,
+/// прочим — следующие свободные. У старой карты все нули, и выходит порядок снизу: 0, 1, 2…
+pub fn number_floors(floors: &mut [Map]) {
+    let mut used = std::collections::BTreeSet::new();
+    for m in floors {
+        if !used.insert(m.floor) {
+            m.floor = used.last().map_or(0, |n| n + 1);
+            used.insert(m.floor);
+        }
+    }
+}
+
 fn at_start(o: &[i32; 2]) -> bool {
     *o == [0, 0]
 }
@@ -2324,6 +2347,11 @@ pub struct Map {
     /// обновляя сцену, он сдвигает поставленные там фишки вслед за картой.
     #[serde(default, skip_serializing_if = "at_start")]
     pub origin: [i32; 2],
+    /// Номер этажа — один на всю жизнь карты: порядок сменится (снизу добавят погреб), номер нет.
+    /// По нему модуль Foundry, обновляя сцену, оставляет фишки на их этаже. У карт до 0.2.64
+    /// номеров нет — их даёт [`number_floors`].
+    #[serde(default, skip_serializing_if = "ground_floor")]
+    pub floor: u32,
     pub width: u32,
     pub height: u32,
     pub materials: Vec<Material>,
@@ -2535,6 +2563,7 @@ impl Map {
             flows: Vec::new(),
             rails: Vec::new(),
             origin: [0, 0],
+            floor: 0,
             width,
             height,
             materials: builtin_materials(),
@@ -3350,6 +3379,15 @@ mod tests {
         assert_eq!((m.origin, m.levels[0].origin), ([2, 1], [2, 1]));
         m.grow(0, 5, 0, 0);
         assert_eq!((m.origin, m.new_level().origin), ([2, 6], [2, 6]));
+        // Номер этажа: у старых карт — порядок снизу, у нынешних — тот же, где бы этаж ни оказался.
+        let numbers = |floors: [u32; 4]| {
+            let mut all: Vec<Map> = floors.iter().map(|&n| Map { floor: n, ..Map::new(4, 4) }).collect();
+            number_floors(&mut all);
+            all.iter().map(|m| m.floor).collect::<Vec<_>>()
+        };
+        assert_eq!(numbers([0, 0, 0, 0]), [0, 1, 2, 3]);
+        assert_eq!(numbers([3, 0, 1, 2]), [3, 0, 1, 2]);
+        assert_eq!(numbers([2, 0, 2, 0]), [2, 0, 3, 4]);
         // Звук места и свет сцены — у сцены: новый этаж их наследует.
         m.ambience = "cave-2".into();
         m.scene_light = "dim".into();

@@ -25,7 +25,7 @@ pub(super) type WallLines = Vec<(map::WallStyle, Vec<(crate::grid::Rect, Vec<[f3
 /// Поставленная стена у стен комнат. `under` — её начало и конец, упёртые в стену комнаты
 /// (бортик лестницы, перегородка): такая уходит под стену, поверх она ложилась накладкой до
 /// наружной грани. `flip` — она продолжает стену комнаты, но кладкой в другую сторону.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
 pub(super) struct WallEnds {
     under: [bool; 2],
     flip: bool,
@@ -196,7 +196,7 @@ impl App {
     }
 
     /// Как поставленные стены ложатся к стенам комнат ([`WallEnds`]) — раз на правку тех и других.
-    fn wall_ends(&mut self) -> std::rc::Rc<Vec<WallEnds>> {
+    pub(super) fn wall_ends(&mut self) -> std::rc::Rc<Vec<WallEnds>> {
         use std::hash::{Hash, Hasher};
         let k = if self.under_level > 0 { self.under_level - 1 } else { self.level };
         let mut h = std::collections::hash_map::DefaultHasher::new();

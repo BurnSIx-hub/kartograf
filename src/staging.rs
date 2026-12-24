@@ -1287,7 +1287,7 @@ pub(in crate::procgen) fn audit(m: &Map, room_walls: &[([f64; 2], [f64; 2])]) ->
 fn view(m: &Map, room_walls: impl Iterator<Item = ([f64; 2], [f64; 2])>, there: &dyn Fn([f64; 2]) -> bool) -> check::Input {
     let pt = |q: [f32; 2]| [q[0] as f64, q[1] as f64];
     let edge = |q: [f64; 2]| q.map(|v| (v * 100.0).round() / 100.0);
-    let objs = m.props.iter().enumerate().filter(|(_, p)| !p.ground && there(pt(p.pos))).map(|(i, p)| drawn(i, p)).collect();
+    let objs = m.props.iter().enumerate().filter(|(_, p)| !p.in_ground() && there(pt(p.pos))).map(|(i, p)| drawn(i, p)).collect();
     check::Input {
         width: m.width as f64,
         height: m.height as f64,
@@ -1644,6 +1644,8 @@ pub(super) fn build<T: Theme>(m: &mut Map, p: &Plan, lay: &Layout, kit: &Kit, to
         let name = p.rooms.get(i).map(|s| s.name.trim()).filter(|s| !s.is_empty()).unwrap_or(name_of::<T>(idea.scenes[i]));
         let text = if name.is_empty() { format!("{}", number(i)) } else { format!("{}. {name}", number(i)) };
         let note = match (idea.danger[i], loot[i]) {
+            // Комнаты без обстановки пусты: ни врагов, ни добычи в них нет.
+            _ if !p.options.fill => String::new(),
             (0, 0) => String::new(),
             (d, 0) => format!("опасность {d}"),
             (0, l) => format!("добыча {l}"),

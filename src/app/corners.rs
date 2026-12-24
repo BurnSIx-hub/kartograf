@@ -369,7 +369,8 @@ impl App {
     /// Углы стены с текстурой `key` — раз на текстуру, пока не сменились паки.
     pub(super) fn wall_corners(&mut self, key: &str) -> Option<std::rc::Rc<Corners>> {
         let stamp = self.library_stamp();
-        if self.corner_cache.0 != stamp {
+        // Пока паки подключаются один за другим, искать углы заново после каждого — рывки.
+        if self.corner_cache.0 != stamp && !self.library.loading() {
             self.corner_cache = (stamp, Default::default());
         }
         if let Some(found) = self.corner_cache.1.get(key) {

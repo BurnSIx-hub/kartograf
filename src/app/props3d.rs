@@ -37,7 +37,8 @@ pub(super) fn lift(p: &Prop, map: &Map) -> Option<Lift> {
     if p.is_canopy() {
         return Some(Lift::Crown);
     }
-    if p.in_ground() {
+    // Плоское — в картинке пола: ложится на склон и помост, лужа остаётся полупрозрачной.
+    if p.in_ground() || p.flat_thing() {
         return None;
     }
     if map::awning_by_name(&p.asset) || map::line_by_name(&p.asset) {
@@ -722,11 +723,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn furniture_and_a_rug_are_lifted_out_of_the_floor_and_a_painted_shadow_stays_in_it() {
+    fn furniture_is_lifted_out_of_the_floor_and_a_rug_stays_in_it() {
         let map = Map::new(10, 10);
         let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         assert_eq!(lift(&prop("pack:fa|textures/objects/Barrel_Wood_Dark_A_1x1.webp"), &map), Some(Lift::Floor));
-        assert_eq!(lift(&prop("pack:fa|textures/objects/Rug_Rectangle_C1_Colorable_3x2.webp"), &map), Some(Lift::Floor));
+        assert_eq!(lift(&prop("pack:fa|textures/objects/Rug_Rectangle_C1_Colorable_3x2.webp"), &map), None);
         assert_eq!(lift(&prop("pack:fa|textures/objects/Shadow_Colorable_Circle_Full.webp"), &map), None);
         let mut tree = prop("pack:fa|textures/objects/Tree_Oak_A_6x6.webp");
         tree.canopy = Some(true);

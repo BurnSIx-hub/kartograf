@@ -143,7 +143,8 @@ const SIZED: [&str; 32] = [
 /// мелким встроенным картинкам. Деревья, верёвки, паутина и ковры растут как просят.
 fn natural(p: &Pick, scale: f32) -> f32 {
     let name = library::label(&p.key);
-    let sized = scale == FURNITURE || SIZED.iter().any(|w| name.contains(w));
+    // Решётка «Torment» — не орудие пытки, а крышка ямы: во всю яму.
+    let sized = scale == FURNITURE || (SIZED.iter().any(|w| name.contains(w)) && !name.contains("Floor_Grate"));
     if p.own && sized { scale.min(1.1) } else { scale }
 }
 
@@ -1263,6 +1264,8 @@ fn clear(m: &mut Map) {
     m.rails.clear();
     m.shade = None;
     m.relief = None;
+    // Свет — по месту: дневной от прежних руин остался бы и в подземелье.
+    m.scene_light.clear();
     m.shadows = Shadows { on: true, angle: 45.0, dist: 0.7, blur: 0.3, opacity: 0.6, fade: 0.7, ..Shadows::default() };
 }
 
@@ -2948,6 +2951,16 @@ fn mood(m: &mut Map, p: &Plan) {
     }
 }
 
+/// Есть ли на карте `size` место постройке по плану: без него сборка стёрла бы карту и оставила
+/// голую землю. Спрашивать до неё.
+pub fn has_room(p: &Plan, size: [u32; 2]) -> Result<(), String> {
+    match p.kind {
+        Kind::Ruins => ruins::fits(p, size),
+        Kind::Jarl => jarl::fits(size),
+        _ => Ok(()),
+    }
+}
+
 /// Вся карта заново по плану. Ошибка — план не проходит проверку или не для этой
 /// карты; что не удалось из задуманного — в предупреждениях отчёта.
 /// `material` — пол подземелья из окна генератора; план со своим полом его перекрывает.
@@ -3110,6 +3123,8 @@ mod tests {
         assert_eq!(natural(&pick("objects/Barrel_Wood_Red_A_1x1.webp", true), 1.35), 1.1);
         assert_eq!(natural(&pick("objects/Barrel_Wood_Red_A_1x1.webp", true), 0.8), 0.8);
         assert_eq!(natural(&pick("objects/Plant_Multicolor3_A_1x1.webp", true), FURNITURE), 1.1);
+        assert_eq!(natural(&pick("objects/Torment_Rack_Wood_A_2x3.webp", true), 1.25), 1.1);
+        assert_eq!(natural(&pick("objects/Torment_Floor_Grate_Circle_A_6x6.webp", true), 1.25), 1.25, "решётка — во всю яму");
         // Растягиваются деревья и натянутое между домами, растут и встроенные картинки.
         for (key, own) in [("objects/Pine_Green_A_3x3.webp", true), ("objects/Clothes_Line_B_1x2.webp", true), ("builtin:barrel", false), (r"D:\Assets\Tables and Trees\Pine_A_3x3.png", true)] {
             assert_eq!(natural(&pick(key, own), 1.5), 1.5, "{key}");

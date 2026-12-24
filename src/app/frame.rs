@@ -323,7 +323,9 @@ impl App {
                         }
                         None => self.start_export(dir, name, dlg.px, false),
                     }
-                    if let (Some(e), Some(stem)) = (&mut self.export, stem) {
+                    // Первый кусок мира Boundless зовётся, как прочие, по своим клеткам: с именем файла
+                    // его крыши легли бы поверх крыш обычной выгрузки в той же папке.
+                    if let (Some(e), Some(stem), false) = (&mut self.export, stem, dlg.boundless) {
                         e.stem = stem;
                     }
                 }

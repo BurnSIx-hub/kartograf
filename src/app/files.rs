@@ -6,7 +6,9 @@ impl App {
     pub(crate) fn reset_doc(&mut self, mut map: Map, path: Option<PathBuf>) {
         self.scene_name = None;
         let rest = std::mem::take(&mut map.levels);
-        self.levels = std::iter::once(map.clone()).chain(rest).collect();
+        self.levels = std::iter::once(map).chain(rest).collect();
+        map::number_floors(&mut self.levels);
+        let map = self.levels[0].clone();
         self.level = 0;
         self.below.clear();
         self.under.clear();
@@ -124,12 +126,22 @@ impl App {
     }
 
     /// Перечитать свою папку ассетов. Картинку могли перерисовать под тем же именем:
-    /// прежние точки, размеры и покрытия крыш из этой папки забыть.
+    /// всё, что запомнено о прежних, — забыть.
     pub(super) fn reread_folder(&mut self, dir: &std::path::Path) {
         self.library.set_folder(dir);
         self.textures.forget_dir(dir);
+        library::forget_opacity();
         self.early_sizes.1.clear();
         self.cover_cache.clear();
+        self.corner_cache.1.clear();
+        self.window_bands.clear();
+        self.visible_boxes.clear();
+        self.water_tones.clear();
+        // Крыши нарисованы прежними покрытиями — и те, что ещё рисуются.
+        self.outline_cache.clear();
+        self.outline_last.clear();
+        self.roof_jobs.clear();
+        self.check.forget();
     }
 
     pub fn set_textures_dir(&mut self, dir: PathBuf) {

@@ -135,12 +135,24 @@ impl SelfTest {
         self.frames.push_back((Modifiers::NONE, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]));
     }
 
+    /// Окно 3D; пропало посреди сценария — это провал, а не конец сценария.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn window3d(&mut self, app: &App) -> Option<crate::app::Probe3d> {
+        let p = app.view3d_probe();
+        if p.is_none() {
+            let step = self.step.saturating_sub(1);
+            self.check("окно 3D открыто", false, &format!("шаг {step}: окна нет"));
+        }
+        p
+    }
+
     /// Клавиша в окне 3D зажата: ждать, пока фишка не придёт (`there` — место и высота ступней), но
     /// не дольше `deadline`. За кадр она проходит не больше, чем за 0,05 с, и на занятом компьютере
     /// по часам не успела бы. `true` — ещё идёт, шаг сценария повторится.
     #[cfg(not(target_arch = "wasm32"))]
     fn walking(&mut self, app: &App, now: f64, there: impl Fn([f32; 2], f32) -> bool) -> bool {
-        let arrived = app.view3d_probe().is_none_or(|p| p.token.is_some_and(|t| there(t, p.feet)));
+        let Some(p) = self.window3d(app) else { return false };
+        let arrived = p.token.is_some_and(|t| there(t, p.feet));
         if arrived || now >= self.deadline {
             return false;
         }
@@ -1575,14 +1587,14 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             151 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("протяжка в окне 3D повернула камеру", p.yaw < self.scale - 0.5, &format!("{} → {}", self.scale, p.yaw));
                 let c = p.rect.center();
                 self.drag(c + vec2(120.0, 0.0), c, PointerButton::Primary);
             }
             #[cfg(not(target_arch = "wasm32"))]
             152 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("обратная протяжка вернула камеру", (p.yaw - self.scale).abs() < 0.05, &format!("{} → {}", self.scale, p.yaw));
                 let c = p.rect.center();
                 self.click(c);
@@ -1590,7 +1602,7 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             153 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let at = p.token.unwrap_or([-1.0, -1.0]);
                 self.check("двойной щелчок поставил фишку посреди комнаты", (at[0] - 6.0).abs() < 0.3 && (at[1] - 5.0).abs() < 0.3, &format!("{:?}", p.token));
                 self.hold(Key::W, true);
@@ -1610,14 +1622,14 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             155 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let at = p.token.unwrap_or_default();
                 self.check("W довела фишку до закрытой двери, не сквозь неё", at[1] > 2.2 && at[1] < 3.0 && (at[0] - 6.0).abs() < 0.2, &format!("{at:?}"));
                 self.key(Key::E, Modifiers::NONE);
             }
             #[cfg(not(target_arch = "wasm32"))]
             156 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("E открыла дверь у фишки", p.open == 1, &format!("открыто {}", p.open));
                 self.hold(Key::W, true);
                 self.deadline = now + 10.0;
@@ -1634,7 +1646,7 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             158 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let at = p.token.unwrap_or_default();
                 self.check("фишка вышла в открытую дверь", at[1] < 1.8, &format!("{at:?}"));
                 self.snap(ctx, "тестовая зона 3D");
@@ -1696,7 +1708,7 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             163 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let rise = 0.4 * crate::ground3d::RISE;
                 self.check("двойной щелчок поставил фишку на помост", p.storey == 0 && (p.feet - rise).abs() < 1e-3 && p.token.is_some_and(|t| t[0] > 6.0), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.hold(Key::A, true);
@@ -1713,7 +1725,7 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             165 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 // Фишки нет — не «на полу»: иначе [0, 0] и ступни 0 сошли бы за спуск.
                 self.check("A свела фишку с помоста по ступеням на пол", p.feet.abs() < 1e-3 && p.token.is_some_and(|t| t[0] < 4.8), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.hold(Key::D, true);
@@ -1731,7 +1743,7 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             167 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let rise = 0.4 * crate::ground3d::RISE;
                 self.check("D подняла фишку по ступеням обратно на помост", (p.feet - rise).abs() < 1e-3 && p.token.is_some_and(|t| t[0] > 6.0), &format!("{:?}, ступни {}", p.token, p.feet));
                 self.snap(ctx, "помост и лестница в 3D");
@@ -1775,21 +1787,21 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             170 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("Tab включил правку в окне 3D", p.edit, "");
                 let spot = p.spots.first().map_or(p.rect.center(), |s| s.2);
                 self.click(spot);
             }
             #[cfg(not(target_arch = "wasm32"))]
             171 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("щелчок в 3D выбрал ящик и на карте", app.sel == Some(Sel::Prop(0)) && app.level == 0, &format!("{:?}", app.sel));
                 let spot = p.spots.first().map_or(p.rect.center(), |s| s.2);
                 self.drag(spot, spot + vec2(140.0, 0.0), PointerButton::Primary);
             }
             #[cfg(not(target_arch = "wasm32"))]
             172 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let pos = app.map.props.first().map_or([0.0; 2], |q| q.pos);
                 let moved = p.spots.first().is_some_and(|s| s.2.x > p.rect.center().x + 60.0);
                 self.check("протяжка в 3D перенесла ящик на карте вправо, в 3D он там же, снимок не нужен", pos[0] > 6.9 && (pos[1] - 5.0).abs() < 0.3 && moved && !p.stale, &format!("{pos:?}, на экране {:?}, снять заново: {}", p.spots, p.stale));
@@ -1803,13 +1815,13 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             174 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("Delete в правке убрал ящик — с карты и из 3D", app.map.props.is_empty() && p.props == 0, &format!("на карте {}, в 3D {}", app.map.props.len(), p.props));
                 self.key(Key::Z, Modifiers::COMMAND);
             }
             #[cfg(not(target_arch = "wasm32"))]
             175 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 self.check("Ctrl+Z вернул ящик повёрнутым, в 3D — тоже", app.map.props.len() == 1 && p.props == 1 && app.map.props[0].rot == 15.0, &format!("на карте {}, в 3D {}", app.map.props.len(), p.props));
                 // С полки «Объекта» — щелчок по полу левее середины ставит второй ящик.
                 app.set_tool(Tool::Object);
@@ -1819,7 +1831,7 @@ impl SelfTest {
             }
             #[cfg(not(target_arch = "wasm32"))]
             176 => {
-                let Some(p) = app.view3d_probe() else { return false };
+                let Some(p) = self.window3d(app) else { return true };
                 let second = app.map.props.get(1).map(|q| q.pos);
                 self.check("щелчок по полу в правке поставил предмет с полки, в 3D он моделью", app.map.props.len() == 2 && p.props == 2 && p.modelled == 2 && second.is_some_and(|q| q[0] < 5.5), &format!("{second:?}, в 3D {} / моделями {}", p.props, p.modelled));
                 self.snap(ctx, "правка в 3D");
@@ -1904,7 +1916,7 @@ impl SelfTest {
                 self.check("то же зерно — те же руины", app.map.props == first.0 && app.map.walls == first.1, "карта другая");
                 // Просьба с ошибкой открытую карту не стирает.
                 #[cfg(not(target_arch = "wasm32"))]
-                for (key, wrong) in [("place", serde_json::json!("forest")), ("building", serde_json::json!("mill")), ("width", serde_json::json!(5000))] {
+                for (key, wrong) in [("place", serde_json::json!("forest")), ("building", serde_json::json!("mill")), ("width", serde_json::json!(5000)), ("width", serde_json::json!(4)), ("kind", serde_json::json!("jarl"))] {
                     let mut ask = serde_json::json!({"kind": "ruins", "width": 20, "height": 20});
                     ask[key] = wrong;
                     let refused = app.tool_generate(&ask).is_err();
@@ -1923,11 +1935,20 @@ impl SelfTest {
                 self.resume_at = now + 0.3;
             }
             189 => self.snap(ctx, "часть земли"),
-            _ => return false,
+            _ => {
+                // Дыра в номерах шагов или лишний выход оборвали бы сценарий молча.
+                if cfg!(not(target_arch = "wasm32")) {
+                    self.check("сценарий дошёл до последнего шага", step == LAST + 1, &format!("кончился на шаге {step}, а последний — {LAST}"));
+                }
+                return false;
+            }
         }
         true
     }
 }
+
+/// Последний шаг сценария: новый шаг — новое число.
+const LAST: usize = 189;
 
 /// Ящик 1×0,6×0,7 клетки: вид сверху и модель рядом, как их кладёт перенос набора CC0.
 /// Картинка и размер в клетках.

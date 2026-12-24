@@ -23,6 +23,18 @@ pub struct CheckState {
     shapes: Shapes,
 }
 
+impl CheckState {
+    /// Картинки перечитаны: их контуры и список, по ним посчитанный, — заново.
+    pub(super) fn forget(&mut self) {
+        self.shapes = Shapes::default();
+        self.done = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.job = None;
+        }
+    }
+}
+
 /// Число в том виде, в каком его видел check.py: `json!` переводит f32 в f64 как есть
 /// (16,55 → 16,549999237…), и пороги проверки стоят на этих значениях.
 fn f(v: f32) -> f64 {
@@ -91,7 +103,7 @@ impl App {
             .props
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.ground)
+            .filter(|(_, p)| !p.in_ground())
             .map(|(i, p)| check::Obj {
                 index: i,
                 name: library::label(&p.asset),
@@ -107,7 +119,7 @@ impl App {
                 game: norm(&p.asset).starts_with(&shelf) || norm(&p.asset).starts_with(&floors),
             })
             .collect();
-        let keys = m.props.iter().filter(|p| !p.ground).map(|p| (p.asset.clone(), [p.size[0] * p.scale, p.size[1] * p.scale])).collect();
+        let keys = m.props.iter().filter(|p| !p.in_ground()).map(|p| (p.asset.clone(), [p.size[0] * p.scale, p.size[1] * p.scale])).collect();
         let inp = check::Input {
             width: m.width as f64,
             height: m.height as f64,

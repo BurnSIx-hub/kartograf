@@ -17,8 +17,10 @@ impl App {
         // Пни под кронами из библиотеки — только если крон в выгрузке есть.
         let crowns = self.settings.export_canopies && (0..self.levels.len()).any(|k| if k == self.level { &self.map } else { &self.levels[k] }.props.iter().any(|p| p.is_canopy()));
         let stumps = if self.settings.gen_library && crowns { self.library.sorted(true, false).keys("stump") } else { Vec::new() };
+        let floor_props = (0..self.levels.len()).map(|k| floor_bound(if k == self.level { &self.map } else { &self.levels[k] }, false, self.settings.export_3d)).collect();
         let prepare = began.elapsed().as_secs_f32();
         self.export = Some(Export {
+            floor_props,
             dir,
             stem: export::ascii_name(&name),
             name,
@@ -82,7 +84,15 @@ impl App {
         let mut edges = Vec::new();
         for k in 0..self.levels.len() {
             let src = if k == self.level { &self.map } else { &self.levels[k] };
-            maps.push(src.crop(x0, y0, w, h));
+            // Мост у края района решает и за лужу под ним: смотрим на всю карту, метим в вырезанном.
+            let bound = floor_bound(src, false, self.settings.export_3d);
+            maps.push(if bound.is_empty() {
+                src.crop(x0, y0, w, h)
+            } else {
+                let mut marked = src.clone();
+                bound.iter().for_each(|&i| marked.props[i].ground = true);
+                marked.crop(x0, y0, w, h)
+            });
             edges.push(export::clip_segments(&src.room_edges(), [x0 as f32, y0 as f32, x1 as f32, y1 as f32], [-(x0 as f32), -(y0 as f32)]));
         }
         self.start_export(dir, format!("{name} {x0},{y0}–{x1},{y1}"), px, quit);
@@ -126,6 +136,7 @@ impl App {
         self.picture = None;
         let sel = self.sel.take();
         self.export = Some(Export {
+            floor_props: Vec::new(),
             dir: PathBuf::new(),
             name: String::new(),
             stem: String::new(),
@@ -268,6 +279,17 @@ impl App {
         // Проёмы в стенах над маршами режет этаж ниже — в отпечатке карты этого этажа их нет.
         for gap in self.flight_exits().iter() {
             (gap.a.map(f32::to_bits), gap.b.map(f32::to_bits)).hash(&mut h);
+        }
+        // Кладку стены разворачивает и подсовывает под соседнюю то, что у её конца: у дальних
+        // кусков той же стены в отпечатке этого нет.
+        for ends in self.wall_ends().iter() {
+            ends.hash(&mut h);
+        }
+        // Что из плоского осталось рисунком пола: решает мост или помост рядом, а не сама вещь.
+        if let Some(bound) = e.floor_props.get(self.level) {
+            for p in self.map.props.iter().enumerate().filter(|(i, _)| bound.contains(i)).map(|(_, p)| p) {
+                (&p.asset, p.pos.map(f32::to_bits)).hash(&mut h);
+            }
         }
         // Стёкла подоконников и пни берутся из библиотеки: другая библиотека — другие.
         self.library.assets.len().hash(&mut h);
@@ -726,7 +748,7 @@ impl App {
             }
             laps.lap("roofs");
             // Кроны — один файл на вид дерева, выше токенов, как крыши.
-            for prop in map.props.iter().filter(|p| e.canopies && !p.in_ground() && (p.is_canopy() || map::bush_by_name(&p.asset) || map::awning_by_name(&p.asset) || map::line_by_name(&p.asset))) {
+            for (i, prop) in map.props.iter().enumerate().filter(|(_, p)| e.canopies && !p.in_ground() && (p.is_canopy() || map::bush_by_name(&p.asset) || map::awning_by_name(&p.asset) || map::line_by_name(&p.asset))) {
                 // Подкрашенная крона — свой файл: та же картинка в другом цвете. В мире Boundless
                 // отражённая — тоже свой файл: отражать тайлы он не умеет.
                 let mirror = chunk && prop.flip;
@@ -776,6 +798,7 @@ impl App {
                     tile.wind = 0.35;
                     tile.ground = true;
                     tile.fade = false;
+                    tile.order = Some((prop.layer(), i));
                 }
                 // Дерево с моделью: в 2D крона над токенами, в 3D модель стоит на земле.
                 #[cfg(not(target_arch = "wasm32"))]
@@ -784,7 +807,7 @@ impl App {
                 {
                     set_model(&mut tile, &prop.asset, size, found, &e.dir, &mut model_srcs, &mut files)?;
                     tile.model_base = Some(ground3d.as_ref().map_or(0.0, |g| g.at(prop.pos)));
-                    tile.prop = map.props.iter().position(|q| std::ptr::eq(q, prop));
+                    tile.prop = Some(i);
                     modelled.0 += 1;
                     if self.on_wow_shelf(&prop.asset) {
                         modelled.1 += 1;
@@ -798,8 +821,8 @@ impl App {
             // по слою: кто выше, тот позже.
             // Крышное над крышей уже в её картинке — и над прямоугольной, и по контуру.
             let baked = |p: &Prop| (map::ON_ROOF..map::ABOVE_ROOFS).contains(&p.layer()) && (map.roofs.iter().any(|r| r.contains(p.pos)) || map.outline_roofs.iter().any(|r| r.contains(p.pos)));
-            let mut items: Vec<&Prop> = map.props.iter().filter(|p| e.canopies && p.own_tile() && !baked(p) && !p.with_walls()).collect();
-            items.sort_by_key(|p| p.layer());
+            let mut items: Vec<(usize, &Prop)> = map.props.iter().enumerate().filter(|&(i, p)| e.canopies && e.own_tile(k, i, p) && !baked(p) && !p.with_walls()).collect();
+            items.sort_by_key(|(_, p)| p.layer());
             // Что на чём стоит (подсвечник на столе) — по моделям: высота тайла в 3D Canvas.
             #[cfg(not(target_arch = "wasm32"))]
             let rests = if models3d.is_empty() {
@@ -807,13 +830,13 @@ impl App {
             } else {
                 let rest: Vec<super::props3d::Rest> = items
                     .iter()
-                    .map(|p| super::props3d::Rest::new(p, models3d.get(&p.asset).map(|(m, _)| m.clone())))
+                    .map(|(_, p)| super::props3d::Rest::new(p, models3d.get(&p.asset).map(|(m, _)| m.clone())))
                     .collect();
                 super::props3d::rests(&rest)
             };
             // Лестницы над маршем этажа ниже: в 3D на их месте сам марш.
             let over_flight = if ground3d.is_some() && k > 0 { crate::ground3d::over_flight(map, self.export_level(e, k - 1), &has_model) } else { Default::default() };
-            for (idx, prop) in items.into_iter().enumerate() {
+            for (idx, (i, prop)) in items.into_iter().enumerate() {
                 let size = [prop.size[0] * prop.scale, prop.size[1] * prop.scale];
                 // Картинка — одна на ассет и без тени (тень рисует «Wild Canvas» по пометке
                 // плитки); предмет в воде — только сухой верх, своя картинка на ватерлинию.
@@ -837,7 +860,8 @@ impl App {
                 };
                 let src = save(&prop.asset, &mut files)?;
                 let mut tile = export::canopy_tile(src.clone(), prop.pos, size, prop.rot, e.px);
-                tile.prop = map.props.iter().position(|q| std::ptr::eq(q, prop));
+                tile.prop = Some(i);
+                tile.order = Some((prop.layer(), i));
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     // Клетка — 5 футов.
@@ -896,6 +920,8 @@ impl App {
                 }
                 tiles.push(tile);
             }
+            // Куст — среди вещей на полу, а не под ними всеми: лужа со слоем пола — под ним.
+            tiles.sort_by_key(|t| t.order);
             laps.lap("tiles");
             // Стены этажа — слоем во всю сцену, в `foreground` уровня: ядро держит его на
             // верхе этажа, над мебелью и токенами и под крышами. В нём же тень стен,
@@ -966,6 +992,7 @@ impl App {
             .collect();
         let layers: Vec<export::LevelLayers> = (0..n).map(|k| export::LevelLayers { foreground: foregrounds.remove(&k), solid: open[k].as_ref().map(export::Solid::of) }).collect();
         let mut scene = export::foundry_layered(self.export_level(e, self.level), &e.name, &levels, &layers, e.px, &leaves);
+        export::mark_floors(&mut scene, (0..n).map(|k| self.export_level(e, k)));
         let scene_px = [scene["width"].as_u64().unwrap_or(0) as u32, scene["height"].as_u64().unwrap_or(0) as u32];
         // Крыша низкой части дома, видная со второго этажа; у мира Boundless — когда собран весь пол.
         if !chunk {
@@ -1090,7 +1117,7 @@ impl App {
                     (None, _) => e.done[k].clone(),
                 };
                 // Крыш в Universal VTT нет — нет и крышного.
-                let mut items: Vec<&Prop> = map.props.iter().filter(|p| e.canopies && p.own_tile() && !p.with_walls() && !(map::ON_ROOF..map::ABOVE_ROOFS).contains(&p.layer())).collect();
+                let mut items: Vec<&Prop> = map.props.iter().enumerate().filter(|&(i, p)| e.canopies && e.own_tile(k, i, p) && !p.with_walls() && !(map::ON_ROOF..map::ABOVE_ROOFS).contains(&p.layer())).map(|(_, p)| p).collect();
                 items.sort_by_key(|p| p.layer());
                 let p = e.px as f32;
                 // Тень предмета в фоне больше не лежит — впечатывается вместе с ним.
@@ -1491,11 +1518,64 @@ impl<T: Send + 'static> Pending<T> {
     }
 }
 
+/// Плоские вещи этажа ([`Prop::flat_thing`]), которые остаются рисунком пола, — номера предметов.
+/// Тайл поверх картинки пола накрыл бы то, что в ней нарисовано выше вещи: мост над кувшинкой,
+/// часть земли над лужей. А в 3D лист лежит ровно, на одной высоте: на склоне и на краю помоста он
+/// ушёл бы в землю или повис. `view3d` — снимок окна 3D: там плоское в полу всё, с прозрачностью.
+/// Лежащее под оставшейся вещью остаётся тоже: иначе его тайл накрыл бы её.
+pub(super) fn floor_bound(map: &Map, view3d: bool, three_d: bool) -> std::collections::HashSet<usize> {
+    let mut flats: Vec<usize> = (0..map.props.len()).filter(|&i| map.props[i].flat_thing()).collect();
+    if flats.is_empty() || view3d {
+        return flats.into_iter().collect();
+    }
+    let ground = three_d.then(|| crate::ground3d::ground(map, None, &|_| None, &|_| true).0).filter(|g| g.relief.is_some() || !g.blocks.is_empty());
+    let order = |i: usize| (map.props[i].layer(), i);
+    let mut drawn: Vec<usize> = (0..map.props.len()).filter(|&i| map.props[i].in_ground() || map::name_traits(&map.props[i].asset).bridge).collect();
+    flats.sort_by_key(|&i| std::cmp::Reverse(order(i)));
+    let mut out = std::collections::HashSet::new();
+    for i in flats {
+        let p = &map.props[i];
+        let quad = p.corners();
+        if drawn.iter().any(|&o| order(o) > order(i) && quads_overlap(&quad, &map.props[o].corners())) || ground.as_ref().is_some_and(|g| !lies_flat(g, &quad)) {
+            out.insert(i);
+            drawn.push(i);
+        }
+    }
+    out
+}
+
+/// Земля под всей вещью ровная и на нулевой высоте: точки сеткой через полклетки.
+fn lies_flat(g: &crate::scene3d::Ground, quad: &[[f32; 2]; 4]) -> bool {
+    let [a, b, _, d] = *quad;
+    let steps = |to: [f32; 2]| (((to[0] - a[0]).hypot(to[1] - a[1]) * 2.0).ceil() as usize).clamp(2, 24);
+    let (nu, nv) = (steps(b), steps(d));
+    (0..=nu).all(|u| {
+        (0..=nv).all(|v| {
+            let (u, v) = (u as f32 / nu as f32, v as f32 / nv as f32);
+            g.at([a[0] + (b[0] - a[0]) * u + (d[0] - a[0]) * v, a[1] + (b[1] - a[1]) * u + (d[1] - a[1]) * v]).abs() < 1e-3
+        })
+    })
+}
+
+/// Рамки двух картинок заходят друг на друга (касание краем — нет).
+fn quads_overlap(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> bool {
+    const TOUCH: f32 = 0.02;
+    [a, b].iter().all(|q| {
+        [(0, 1), (1, 2)].iter().all(|&(i, j)| {
+            let (dx, dy) = (q[j][0] - q[i][0], q[j][1] - q[i][1]);
+            let len = dx.hypot(dy).max(1e-6);
+            let span = |r: &[[f32; 2]; 4]| r.iter().map(|p| (p[0] * dx + p[1] * dy) / len).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            let ((a0, a1), (b0, b1)) = (span(a), span(b));
+            a0 + TOUCH < b1 && b0 + TOUCH < a1
+        })
+    })
+}
+
 /// Проходы с маршей этажа ниже (`below`) на этаж выше: в его стенах края дыры над верхним концом
 /// каждой лестницы — проём во всю её ширину ([`crate::ground3d::flight_exit`]). Иначе фишка,
 /// поднявшись по маршу (в 3D) или областью «Сменить уровень» (в 2D), стоит в запертой дыре.
 pub(super) fn open_flight_exits(below: &Map, up: &crate::scene3d::Cover, lay: &mut export::Layout) {
-    let walls: Vec<map::Segment> = lay.walls.iter().flat_map(|l| l.windows(2).map(|w| (w[0], w[1]))).collect();
+    let walls: Vec<map::Segment> = lay.walls.iter().chain(&lay.bars).flat_map(|l| l.windows(2).map(|w| (w[0], w[1]))).collect();
     let gaps: Vec<map::Segment> = map::passages(&below.props, &|p| crate::ground3d::flight_by_name(&p.asset)).iter().filter_map(|(p, parts)| crate::ground3d::flight_exit(p, parts.len() > 1, up, &walls)).collect();
     export::open_walls(lay, &gaps);
 }
@@ -2167,6 +2247,7 @@ impl App {
         let whole: Vec<bool> = floors.iter().map(|f| f.0.covers()).collect();
         let layers: Vec<export::LevelLayers> = floors.into_iter().map(|(solid, open)| export::LevelLayers { foreground: None, solid: open.then_some(solid) }).collect();
         let mut full = export::foundry_layered(&self.map, name, &levels, &layers, px, &Default::default());
+        export::mark_floors(&mut full, (0..n).map(|k| self.whole_level(k)));
         if self.map.shadows.on {
             full["flags"][export::LIVE_MODULE]["shadows"] = export::shadow_flags(&self.map.shadows);
         }
@@ -2449,4 +2530,78 @@ fn pyramid_name(base: &str, k: usize) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn wall_pyramid_name(base: &str, k: usize) -> String {
     if k == 0 { format!("{base}_walls") } else { format!("{base}_walls_{}", k + 1) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thing(asset: &str, pos: [f32; 2], size: [f32; 2], rot: f32) -> Prop {
+        Prop { asset: format!("pack:fa|textures/objects/{asset}.webp"), pos, size, rot, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false }
+    }
+
+    fn kept(m: &Map, three_d: bool) -> Vec<usize> {
+        let mut out: Vec<usize> = floor_bound(m, false, three_d).into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn a_rug_is_a_tile_unless_the_floor_picture_has_something_over_it() {
+        const RUG: &str = "Rug_Rectangle_C1_Colorable_3x2";
+        let mut m = Map::new(20, 20);
+        m.props = vec![
+            thing(RUG, [3.0, 3.0], [3.0, 2.0], 0.0),                   // сам по себе
+            thing(RUG, [10.0, 3.0], [3.0, 2.0], 0.0),                  // край под мостом
+            thing(RUG, [12.5, 4.5], [3.0, 2.0], 0.0),                  // на нём — часть земли
+            thing("Bridge_Wood_A_2x6", [9.0, 6.0], [2.0, 6.0], 0.0),
+            Prop { ground: true, ..thing("Rock_Pile_A_1x1", [13.5, 5.0], [1.0, 1.0], 0.0) },
+            thing(RUG, [9.0, 14.0], [3.0, 2.0], 0.0),                  // мост не достаёт
+            Prop { layer: Some(300), ..thing(RUG, [9.0, 7.0], [3.0, 2.0], 0.0) }, // поверх моста
+        ];
+        assert_eq!(kept(&m, false), [1, 2]);
+        // Лежащее под оставшимся ковром остаётся с ним: его тайл лёг бы сверху.
+        m.props.insert(0, thing(RUG, [11.5, 2.0], [2.0, 1.0], 0.0));
+        assert_eq!(kept(&m, false), [0, 2, 3]);
+        assert_eq!(floor_bound(&m, true, false).len(), 6, "в окне 3D в полу всё плоское");
+        // Мебель и утопленное сюда не попадают.
+        m.props = vec![thing("Barrel_Wood_Dark_A_1x1", [9.0, 6.0], [1.0, 1.0], 0.0), thing("Shadow_Colorable_Circle_Full", [9.0, 6.0], [1.0, 1.0], 0.0), thing("Bridge_Wood_A_2x6", [9.0, 6.0], [2.0, 6.0], 0.0)];
+        assert!(floor_bound(&m, true, true).is_empty());
+    }
+
+    #[test]
+    fn in_3d_a_rug_on_a_platform_edge_stays_in_the_floor() {
+        const RUG: &str = "Rug_Rectangle_C1_Colorable_3x2";
+        let mut m = Map::new(20, 20);
+        m.platforms.push(crate::platform::Platform::new(vec![[5.0, 5.0], [9.0, 5.0], [9.0, 9.0], [5.0, 9.0]], 0.4));
+        m.props = vec![thing(RUG, [4.0, 7.0], [3.0, 2.0], 0.0), thing(RUG, [7.0, 7.0], [3.0, 2.0], 0.0), thing(RUG, [14.0, 7.0], [3.0, 2.0], 0.0)];
+        assert_eq!(kept(&m, true), [0, 1], "край помоста и сам помост; на ровном полу — тайл");
+        assert!(kept(&m, false).is_empty(), "без 3D высоты нет");
+    }
+
+    #[test]
+    fn frames_overlap_by_area_not_by_touch() {
+        let q = |pos, size, rot| thing("a", pos, size, rot).corners();
+        let a = q([5.0, 5.0], [4.0, 2.0], 0.0);
+        assert!(quads_overlap(&a, &q([6.0, 5.5], [1.0, 1.0], 0.0)), "внутри");
+        assert!(!quads_overlap(&a, &q([8.0, 5.0], [2.0, 2.0], 0.0)), "встык");
+        assert!(!quads_overlap(&a, &q([7.8, 6.8], [2.0, 2.0], 45.0)), "рамки по осям задевают, а сами — нет");
+        assert!(quads_overlap(&a, &q([7.5, 6.0], [2.0, 2.0], 45.0)));
+    }
+
+    #[test]
+    fn a_flight_opens_the_bars_around_its_well_too() {
+        let mut below = Map::new(12, 10);
+        below.props.push(Prop { asset: "Stairs_Stone_A_2x1".into(), ..thing("", [5.0, 5.0], [2.0, 1.0], 0.0) });
+        let cover = crate::scene3d::Cover { w: 48, h: 40, per: 4.0, data: (0..48 * 40).map(|k| !((14..26).contains(&(k % 48)) && (12..28).contains(&(k / 48)))).collect() };
+        let ring = vec![vec![[3.5, 3.0], [6.5, 3.0], [6.5, 7.0], [3.5, 7.0], [3.5, 3.0]]];
+        let shut = |lines: &[Vec<[f32; 2]>]| lines.iter().flat_map(|l| l.windows(2)).any(|w| map::segment_distance([6.5, 5.0], w[0], w[1]) < 0.1);
+        let mut lay = export::layout(&Map::new(12, 10), &[]);
+        (lay.walls, lay.bars) = (Vec::new(), ring.clone());
+        open_flight_exits(&below, &cover, &mut lay);
+        assert!(!shut(&lay.bars) && !lay.bars.is_empty() && lay.walls.is_empty(), "{:?}", lay.bars);
+        (lay.walls, lay.bars) = (ring, Vec::new());
+        open_flight_exits(&below, &cover, &mut lay);
+        assert!(!shut(&lay.walls) && !lay.walls.is_empty() && lay.bars.is_empty(), "{:?}", lay.walls);
+    }
 }

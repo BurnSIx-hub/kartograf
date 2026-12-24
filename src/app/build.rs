@@ -9,20 +9,27 @@ impl App {
         self.build_plan(&plan, false).map_or(0, |r| r.count)
     }
 
+    /// Стены, пол, люк и обстановка киберпанка — только из его набора, а набор лежит лишь в своей
+    /// папке: без него карта вышла бы с дырами.
+    pub(super) fn has_assets_for(&self, kind: generate::Kind) -> Result<(), String> {
+        if kind == generate::Kind::Cyber && !self.library.has_set("cyberpunk") {
+            return Err("Киберпанк строится из набора «Киберпанк», а его нет: положите картинки набора в папку own/sets/cyberpunk рядом с программой.".into());
+        }
+        Ok(())
+    }
+
     /// Карта по плану: заменяет текущий этаж, отменяется Ctrl+Z. План другого
     /// размера пересоздаёт карту. `fresh_look` — вид подземелья по умолчанию, как
     /// при открытии окна генератора (из окна вид уже выбран). Ошибка плана — в окно
     /// ошибки, что не удалось из задуманного — в строку состояния.
     pub fn build_plan(&mut self, plan: &Plan, fresh_look: bool) -> Option<procgen::Report> {
         let size = plan.map_size([self.map.width, self.map.height]);
-        if let Err(e) = plan.validate(size) {
+        if let Err(e) = plan.validate(size).and_then(|()| procgen::has_room(plan, size)) {
             self.error = Some(format!("План не годится:\n{e}"));
             return None;
         }
-        // Стены, пол, люк и обстановка киберпанка — только из его набора, а набор
-        // лежит лишь в своей папке: без него карта вышла бы с дырами.
-        if plan.kind == generate::Kind::Cyber && !self.library.has_set("cyberpunk") {
-            self.error = Some("Киберпанк строится из набора «Киберпанк», а его нет: положите картинки набора в папку own/sets/cyberpunk рядом с программой.".into());
+        if let Err(e) = self.has_assets_for(plan.kind) {
+            self.error = Some(e);
             return None;
         }
         if size != [self.map.width, self.map.height] && self.levels.len() > 1 {
@@ -35,6 +42,7 @@ impl App {
             let mut fresh = Map::new(size[0], size[1]);
             fresh.materials = self.map.materials.clone();
             fresh.wall_style = self.map.wall_style.clone();
+            fresh.floor = self.map.floor;
             self.map = fresh;
             self.fitted = false;
         }

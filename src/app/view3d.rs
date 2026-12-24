@@ -1569,6 +1569,7 @@ impl App {
         self.start_export(PathBuf::new(), String::new(), px, false);
         if let Some(e) = &mut self.export {
             e.view3d = true;
+            e.floor_props = (0..self.levels.len()).map(|k| super::exporting::floor_bound(if k == self.level { &self.map } else { &self.levels[k] }, true, false)).collect();
             e.canopies = true;
             e.three_d = false;
             e.began = started;
@@ -2073,17 +2074,17 @@ mod tests {
     }
 
     #[test]
-    fn moving_furniture_needs_no_new_shot_but_moving_a_painted_shadow_does() {
+    fn moving_furniture_needs_no_new_shot_but_moving_a_rug_does() {
         let mut map = Map::new(10, 10);
         let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [1.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         map.props.push(prop("pack:fa|textures/objects/Barrel_Wood_Dark_A_1x1.webp"));
-        map.props.push(prop("pack:fa|textures/objects/Shadow_Colorable_Circle_Full.webp"));
+        map.props.push(prop("pack:fa|textures/objects/Rug_Rectangle_C1_Colorable_3x2.webp"));
         let base = still(&map);
         map.props[0].pos = [6.0, 6.0];
         map.props[0].rot = 45.0;
         assert!(still(&map) == base, "бочка стоит в 3D сама — снимок не нужен");
         map.props[1].pos = [6.0, 6.0];
-        assert!(still(&map) != base, "готовая тень — в картинке пола");
+        assert!(still(&map) != base, "ковёр — в картинке пола");
     }
 
     #[test]

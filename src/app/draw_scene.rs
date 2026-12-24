@@ -361,9 +361,10 @@ impl App {
         let props = std::mem::take(&mut self.map.props);
         // Выгрузка с тайлами: тень предмета едет в картинке его тайла, в фоне её нет.
         let tiles = exporting && self.export.as_ref().is_some_and(|e| e.canopies);
+        let bound = self.export.as_ref().filter(|_| tiles).and_then(|e| e.floor_props.get(self.level)).cloned().unwrap_or_default();
         if shadows.on && fade >= 1.0 {
             // Тень кроны — своя, сдвинутая на высоту дерева ([`roofs::tree_shade`]).
-            for prop in order.iter().map(|&i| &props[i]).filter(|p| p.floor_shadow(tiles)) {
+            for prop in order.iter().filter(|&&i| props[i].floor_shadow(tiles && !bound.contains(&i))).map(|&i| &props[i]) {
                 let c = prop.corners();
                 let bounds = Rect::from_points(&c.map(|p| pos2(p[0], p[1]))).expand(shadows.dist + shadows.blur * 2.0);
                 if bounds.intersects(view) {
@@ -380,8 +381,7 @@ impl App {
             if !bounds.intersects(view) {
                 continue;
             }
-            let up = exporting && self.export.as_ref().is_some_and(|e| e.canopies);
-            if up && !prop.is_canopy() && !prop.with_walls() && !prop.in_ground() && (map::bush_by_name(&prop.asset) || map::awning_by_name(&prop.asset) || map::line_by_name(&prop.asset) || prop.own_tile()) {
+            if tiles && !bound.contains(&i) && !prop.is_canopy() && !prop.with_walls() && !prop.in_ground() && (map::bush_by_name(&prop.asset) || map::awning_by_name(&prop.asset) || map::line_by_name(&prop.asset) || prop.own_tile()) {
                 // Куст, навес, бельё и всякий предмет уйдут в свой тайл целиком; тень — в фоне.
                 // У предмета в воде в тайл уходит сухой верх, низ — здесь, под водой «Wild Canvas».
                 if prop.sunk() > 0.0 {

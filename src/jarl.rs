@@ -26,10 +26,15 @@ const DAIS: i32 = 3;
 const BAY: i32 = 3;
 const POST: f32 = 0.6;
 
+/// Поместятся ли покои на карту `size`.
+pub(super) fn fits([w, h]: [u32; 2]) -> Result<(), String> {
+    if w < 30 || h < 20 { Err(format!("покои ярла не помещаются на карту {w}×{h}: нужно хотя бы 30×20")) } else { Ok(()) }
+}
+
 pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
     let (w, h) = (m.width as i32, m.height as i32);
-    if w < 30 || h < 20 {
-        warn.push(format!("покои ярла не помещаются на карту {w}×{h}: нужно хотя бы 30×20"));
+    if let Err(why) = fits([m.width, m.height]) {
+        warn.push(why);
         return 0;
     }
     let season = p.options.season;

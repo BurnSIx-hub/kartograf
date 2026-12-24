@@ -379,6 +379,9 @@ pub enum Grip {
 /// себя, плитка переносится в большую картинку. Так картинка выходит тем же
 /// отрисовщиком, что на экране, а не второй копией его кода.
 struct Export {
+    /// Плоские вещи, что остаются рисунком пола ([`exporting::floor_bound`]): номера предметов по
+    /// этажам карты. У района эти вещи помечены в самих вырезанных этажах.
+    floor_props: Vec<std::collections::HashSet<usize>>,
     /// Пни под кронами из библиотеки (генерация из библиотеки); пусто — встроенный.
     stumps: Vec<String>,
     dir: PathBuf,
@@ -488,6 +491,11 @@ enum Shot {
 }
 
 impl Export {
+    /// Предмет `i` этажа `k` ([`App::export_level`]) — свой тайл Foundry, а не рисунок пола.
+    fn own_tile(&self, k: usize, i: usize, p: &Prop) -> bool {
+        p.own_tile() && (self.district.is_some() || !self.floor_props.get(k).is_some_and(|f| f.contains(&i)))
+    }
+
     /// Снимок для 3D (выгрузка с 3D-моделью, окно 3D): помост — тело, его стенки на полу нет.
     fn solid(&self) -> bool {
         (self.three_d || self.view3d) && !self.picture
@@ -1217,6 +1225,8 @@ pub(crate) mod wow_import;
 /// Окно 3D — тестовая зона: облёт, фишка, двери, свет, правка предметов.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod view3d;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use view3d::Probe3d;
 /// Предметы в 3D: модели WoW и CC0, что выходит из картинки пола.
 #[cfg(not(target_arch = "wasm32"))]
 mod props3d;

@@ -774,16 +774,23 @@ pub fn strand_ends(sources: &Sources, key: &str) -> Option<[f32; 4]> {
 /// Средняя непрозрачность картинки, 0..1 (каждая восьмая точка). У FA среди полов
 /// есть накладки — редкие доски на прозрачном (`Wood_Ashen_Flooring_H`, ~0,2 при
 /// ~0,8 у прочих досок): полом комнаты такая не годится, сквозь неё виден двор.
-/// Замер помнится до конца работы программы: файл не меняется, а разбор долгий.
+/// Замер помнится, пока не перечитают папку ([`forget_opacity`]): разбор долгий.
 pub fn opacity(sources: &Sources, key: &str) -> Option<f32> {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<f32>>>> = std::sync::OnceLock::new();
-    let seen = SEEN.get_or_init(Default::default);
-    if let Some(a) = seen.lock().ok()?.get(key) {
+    if let Some(a) = OPACITY.lock().ok()?.get(key) {
         return *a;
     }
     let a = measure_opacity(sources, key);
-    seen.lock().ok()?.insert(key.to_owned(), a);
+    OPACITY.lock().ok()?.insert(key.to_owned(), a);
     a
+}
+
+static OPACITY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<f32>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Картинки папки перечитаны — замеры непрозрачности заново.
+pub fn forget_opacity() {
+    if let Ok(mut seen) = OPACITY.lock() {
+        seen.clear();
+    }
 }
 
 fn measure_opacity(sources: &Sources, key: &str) -> Option<f32> {
@@ -829,9 +836,10 @@ fn is_variant_word(w: &str) -> bool {
 /// Размер картинки ассета `key` в клетках по её точкам `px`. Картинка вдвое крупнее обычной
 /// (512 точек на клетку, как объединённые) узнаётся по размеру в имени: `…_2.5x1.25`.
 pub fn picture_size(key: &str, px: [u32; 2]) -> [f32; 2] {
-    // Обе стороны: своя картинка 512×384 с «1x1» в имени — просто две клетки шириной.
+    // Обе стороны: своя картинка 512×384 с «1x1» в имени — просто две клетки шириной. Допуск — в
+    // точках: размер в имени округлён до сотой клетки, у тонкой вещи (0,49) это уже процент.
     if let Some(s) = size_from_name(&label(key))
-        && s.iter().zip(px).all(|(s, px)| *s > 0.0 && (px as f32 / s - 2.0 * PX_PER_CELL).abs() < 3.0)
+        && s.iter().zip(px).all(|(s, px)| *s > 0.0 && (px as f32 - s * 2.0 * PX_PER_CELL).abs() <= 4.0)
     {
         return s;
     }
@@ -1973,6 +1981,9 @@ mod tests {
     fn double_density_is_told_by_both_sides() {
         assert_eq!(super::picture_size("D:/a/Стол_2.5x1.25.webp", [1280, 640]), [2.5, 1.25]);
         assert_eq!(super::picture_size("D:/a/Carpet_A_1x1.webp", [512, 384]), [2.0, 1.5]);
+        // Тонкая вещь: размер в имени округлён до сотой, и на клетку её точек выходит 508.
+        assert_eq!(super::picture_size("D:/a/Rail_A_3x0.49.webp", [1536, 249]), [3.0, 0.49]);
+        assert_eq!(super::picture_size("D:/a/Rail_A_3x0.49.webp", [768, 125]), [3.0, 125.0 / 256.0]);
     }
 
     #[test]

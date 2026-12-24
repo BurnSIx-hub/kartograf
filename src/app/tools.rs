@@ -1757,10 +1757,14 @@ impl App {
             o.ruin = serde_json::from_value(a["building"].clone()).map_err(|_| "building: auto, monastery, outpost или temple")?;
         }
         // Новая карта — последней: ошибка в просьбе не должна стереть открытую.
-        if let (Some(w), Some(h)) = (a["width"].as_u64(), a["height"].as_u64()) {
-            let side = |v: u64| v.min(u32::MAX as u64) as u32;
-            let size = [side(w), side(h)];
-            Plan::random(&o, size).validate(size)?;
+        let side = |v: u64| v.min(u32::MAX as u64) as u32;
+        let asked = a["width"].as_u64().zip(a["height"].as_u64()).map(|(w, h)| [side(w), side(h)]);
+        let size = asked.unwrap_or([self.map.width, self.map.height]);
+        let plan = Plan::random(&o, size);
+        plan.validate(size)?;
+        procgen::has_room(&plan, size)?;
+        self.has_assets_for(kind)?;
+        if asked.is_some() {
             self.new_map(size[0], size[1]);
         }
         let n = self.generate(&o);

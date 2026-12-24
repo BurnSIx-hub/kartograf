@@ -225,6 +225,7 @@ impl App {
         if !ui.input(|i| i.pointer.primary_down()) {
             self.finish_bend();
             self.bending = None;
+            self.rev += 1;
         }
         true
     }

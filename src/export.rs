@@ -204,15 +204,25 @@ pub fn open_walls(lay: &mut Layout, gaps: &[Segment]) {
         return;
     }
     let portals: Vec<map::Portal> = gaps.iter().map(|&(a, b)| map::Portal { a, b, kind: PortalKind::Opening, asset: None, frame: None }).collect();
-    let segs: Vec<Segment> = lay.walls.iter().flat_map(|l| l.windows(2).map(|w| (w[0], w[1]))).collect();
-    lay.walls = mask::join(map::cut_portals(&segs, &portals))
-        .into_iter()
-        .map(|line| {
-            let closed = line.len() > 3 && line[0] == line[line.len() - 1];
-            simplify(&line, closed, 0.03)
-        })
-        .filter(|l| l.len() >= 2)
-        .collect();
+    for lines in [&mut lay.walls, &mut lay.bars] {
+        let segs: Vec<Segment> = lines.iter().flat_map(|l| l.windows(2).map(|w| (w[0], w[1]))).collect();
+        *lines = mask::join(map::cut_portals(&segs, &portals))
+            .into_iter()
+            .map(|line| {
+                let closed = line.len() > 3 && line[0] == line[line.len() - 1];
+                simplify(&line, closed, 0.03)
+            })
+            .filter(|l| l.len() >= 2)
+            .collect();
+    }
+}
+
+/// Номера этажей карты ([`Map::floor`]) — в уровни сцены: по ним модуль при обновлении сцены
+/// оставляет фишки на их этаже, даже если под ним появился новый.
+pub fn mark_floors<'a>(scene: &mut Value, floors: impl Iterator<Item = &'a Map>) {
+    for (k, m) in floors.enumerate() {
+        scene["levels"][k]["flags"][OWN_MODULE]["floor"] = json!(m.floor);
+    }
 }
 
 /// Стоячая вода в «Wild Canvas»: зыбь, блики на дне, искры и скорость — доли обычных.
@@ -383,7 +393,7 @@ pub fn mark_indoors<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>
     for (k, map) in levels.enumerate() {
         let street = !map.roofs.is_empty() || !map.outline_roofs.is_empty() || map.props.iter().any(|p| p.is_canopy());
         if !street && whole.iter().skip(k + 1).any(|&w| w) && scene["levels"][k].is_object() {
-            scene["levels"][k]["flags"] = json!({OWN_MODULE: {"indoors": true}});
+            scene["levels"][k]["flags"][OWN_MODULE]["indoors"] = json!(true);
         }
     }
 }
@@ -1268,6 +1278,9 @@ pub struct RoofTile {
     pub leaves: bool,
     /// На 10 футах, а не на 20: шатёр палатки.
     pub low: bool,
+    /// У того, что лежит на полу этажа, — слой и номер предмета: тайлы пола идут по ним, как в
+    /// редакторе (лужа под кустом). У крыш и крон — пусто: они выше и порядка не меняют.
+    pub order: Option<(i16, usize)>,
     /// Сила ветра «Wild Canvas»: 1 — крона, куст лишь колышется.
     pub wind: f32,
     /// Верёвка с бельём: концы стоят, колышется середина.
@@ -3106,7 +3119,10 @@ mod tests {
         let (cellar, upper) = (Map::new(8, 6), Map::new(8, 6));
         let marks = |maps: [&Map; 3], whole: [bool; 3]| {
             let mut s = json!({"levels": [{}, {}, {}]});
+            // Номер этажа и пометка «без погоды» — в одних флагах уровня и друг друга не стирают.
+            mark_floors(&mut s, maps.into_iter());
             mark_indoors(&mut s, maps.into_iter(), &whole);
+            assert!((0..3usize).all(|k| s["levels"][k]["flags"][OWN_MODULE]["floor"] == maps[k].floor));
             [0, 1, 2].map(|k: usize| s["levels"][k]["flags"][OWN_MODULE]["indoors"] == true)
         };
         assert_eq!(marks([&cellar, &street, &upper], [true, true, false]), [true, false, false], "погреб под улицей");

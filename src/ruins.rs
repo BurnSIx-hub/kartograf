@@ -1122,14 +1122,16 @@ fn in_poly(p: P, pts: &[P]) -> bool {
     inside
 }
 
-/// Руины по плану: место и чем были — из настроек, `density` — насколько разрушено.
-/// Возвращает, сколько в постройке было помещений.
-pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
+/// Поместится ли постройка по этому плану на карту `size`; нет — почему.
+pub(super) fn fits(p: &Plan, size: [u32; 2]) -> Result<(), String> {
+    choose(p, size, &mut Dice::new(&p.seed, "план")).map(|_| ())
+}
+
+/// Чем быть руинам на карте `size`: постройка, её рамка и поле вокруг. Не встаёт ни одна — отказ
+/// с размером, которого хватит при любом зерне.
+fn choose(p: &Plan, size: [u32; 2], d: &mut Dice) -> Result<(Building, [f32; 4], plans::Spare), String> {
     let place = p.options.ruin_place;
-    let (w, h) = (m.width as f32, m.height as f32);
-    m.shadows = Shadows { on: true, ..Shadows::default() };
-    m.scene_light = "day".into();
-    let mut d = Dice::new(&p.seed, "план");
+    let [w, h] = size.map(|v| v as f32);
     let kind = match p.options.ruin {
         RuinKind::Auto => {
             // Кто где строил: на лугу — монахи, на снежном рубеже — гарнизон, в песках — жрецы.
@@ -1145,20 +1147,36 @@ pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
     };
     // Любой постройке на крохотной карте быть заставой: одинокая башня меньше всех.
     let small = |d: &mut Dice| (p.options.ruin == RuinKind::Auto).then(|| plans::choose(RuinKind::Outpost, place, [w, h], d)).flatten();
-    let Some((plan, frame, spare)) = plans::choose(kind, place, [w, h], &mut d).or_else(|| small(&mut d)) else {
+    plans::choose(kind, place, [w, h], d).or_else(|| small(d)).ok_or_else(|| {
         let least = match p.options.ruin {
             RuinKind::Temple => 10,
             RuinKind::Monastery => 9,
             RuinKind::Outpost | RuinKind::Auto => 8,
         };
-        warn.push(format!("руины не помещаются на карту {w}×{h}: нужно хотя бы {least}×{least}"));
-        let ground = match place {
-            RuinPlace::Meadow => "ruin_meadow",
-            RuinPlace::Snow => "ruin_snow",
-            RuinPlace::Desert => "ruin_sand",
-        };
-        super::ground(m, ground);
-        return 0;
+        format!("руины не помещаются на карту {w}×{h}: нужно хотя бы {least}×{least}")
+    })
+}
+
+/// Руины по плану: место и чем были — из настроек, `density` — насколько разрушено.
+/// Возвращает, сколько в постройке было помещений.
+pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
+    let place = p.options.ruin_place;
+    let (w, h) = (m.width as f32, m.height as f32);
+    m.shadows = Shadows { on: true, ..Shadows::default() };
+    m.scene_light = "day".into();
+    let mut d = Dice::new(&p.seed, "план");
+    let (plan, frame, spare) = match choose(p, [m.width, m.height], &mut d) {
+        Ok(found) => found,
+        Err(why) => {
+            warn.push(why);
+            let ground = match place {
+                RuinPlace::Meadow => "ruin_meadow",
+                RuinPlace::Snow => "ruin_snow",
+                RuinPlace::Desert => "ruin_sand",
+            };
+            super::ground(m, ground);
+            return 0;
+        }
     };
     let runs: Vec<Run> = plan.walls.iter().map(|(p, base, th)| Run::new(p.clone(), *base, *th)).collect();
     let spots = runs.iter().flat_map(|r| (0..=(r.len() / 0.25) as usize).map(|i| { let (at, way) = r.at(i as f32 * 0.25); Spot { at, way, base: r.base, th: r.th } })).collect();
@@ -1289,6 +1307,18 @@ mod tests {
         }
     }
 
+    /// День остаётся при руинах: подземелье на той же карте снова тёмное.
+    #[test]
+    fn daylight_goes_away_with_the_ruins() {
+        let mut m = Map::new(30, 24);
+        let mut lit = |kind| {
+            let p = Plan::random(&Options { kind, seed: "свет".into(), ..Default::default() }, [30, 24]);
+            build(&mut m, &p, 0, Palette::builtin()).unwrap();
+            m.scene_light.clone()
+        };
+        assert_eq!([lit(Kind::Ruins), lit(Kind::Dungeon)], ["day", ""]);
+    }
+
     /// Готовая карта проходит свою же «Проверку»: ничего не свисает, не слиплось и не заткнуло проход.
     #[test]
     fn ruins_pass_the_map_check() {
@@ -1347,6 +1377,17 @@ mod tests {
         each(&[[4, 4]], &["з"], |name, m, r| {
             assert!(r.count == 0 && r.warnings.len() == 1 && !m.terrain.is_empty(), "{name}: {} {:?}", r.count, r.warnings);
         });
+        // Спросить о месте до сборки — то же, что построить: программа по ответу не стирает карту.
+        for ruin in RuinKind::ALL {
+            for size in [[4, 4], [7, 20], [8, 8], [9, 9], [20, 20]] {
+                for seed in ["1", "2", "3"] {
+                    let p = Plan::random(&Options { kind: Kind::Ruins, ruin, seed: seed.into(), ..Default::default() }, size);
+                    let mut m = Map::new(size[0], size[1]);
+                    let r = build(&mut m, &p, 0, Palette::builtin()).unwrap();
+                    assert_eq!(super::super::has_room(&p, size).err(), r.warnings.first().filter(|_| r.count == 0).cloned(), "{ruin:?} {size:?} {seed}");
+                }
+            }
+        }
         // Отказ называет размер, которого хватит при любом зерне: храму 10×10, монастырю 9×9, прочим 8×8.
         each(&[[8, 8], [9, 9], [10, 10]], &["и", "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф"], |name, m, r| {
             let least = if name.contains("Temple") { 10 } else if name.contains("Monastery") { 9 } else { 8 };

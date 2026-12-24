@@ -102,7 +102,8 @@ impl App {
     }
 
     pub fn add_level(&mut self, above: bool) {
-        let fresh = self.map.new_level();
+        let mut fresh = self.map.new_level();
+        fresh.floor = self.levels.iter().map(|m| m.floor).max().unwrap_or(0) + 1;
         let at = if above { self.level + 1 } else { self.level };
         self.levels[self.level] = self.map.clone();
         self.levels.insert(at, fresh);
