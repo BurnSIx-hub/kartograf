@@ -1895,12 +1895,12 @@ pub fn foundry_layered(map: &Map, name: &str, levels: &[SceneLevel], layers: &[L
             if r.flip {
                 tile["texture"]["scaleX"] = json!(-1);
             }
-            // Предметы карты, паутина и сундук лежат под токенами и закреплены.
-            if r.item || r.living.is_some() || r.web.is_some() || r.chest.is_some() {
-                tile["locked"] = json!(true);
-                if let Some([cr, cg, cb]) = r.tint {
-                    tile["texture"]["tint"] = json!(format!("#{cr:02x}{cg:02x}{cb:02x}"));
-                }
+            // Предметы карты, паутина и сундук лежат под токенами. Без замка: закреплённый тайл
+            // Foundry 14 мышью не выделить, и предмет не отличить от вшитого в картинку.
+            if (r.item || r.living.is_some() || r.web.is_some() || r.chest.is_some())
+                && let Some([cr, cg, cb]) = r.tint
+            {
+                tile["texture"]["tint"] = json!(format!("#{cr:02x}{cg:02x}{cb:02x}"));
             }
             if r.item && r.living.is_none() && r.web.is_none() && r.chest.is_none() {
                 // Над крышами — выше крыши этажа, иначе на полу (или на том, на чём стоит).
@@ -2651,6 +2651,7 @@ mod tests {
         let scene = foundry_layered(&m, "x", &[lv], &[LevelLayers { foreground: None, solid: None }], 100, &Default::default());
         let tile = &scene["tiles"][0];
         assert_eq!(tile["flags"][LIVE_MODULE]["shadow"], 1);
+        assert!(tile.get("locked").is_none(), "предмет двигают мышью");
         assert_eq!((tile["width"].as_i64(), tile["height"].as_i64()), (Some(100), Some(100)), "тайл — ровно предмет, без поля под тень");
         let f = shadow_flags(&m.shadows);
         assert!(f["angle"].as_f64().is_some() && f["dist"].as_f64().is_some() && f["opacity"].as_f64().is_some());

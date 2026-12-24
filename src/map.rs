@@ -1409,6 +1409,8 @@ pub fn canopy_by_name(key: &str) -> bool {
 pub struct NameTraits {
     pub layer: i16,
     pub flat: bool,
+    /// Плоское, которое и в Foundry остаётся в картинке пола ([`floor_by_name`]).
+    pub floor: bool,
     pub canopy: bool,
     pub bush: bool,
     pub awning: bool,
@@ -1435,6 +1437,7 @@ pub fn name_traits(key: &str) -> NameTraits {
     let t = NameTraits {
         layer: layer_by_name(key),
         flat: flat_by_name(key),
+        floor: floor_by_name(key),
         canopy: canopy_by_name(key),
         bush: bush_by_name(key),
         awning: awning_by_name(key),
@@ -1514,8 +1517,9 @@ impl Prop {
 
     /// В Foundry — своим тайлом в родном разрешении картинки, а не в фоне:
     /// в фоне масштаба сцены (часто 100 точек на клетку) предмет мылится.
-    /// Кроме крон, кустов, навесов и белья (у них свой тайл) и плоского на полу
-    /// (ковры, лужи, готовые тени — их полупрозрачность в фоне не мешает).
+    /// Кроме крон, кустов, навесов и белья (у них свой тайл) и того, что само — пол:
+    /// готовые тени, утопленное ([`floor_by_name`]), мосты и часть земли ([`Prop::ground`]).
+    /// Ковёр, лужа и люк — плоские, но вещи: Мастер двигает и убирает их, как мебель.
     pub fn own_tile(&self) -> bool {
         // Тень спуска лежит поверх ступеней: в фоне её накрыл бы тайл лестницы.
         let t = name_traits(&self.asset);
@@ -1528,7 +1532,7 @@ impl Prop {
         // Целиком под водой — лежит на дне, в картинке карты: вода «Wild Canvas» идёт поверх.
         // Наполовину в воде — тайлом идёт сухой верх, низ остаётся в фоне.
         let on_bottom = self.sunk() >= 1.0;
-        !on_bottom && !self.in_ground() && !self.is_canopy() && !t.bush && !t.awning && !t.line && !t.bridge && (!t.flat || over_stairs || alive)
+        !on_bottom && !self.in_ground() && !self.is_canopy() && !t.bush && !t.awning && !t.line && !t.bridge && (!t.floor || over_stairs || alive)
     }
 
     /// Слой «над стенами» — колонны, столбики перил: в Foundry они в тайле стен
@@ -2042,6 +2046,14 @@ pub fn flat_by_name(key: &str) -> bool {
         return true;
     }
     ["rug", "carpet", "mat_", "drone_pad", "floor_fan", "manhole", "shadow", "puddle", "stain", "blood", "decal", "lilypad", "cable", "sunken", "submerged", "ковёр", "ковер", "ковр", "тень", "лужа", "кровь", "пятно", "кабел", "утопл", "затонув"].iter().any(|w| k.contains(w))
+}
+
+/// Плоское, которое не вещь, а рисунок пола: готовая тень и утопленное (капсула в полу,
+/// обломок под водой). В Foundry остаётся в картинке карты, своего тайла у него нет.
+pub fn floor_by_name(key: &str) -> bool {
+    // «Shadowfang» — имя крепости, а не тень: сено оттуда — вещь.
+    let k = crate::library::label(key).to_lowercase().replace("shadowfang", "");
+    ["shadow", "sunken", "submerged", "тень", "утопл", "затонув"].iter().any(|w| k.contains(w))
 }
 
 /// Падающие тени: свет с одной стороны, тень — смещённый размытый силуэт стен
@@ -2815,31 +2827,30 @@ impl Map {
         self.material_under(p).and_then(|m| self.materials.get(m)).is_some_and(|m| m.live().effect() == Some("water"))
     }
 
+    /// Где материал видно: то, что закрыли верхние слои местности и пол комнат, не в счёт.
     pub fn material_mask(&self, m: usize) -> Mask {
         let mut out = self.rooms.blank_like();
-        let (w, h) = (out.w, out.h);
-        let pick = |mask: &Mask, rooms: Option<&Mask>, out: &mut Mask| {
-            for j in 0..h {
-                for i in 0..w {
-                    // Пустой кусок слоя ничего не добавит.
-                    if mask.uniform_at(i, j) == Some(0) {
-                        continue;
+        // Сколько точки закрывает пол комнаты: под ним местности не видно.
+        let roofed = |i: isize, j: isize| match self.rooms.get(i, j) {
+            0 => 0,
+            r => (r as u32).min(self.room_floor.iter().map(|c| c.mask.get(i, j) as u32).sum()),
+        };
+        let mut pick = |coats: &[Coat], room: bool| {
+            for (k, c) in coats.iter().enumerate().filter(|(_, c)| c.material as usize == m) {
+                c.mask.for_each_nonzero(|x, y, v| {
+                    let (i, j) = (x as isize, y as isize);
+                    // Слою остаётся то, что не закрыли верхние ([`coat_alpha`]).
+                    let rest = 255u32.saturating_sub(coats[k + 1..].iter().map(|c| c.mask.get(i, j) as u32).sum());
+                    let v = (v as u32).min(rest);
+                    let v = if room { v.min(self.rooms.get(i, j) as u32) } else { v * (255 - roofed(i, j)) / 255 };
+                    if v > out.get(i, j) as u32 {
+                        out.set(x, y, v as u8);
                     }
-                    let v = mask.get(i as isize, j as isize);
-                    let v = rooms.map_or(v, |r| v.min(r.get(i as isize, j as isize)));
-                    let o = out.get(i as isize, j as isize);
-                    if v > o {
-                        out.set(i, j, v);
-                    }
-                }
+                });
             }
         };
-        for c in self.terrain.iter().filter(|c| c.material as usize == m) {
-            pick(&c.mask, None, &mut out);
-        }
-        for c in self.room_floor.iter().filter(|c| c.material as usize == m) {
-            pick(&c.mask, Some(&self.rooms), &mut out);
-        }
+        pick(&self.terrain, false);
+        pick(&self.room_floor, true);
         let res = mask::RES as f32;
         for p in self.paths.iter().filter(|p| p.material == m) {
             let line = p.curve();
@@ -3469,11 +3480,19 @@ mod tests {
         assert!(m.on_water([4.5, 4.5]) && !m.on_water([8.5, 8.5]));
         assert!(afloat_by_name("pack:fa|textures/objects/Paper_Sheet_A_White_1x1.webp") && !afloat_by_name("pack:fa|textures/objects/Barrel_Wood_Dark_A_1x1.webp"));
         // Вентилятор в полу плоский, но живой: своим тайлом (иначе «Wild Canvas» нечего
-        // крутить), без своей тени. Ковёр — плоский и неживой: остаётся в картинке карты.
+        // крутить), без своей тени. Ковёр, лужа, люк — тоже вещи: свой тайл под мебелью, без тени.
+        // Готовая тень и утопленное — рисунок пола: остаются в картинке карты.
         let prop = |asset: &str| Prop { asset: asset.into(), pos: [3.0, 3.0], size: [2.0, 2.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
         let fan = prop("set:cyberpunk/objects/Floor_Fan_Industrial_A_2x2.webp");
         assert!(flat_by_name(&fan.asset) && fan.own_tile() && !fan.carries_shadow());
-        assert!(!prop("pack:fa|textures/objects/Rug_Rectangle_C1_Colorable_3x2.webp").own_tile());
+        for thing in ["Rug_Rectangle_C1_Colorable_3x2", "Puddle_Water_Blue_A1_2x2", "Manhole_Cover_Metal_Gray_B_1x1", "Shadowfang_Hay_Pile_01_1.35x2.03"] {
+            let p = prop(&format!("pack:fa|textures/objects/{thing}.webp"));
+            assert!(p.own_tile() && !p.carries_shadow() && p.layer() == 100, "{thing}");
+        }
+        for floor in ["Shadow_Colorable_Circle_Full", "Pine_Green_Shadow_A2_5x5", "Sunken_Floor_Hatch_A_1x1", "Idol_Head_Sunken_Moss_A_4x4"] {
+            assert!(!prop(&format!("pack:fa|textures/objects/{floor}.webp")).own_tile(), "{floor}");
+        }
+        assert!(!Prop { ground: true, ..prop("pack:fa|textures/objects/Rug_Rectangle_C1_Colorable_3x2.webp") }.own_tile(), "ковёр, вшитый в землю, — в полу");
         // Тень в полу: в окне — у всех; в выгрузке с тайлами бочка несёт её сама, а тень крана
         // «Wild Canvas» поворачивает со стрелой — в полу её нет.
         let barrel = prop("pack:fa|textures/objects/Barrel_Wood_Dark_A_1x1.webp");
@@ -3481,6 +3500,29 @@ mod tests {
         assert_eq!((barrel.floor_shadow(false), barrel.floor_shadow(true)), (true, false));
         assert_eq!((crane.floor_shadow(false), crane.floor_shadow(true)), (true, false));
         assert!(!crane.carries_shadow(), "кран над крышами — своей тени в тайле у него нет");
+    }
+
+    /// Вода считается водой, только где её видно: под снегом, что лёг поверх, и под полом дома
+    /// её нет, а бассейн в комнате — есть. Иначе «Wild Canvas» пускал рябь по паркету.
+    #[test]
+    fn water_under_a_floor_is_not_water() {
+        let mut m = Map::new(12, 12);
+        let at = |mask: &Mask, x: f32, y: f32| mask.get((x * mask::RES as f32) as isize, (y * mask::RES as f32) as isize);
+        let water = m.material_index(Material { name: "Мелководье".into(), paint: Paint::Texture("builtin:water_shallow".into()), vary: true, live: Live::Auto, rot: 0.0 }).unwrap();
+        let cells = |m: &Map, a, b| crate::mask::cells(m.rooms.w, m.rooms.h, a, b);
+        m.paint(Layer::Floor, water, &cells(&m, (0, 0), (11, 11)));
+        // Снег поверх моря, как пишут его готовые карты: вода под ним не стёрта.
+        let mut snow = m.rooms.blank_like();
+        for (k, _) in cells(&m, (0, 0), (3, 3)) {
+            snow.put(k, 255);
+        }
+        m.terrain.push(Coat { material: 7, mask: snow });
+        m.paint(Layer::Rooms, 1, &cells(&m, (6, 6), (10, 10)));
+        m.paint(Layer::Rooms, water, &cells(&m, (8, 8), (8, 8)));
+        let wet = m.material_mask(water);
+        assert_eq!((at(&wet, 5.0, 5.0), at(&wet, 1.5, 1.5)), (255, 0), "под снегом воды нет");
+        assert_eq!((at(&wet, 7.0, 7.0), at(&wet, 8.5, 8.5)), (0, 255), "под досками нет, в бассейне есть");
+        assert_eq!(at(&m.material_mask(1), 7.0, 7.0), 255);
     }
 
     /// Осыпь и трава под ногами — земля: своего тайла нет. Кроне и камню над стенами
@@ -3663,7 +3705,7 @@ mod tests {
         assert_eq!(glow_by_name("set:cyberpunk/objects/Neon_Lamp_Floor_A_1x1.webp"), Some(Glow::Lamp));
         let arcane = Glow::Arcane.params().unwrap();
         assert!(Glow::Alarm.params().unwrap().1 < arcane.1);
-        // Кабели и утопленное — плашмя: под мебелью, без тени, в картинке карты.
+        // Кабели и утопленное — плашмя: под мебелью, без тени.
         for flat in ["set:cyberpunk/objects/Cables_Floor_A_3x1.webp", "pack:fa/objects/Cable_Metal_Gray_A3_1x1.webp", "set:scifi/objects/Sunken_Cryo_Capsule_A_2x1.webp"] {
             assert!(flat_by_name(flat), "{flat}");
             assert_eq!(layer_by_name(flat), 100, "{flat}");
@@ -3813,8 +3855,8 @@ mod tests {
             for k in keys {
                 let t = name_traits(k);
                 assert_eq!(
-                    (t.layer, t.flat, t.canopy, t.bush, t.awning, t.line, t.bridge, t.living, t.hover, t.swing, t.web, t.stairs_shade),
-                    (layer_by_name(k), flat_by_name(k), canopy_by_name(k), bush_by_name(k), awning_by_name(k), line_by_name(k), bridge_by_name(k), living_by_name(k).is_some(), hover_by_name(k), swing_by_name(k), web_by_name(k), k.ends_with("stairs_shade")),
+                    (t.layer, (t.flat, t.floor), t.canopy, t.bush, t.awning, t.line, t.bridge, t.living, t.hover, t.swing, t.web, t.stairs_shade),
+                    (layer_by_name(k), (flat_by_name(k), floor_by_name(k)), canopy_by_name(k), bush_by_name(k), awning_by_name(k), line_by_name(k), bridge_by_name(k), living_by_name(k).is_some(), hover_by_name(k), swing_by_name(k), web_by_name(k), k.ends_with("stairs_shade")),
                     "{k}"
                 );
             }
