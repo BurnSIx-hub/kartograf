@@ -1584,7 +1584,9 @@ impl App {
         let mut pics: HashMap<String, image::RgbaImage> = HashMap::new();
         let map0 = self.export_level(e, 0);
         let size = [map0.width as f32, map0.height as f32];
-        let first_time = time_of(map0);
+        // Свет — сцены, а не пещеры под ней.
+        let maps: Vec<&Map> = (0..e.done.len()).map(|k| self.export_level(e, k)).collect();
+        let first_time = time_of(maps[map::light_floor(&maps)]);
         for (k, img) in e.done.iter().enumerate() {
             let map = self.export_level(e, k);
             layouts.push(export::layout(map, &map.room_edges()));

@@ -38,11 +38,14 @@ impl App {
         }
         self.checkpoint();
         self.sel = None;
-        let owned = self.map.owns_scene();
+        let (owned, led) = (self.map.owns_scene(), self.leads_scene());
         // Улица стала пещерой (а сцену освещает другой этаж) или пещера улицей: прежний свет не про новую постройку.
         let (closed, own) = (self.map.sky == Some(false), self.map.has_own_light());
         let parts = self.levels.iter().enumerate().any(|(k, m)| k != self.level && m.lights_scene());
-        let stale = if plan.kind.sky() { closed && own } else { !closed && !own && parts };
+        let mut others = self.levels.iter().enumerate().filter(|(k, _)| *k != self.level).map(|(_, m)| m);
+        // Новый этаж над тёмной пещерой её темноту лишь унаследовал.
+        let from_cave = self.map.is_bare() && !parts && others.clone().any(|m| m.sky == Some(false)) && others.all(|m| m.own_light != Some(false));
+        let stale = if plan.kind.sky() { closed && own || from_cave } else { !closed && !own && parts };
         if stale {
             self.map.own_light = None;
             self.map.scene_light.clear();
@@ -87,7 +90,8 @@ impl App {
                 self.map.ambience = plan.kind.ambience(&plan.options).to_owned();
                 self.map.indoor = plan.kind.indoor().to_owned();
                 self.map.sky = Some(plan.kind.sky());
-                self.agree_floors(owned);
+                self.map.own_scene = None;
+                self.agree_floors(owned, led);
                 // Руины и покои ярла, которым не хватило места, не построены вовсе.
                 let lead = if matches!(plan.kind, generate::Kind::Ruins | generate::Kind::Jarl) && r.count == 0 { "Не построено" } else { "Построено, но" };
                 self.notice = (!r.warnings.is_empty()).then(|| format!("{lead}: {}", r.warnings.join("; ")));

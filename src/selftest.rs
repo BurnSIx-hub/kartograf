@@ -1935,6 +1935,7 @@ impl SelfTest {
                 self.resume_at = now + 0.3;
             }
             189 => self.snap(ctx, "часть земли"),
+            190 => self.floors_and_the_scene(app),
             _ => {
                 // Дыра в номерах шагов или лишний выход оборвали бы сценарий молча.
                 if cfg!(not(target_arch = "wasm32")) {
@@ -1945,10 +1946,74 @@ impl SelfTest {
         }
         true
     }
+
+    /// Звук, погода и свет у сцены одни, а этажи строят, убирают и отменяют.
+    fn floors_and_the_scene(&mut self, app: &mut App) {
+        use crate::generate::Kind as Build;
+        use crate::plan::{RuinPlace, Season};
+        let build = |app: &mut App, kind, season| {
+            app.generate(&Options { kind, season, ruin_place: RuinPlace::Snow, seed: "этажи".into(), ..Default::default() });
+        };
+        // Звук, погода, свет, звук в комнатах и «только на этом этаже» — снизу вверх.
+        let floors = |app: &App| {
+            let mut root = app.project();
+            let rest = std::mem::take(&mut root.levels);
+            std::iter::once(root).chain(rest).map(|m| format!("{} {} {} {} {:?}", m.ambience, m.weather, m.scene_light, m.indoor, m.own_light)).collect::<Vec<_>>()
+        };
+        let light = |app: &mut App, light: &str| {
+            app.checkpoint();
+            app.map.scene_light = light.into();
+            app.share_scene();
+        };
+        app.new_map(30, 24);
+        build(app, Build::Cave, Season::Summer);
+        let lone = floors(app);
+        app.add_level(true);
+        let bare = floors(app);
+        build(app, Build::Forest, Season::Winter);
+        let built = floors(app);
+        app.undo();
+        let undone = floors(app);
+        app.redo();
+        self.check("лес над пещерой: отмена и повтор меняют сцену на обоих этажах", undone == bare && floors(app) == built, &format!("{bare:?} → {built:?}, отмена {undone:?}, повтор {:?}", floors(app)));
+        light(app, "dim");
+        app.switch_level(0);
+        let before = floors(app);
+        build(app, Build::Forest, Season::Summer);
+        app.undo();
+        self.check("отмена постройки возвращает свет сцены и другим этажам", floors(app) == before, &format!("{before:?} → {:?}", floors(app)));
+        // Команды нейросети в браузерной сборке не живут.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let failed = serde_json::json!({"ops": [{"tool": "set_scene", "arguments": {"own_light": false, "light": "day", "ambience": "town-1"}}, {"tool": "remove", "arguments": {}}]});
+            app.run_tool("batch", &failed);
+            self.check("пачка с ошибкой не оставляет на других этажах чужой сцены", floors(app) == before, &format!("{before:?} → {:?}", floors(app)));
+        }
+        app.switch_level(1);
+        app.remove_level();
+        self.check("лес убрали — в пещере ни его снега, ни звука", floors(app).iter().map(|f| f.replace("dim", "")).collect::<Vec<_>>() == lone, &format!("{lone:?} → {:?}", floors(app)));
+
+        app.new_map(30, 24);
+        build(app, Build::Ruins, Season::Summer);
+        app.add_level(true);
+        build(app, Build::Forest, Season::Summer);
+        app.switch_level(0);
+        build(app, Build::Cave, Season::Summer);
+        let now = floors(app);
+        self.check("руины в снегу стали пещерой — над ней летний лес", now[1].trim_end() == "forest-summer    None" && now[0].starts_with("forest-summer  "), &format!("{now:?}"));
+
+        app.new_map(30, 24);
+        build(app, Build::Cave, Season::Summer);
+        light(app, "dark");
+        app.add_level(true);
+        build(app, Build::Forest, Season::Summer);
+        let lit = crate::export::scene_light(&app.map);
+        self.check("лес над тёмной пещерой — дневной", lit == (true, 0.0) && app.levels[0].scene_light == "dark", &format!("{lit:?}, {:?}", floors(app)));
+    }
 }
 
 /// Последний шаг сценария: новый шаг — новое число.
-const LAST: usize = 189;
+const LAST: usize = 190;
 
 /// Ящик 1×0,6×0,7 клетки: вид сверху и модель рядом, как их кладёт перенос набора CC0.
 /// Картинка и размер в клетках.

@@ -257,8 +257,8 @@ pub const OWN_MODULE: &str = "burn-kartograf";
 
 /// Под открытым небом: лес, город, местность по координатам — не пещера и не
 /// подземелье. Пустой звук места — карта, нарисованная руками: о небе не знаем.
-fn open_sky(map: &Map) -> bool {
-    map.ambience.starts_with("forest-") || map.ambience.starts_with("town-")
+fn open_sky(sound: &str) -> bool {
+    sound.starts_with("forest-") || sound.starts_with("town-")
 }
 
 /// Сухой верх предмета, стоящего в воде: всё ниже ватерлинии (доля `sunk` от низа картинки)
@@ -282,13 +282,13 @@ pub fn dry_part(img: &image::RgbaImage, sunk: f32) -> image::RgbaImage {
 const DIM_DARKNESS: f64 = 0.5;
 
 /// Свет сцены Foundry: включён ли общий свет и насколько сцена притемнена. Выбор карты
-/// (`scene_light`) — прежде догадки по звуку места; он у этажей один, поэтому в пещере со своим светом темно.
+/// (`scene_light`) — прежде догадки по звуку места; у пещеры со своим светом — по её собственному.
 pub fn scene_light(map: &Map) -> (bool, f64) {
     match map.scene_light.as_str() {
         "day" => (true, 0.0),
         "dim" => (true, DIM_DARKNESS),
         "dark" => (false, 0.0),
-        _ => (open_sky(map) && !(map.has_own_light() && map.sky == Some(false)), 0.0),
+        _ => (open_sky(map.light_sound()), 0.0),
     }
 }
 
@@ -303,7 +303,7 @@ fn scene_flags(map: &Map) -> Value {
     if !map.ambience.is_empty() {
         flags[LIVE_MODULE] = json!({"ambience": map.ambience});
         // Под открытым небом — тени облаков «Wild Canvas».
-        if open_sky(map) {
+        if open_sky(&map.ambience) {
             flags[LIVE_MODULE]["clouds"] = json!(0.6);
             flags[LIVE_MODULE]["cloudCover"] = json!(0.5);
         }
@@ -421,13 +421,13 @@ pub fn floor_lights<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Map>
     let levels: Vec<&Map> = levels.collect();
     let at = crate::map::light_floor(&levels);
     let main = levels[at];
-    let (on, darkness) = scene_light(main);
-    scene["environment"] = json!({"darknessLevel": darkness, "globalLight": {"enabled": on}});
+    let (on, common) = scene_light(main);
+    scene["environment"] = json!({"darknessLevel": common, "globalLight": {"enabled": on}});
     scene["flags"][OWN_MODULE]["light"] = json!(main.scene_light);
     for (k, map) in levels.iter().enumerate().filter(|(k, m)| *k != at && m.has_own_light()) {
         let (on, darkness) = scene_light(map);
         scene["levels"][k]["flags"][OWN_MODULE]["light"] = json!(on);
-        if on {
+        if on || darkness != common {
             floor_region(scene, k, "Свет этажа", "adjustDarknessLevel", json!({"mode": 0, "modifier": darkness}));
         }
     }
@@ -3178,7 +3178,8 @@ mod tests {
     #[test]
     fn a_cave_under_a_day_street_is_dark() {
         let street = |light: &str| Map { ambience: "town-1".into(), scene_light: light.into(), sky: Some(true), rooms: crate::mask::Mask::filled(8 * crate::mask::RES, 6 * crate::mask::RES, 255), ..Map::new(8, 6) };
-        let cave = |light: &str, own: Option<bool>| Map { sky: Some(false), own_light: own, ..street(light) };
+        let own = |sound: &str| Some(Box::new(crate::map::OwnScene { ambience: sound.into(), particles: String::new(), weather: String::new(), day: false }));
+        let cave = |light: &str, mine: Option<bool>| Map { sky: Some(false), own_light: mine, own_scene: own("cave-1"), ..street(light) };
         // Свет сцены; флаг `light` каждого этажа; притемнённые области.
         let lit = |maps: [&Map; 2]| {
             let mut s = json!({"levels": [{}, {}], "regions": [], "width": 800, "height": 600, "flags": {}});
@@ -3193,6 +3194,10 @@ mod tests {
         assert_eq!(lit([&cave("dim", Some(true)), &street("day")]), (day.clone(), [Some(true), None], vec![(level_id(0), DIM_DARKNESS)]), "полумрак — выбран на ней");
         assert_eq!(lit([&cave("day", Some(false)), &street("day")]), (day, [None, None], vec![]), "галочка снята — как у сцены");
         assert_eq!(lit([&cave("day", Some(true)), &street("dark")]), ((false, 0.0, "dark".to_owned()), [Some(true), None], vec![(level_id(0), 0.0)]), "светлый подвал ночью");
+        assert_eq!(lit([&cave("", Some(true)), &street("dim")]), ((true, DIM_DARKNESS, "dim".to_owned()), [Some(false), None], vec![(level_id(0), 0.0)]), "темнота пещеры — не полумрак улицы");
+        // Киберпанк звучит городом, и светло в нём так же, есть над ним этажи или нет.
+        let cyber = |mine: Option<bool>| Map { own_scene: None, ..cave("", mine) };
+        assert_eq!([None, Some(true)].map(|mine| scene_light(&cyber(mine))), [(true, 0.0); 2]);
     }
 
     #[test]

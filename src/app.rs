@@ -567,8 +567,8 @@ pub struct App {
     pub cam: Camera,
     fitted: bool,
     /// История: этаж и карта этого этажа до правки.
-    undo: Vec<(usize, Map)>,
-    redo: Vec<(usize, Map)>,
+    undo: Vec<history::Step>,
+    redo: Vec<history::Step>,
     /// Все этажи снизу вверх; на месте текущего — устаревшая копия, живой — `map`.
     pub levels: Vec<Map>,
     pub level: usize,

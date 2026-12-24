@@ -34,12 +34,12 @@ globalThis.ui = { notifications: { warn: (m) => warned.push(m), info() {} } };
 globalThis.game = { scenes: { fromCompendium }, i18n: { format: (k) => k }, modules: new Map() };
 
 const file = process.argv[2] ?? new URL("../foundry/scripts/main.js", import.meta.url);
-const { refresh, weatherByFloor, lightByFloor, chests, rebase, rebaseWorld } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
+const { refresh, weatherByFloor, lightByFloor, chests, rebase, rebaseWorld, settleWorld, dropBaked, freshWorld } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
 
 /** Сцена, что уже стоит в мире. */
 function standing(data) {
   const src = { name: "Дом", weather: "", grid: { size: 100 }, regions: [], tokens: [], ...data };
-  return { ...clone(src), regions: [], dimensions: { sceneX: 0, sceneY: 0 }, toObject: () => clone(src), async update(d) { this.now = clone(d); } };
+  return { ...clone(src), regions: [], dimensions: { sceneX: 0, sceneY: 0 }, toObject: () => clone(src), async update(d) { this.now = clone(d); return this; } };
 }
 async function updated(old, fresh, worlds) {
   const doc = standing(old);
@@ -365,6 +365,8 @@ async function rebuilt(edits, was, now, { grown = 0, size = 100, docs = {}, leve
   return { ...left, walls: got.walls ?? [], lights: got.lights ?? [], tiles: got.tiles ?? [], lost: warned.length };
 }
 const wall = (...c) => [...c, 20, 20, 20, 20, 0];
+/** Остаток стены карты `0_0:w:0`, что лёг на сцену сам по себе. */
+const rest = (...c) => ({ _id: "random", levels: [GROUND], c, move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 0, ds: 0, flags: { [OWN]: { piece: { of: "0_0:w:0", line: wall(...c).concat(0) } } } });
 const edit = (c, more = {}) => ({ c, move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 0, ds: 0, doorSound: "", threshold: null, animation: null, ...more });
 Object.assign(cases, {
   async "правки Boundless находят свои вещи под новыми номерами"() {
@@ -399,7 +401,7 @@ Object.assign(cases, {
     // И наоборот: правили половину, а стена срослась. Остаток — обычными стенами, правая половина открыта дверью.
     const two = await rebuilt({ wallEdits: { [GROUND]: { "1_0:w:0": edit([3000, 40, 2500, 40], { door: 1, dir: 1 }) } }, doorStates: { [`${GROUND}::1_0_w0`]: 1 } }, { [GROUND]: { sectors: halves } }, { [GROUND]: { sectors: long } });
     const doc = (c, more) => ({ _id: "random", levels: [GROUND], c, move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 0, ds: 0, ...more });
-    assert.deepEqual([two.wallEdits[GROUND], two.walls, two.doorStates], [{ "0_0:w:0": null }, [doc([0, 0, 2500, 0]), doc([3000, 40, 2500, 40], { dir: 1, door: 1, ds: 1 })], undefined]);
+    assert.deepEqual([two.wallEdits[GROUND], two.walls, two.doorStates], [{ "0_0:w:0": null }, [rest(0, 0, 2500, 0), doc([3000, 40, 2500, 40], { dir: 1, door: 1, ds: 1 })], undefined]);
     // Соседка по той же прямой и поперечная — ни при чём.
     const cross = { "0_0": { w: [wall(0, 0, 2500, 0), wall(2500, 0, 2600, 0), wall(2500, -100, 2500, 100)] } };
     const three = await rebuilt({ wallEdits: { [GROUND]: { "0_0:w:0": null } } }, { [GROUND]: { sectors: cross } }, { [GROUND]: { sectors: cross } });
@@ -422,7 +424,7 @@ Object.assign(cases, {
     // Убранного и с карты нет — терять нечего.
     assert.equal((await rebuilt({ tileEdits: edits.tileEdits }, { [GROUND]: was }, { [GROUND]: now })).lost, 0);
     assert.equal((await rebuilt({ tileEdits: edits.tileEdits }, {}, { [GROUND]: now })).lost, 1, "что было убрано, уже не узнать");
-    assert.equal((await rebuilt({ doorStates: { [`${GROUND}::0_0_0`]: 1 } }, {}, { [GROUND]: now })).lost, 0);
+    assert.equal((await rebuilt({ doorStates: { [`${GROUND}::0_0_0`]: 1, [`${GROUND}::0_0_1`]: 0 } }, {}, { [GROUND]: now })).lost, 1, "открытая дверь закрылась");
   },
   async "стены, свет и тайлы, что Мастер поставил в мире Boundless, остаются и едут за картой"() {
     const docs = { walls: [{ _id: "mine", c: [0, 0, 100, 0], levels: [GROUND] }, { _id: "krtw0000000000", c: [0, 0, 9, 9] }], lights: [{ _id: "lamp", x: 100, y: 100, elevation: 0 }], tiles: [{ _id: "box", x: 100, y: 100, width: 100, height: 60, elevation: 0 }] };
@@ -430,6 +432,197 @@ Object.assign(cases, {
     assert.deepEqual([got.walls, got.lights, got.tiles], [[{ _id: "mine", c: [50, 0, 100, 0], levels: [GROUND] }], [{ _id: "lamp", x: 100, y: 50, elevation: 0 }], [{ _id: "box", x: 100, y: 50, width: 50, height: 30, elevation: 0 }]]);
     // У обычной сцены стены и свет — с карты.
     assert.equal((await updated({ walls: [{ _id: "mine", c: [0, 0, 1, 1] }] }, {})).walls, undefined);
+  },
+});
+
+// --- Копия мира у сцены ---
+const files = new Map();
+/** Данные Foundry в памяти: `refuse(имя)` — сервер файл не принял. */
+function disk({ refuse = () => false } = {}) {
+  const plainly = (p) => p.split("/").map(decodeURIComponent).join("/");
+  foundry.utils.getRoute = (p) => p;
+  foundry.applications = { apps: { FilePicker: { implementation: {
+    createDirectory: async () => {},
+    upload: async (_, dir, file) => { if (refuse(file.name)) return false; files.set(`${dir}/${file.name}`, await file.text()); return { path: `${dir}/${file.name}` }; },
+  } } } };
+  globalThis.fetch = async (url) => { const text = files.get(plainly(url.split("?")[0])); return { ok: text !== undefined, json: async () => JSON.parse(text) }; };
+}
+const ID = "abcdefgh12345678";
+/** Выгрузка мира в папку `dir`: стены этажей. */
+function exported(dir, ...floors) {
+  const name = (k) => `x_boundless${k ? `_${k + 1}` : ""}.json`;
+  floors.forEach((w, k) => files.set(`${dir}/${name(k)}`, JSON.stringify({ pyramidBaseUrl: `${dir}/x_pyramid`, sectors: { "0_0": { w } }, tiles: [] })));
+  return { flags: { boundless: { enabled: true, manifestUrl: `${dir}/${name(0)}` } }, levels: floors.map((_, k) => ({ ...level(k, k), flags: { boundless: { manifestUrl: `${dir}/${name(k)}` } } })) };
+}
+const placed = (scene) => ({ ...clone(scene), toObject: () => clone(scene) });
+const lines = (m) => m?.sectors["0_0"].w.map((r) => r.slice(0, 4).join());
+/** Что Boundless нарисует по адресам этой сцены. */
+const drawn = (scene) => scene.levels.map((l) => lines(JSON.parse(files.get(decodeURI(l.flags.boundless.manifestUrl).split("?")[0]))));
+const A = [wall(1, 1, 3, 1), wall(5, 5, 9, 5)], B = [wall(7, 7, 8, 7), ...A], UP = [wall(2, 2, 4, 2)];
+Object.assign(cases, {
+  async "обновление мира сорвалось — у сцены и у её дубля карта прежняя, повтор переносит правки верно"() {
+    files.clear();
+    game.scenes = Object.assign([], { fromCompendium });
+    const old = exported("k/a", A, UP);
+    disk();
+    await settleWorld(old, "k/a", ID, null);
+    const stands = placed(old), twin = placed(old);
+    game.scenes = Object.assign([stands, twin], { fromCompendium });
+    disk({ refuse: (name) => name.includes("_2.json") });
+    await assert.rejects(settleWorld(exported("k/a", B, UP), "k/a", ID, stands));
+    assert.deepEqual(drawn(stands), [lines({ sectors: { "0_0": { w: A } } }), ["2,2,4,2"]]);
+    disk();
+    const next = exported("k/a", B, UP), worlds = await settleWorld(next, "k/a", ID, stands);
+    assert.deepEqual([lines(worlds.was.get(GROUND)), lines(worlds.now.get(GROUND))], [["1,1,3,1", "5,5,9,5"], ["7,7,8,7", "1,1,3,1", "5,5,9,5"]]);
+    // Дубль смотрит в прежний файл: ни это, ни следующее обновление его не трогают.
+    game.scenes[0] = placed(next);
+    await settleWorld(exported("k/a", UP, UP), "k/a", ID, game.scenes[0]);
+    assert.deepEqual([drawn(twin)[0], drawn(next)[0]], [["1,1,3,1", "5,5,9,5"], ["7,7,8,7", "1,1,3,1", "5,5,9,5"]]);
+    game.scenes = { fromCompendium };
+  },
+  async "прежняя карта узнаётся и в перенесённой папке, а чужую за неё не принять"() {
+    game.scenes = Object.assign([], { fromCompendium });
+    const former = async (scene, dir) => lines((await settleWorld(exported(dir, B), dir, ID, placed(scene))).was.get(GROUND));
+    // Папку перенесли целиком, с копиями; в имени — знаки, которые в адресе значат другое.
+    files.clear(); disk();
+    const old = exported("k/A#1", A);
+    await settleWorld(old, "k/A#1", ID, null);
+    assert.match(old.flags.boundless.manifestUrl, /^k\/A%231\/scenes\//);
+    for (const [p, text] of [...files]) { files.delete(p); files.set(p.replace("k/A#1/", "k/новая/"), text); }
+    assert.deepEqual(await former(old, "k/новая"), ["1,1,3,1", "5,5,9,5"]);
+    // Файл по адресу сцены — от другого обновления: номера в нём не те.
+    files.clear(); disk();
+    const kept = exported("k/b", A);
+    await settleWorld(kept, "k/b", ID, null);
+    const later = clone(kept);
+    for (const f of [later, ...later.levels]) f.flags.boundless.manifestUrl = f.flags.boundless.manifestUrl.replace(/v=\d+/, "v=5");
+    assert.equal(await former(later, "k/b"), undefined);
+    // Сцену ставил прежний модуль: она смотрит в саму выгрузку, где уже новая карта. Папка со словом `scenes` — не копия.
+    const legacy = exported("worlds/w/scenes/Порт", A);
+    assert.equal(await former(legacy, "worlds/w/scenes/Порт"), undefined);
+    const url = legacy.levels[0].flags.boundless.manifestUrl, held = (w) => { globalThis.Boundless = { manifestCache: new Map([[url, { sectors: { "0_0": { w } } }]]) }; };
+    held(A);
+    assert.deepEqual(await former(legacy, "worlds/w/scenes/Порт"), ["1,1,3,1", "5,5,9,5"], "прежняя осталась в памяти Boundless");
+    held(B);
+    assert.equal(await former(legacy, "worlds/w/scenes/Порт"), undefined, "в памяти уже новая");
+    delete globalThis.Boundless;
+    game.scenes = { fromCompendium };
+  },
+  async "мир заменили обычной сценой — Boundless его больше не рисует, а поставленное Мастером остаётся"() {
+    warned.length = 0;
+    const W = { enabled: true, manifestUrl: "k/a.json", levelId: GROUND, chunkedFog: true, manifestRev: 5, wallEdits: { [GROUND]: { "0_0:w:0": null } } };
+    const walls = [{ _id: "mine", c: [0, 0, 100, 0], levels: [GROUND] }, rest(5, 5, 9, 5)];
+    const now = await updated({ flags: { boundless: W }, walls }, { walls: [{ _id: "krtw1", c: [1, 1, 2, 2] }], lights: [{ _id: "krtl1" }] });
+    assert.deepEqual([now.flags.boundless, now.walls.map((w) => w._id), now.lights.map((l) => l._id), warned.length], [{ chunkedFog: true }, ["krtw1", "mine"], ["krtl1"], 1]);
+    // Картинки сундуков прятал сам модуль — это не потерянные правки Мастера.
+    const said = async (put, ...keys) => {
+      warned.length = 0;
+      await updated({ flags: { boundless: { ...W, wallEdits: {}, tileEdits: { [GROUND]: Object.fromEntries(keys.map((k) => [k, null])) } }, [OWN]: { chestsPut: put } } }, {});
+      return warned.length;
+    };
+    assert.deepEqual([await said([[1, 1, 0], [2, 2, 0]], "t:0", "t:5"), await said([[1, 1, 0]], "t:0", "t:5")], [0, 1]);
+  },
+  async "свет сцены идёт за картой, если на карте он сменился, иначе остаётся настройка Мастера"() {
+    const env = (on, dark = 0) => ({ darknessLevel: dark, globalLight: { enabled: on } });
+    const lit = async (was, now, mine = env(false, 0.7)) => (await updated({ environment: mine, flags: { [OWN]: was } }, { environment: env(...now.lit), flags: { [OWN]: now } })).environment;
+    const kept = env(false, 0.7);
+    // Была одна пещера, сверху построили улицу; и наоборот.
+    assert.deepEqual(await lit({ light: "", lit: [false, 0] }, { light: "", lit: [true, 0] }), env(true));
+    assert.deepEqual(await lit({ light: "", lit: [true, 0] }, { light: "", lit: [false, 0] }), env(false));
+    assert.deepEqual(await lit({ light: "", lit: [true, 0] }, { light: "", lit: [true, 0] }), kept);
+    assert.deepEqual(await lit({ light: "day", lit: [true, 0] }, { light: "dim", lit: [true, 0.5] }), env(true, 0.5));
+    // Прежний модуль света не помнил: судим по звуку места, с которым карта пришла.
+    assert.deepEqual(await lit({ live: { ambience: "cave-1" } }, { light: "", lit: [true, 0] }), env(true));
+    assert.deepEqual(await lit({ live: { ambience: "town-1" } }, { light: "", lit: [true, 0] }), kept);
+    assert.deepEqual(await lit({}, { light: "", lit: [true, 0] }), kept);
+  },
+  async "правки запечены в мир — без согласия Мастера сцена не обновляется"() {
+    let asked = 0, answer;
+    foundry.applications = { api: { DialogV2: { wait: async () => { asked++; return answer; } } } };
+    const baked = { flags: { boundless: { manifestRev: 5 } } };
+    assert.deepEqual([await dropBaked({ flags: {} }), asked], [true, 0]);
+    for (const [a, go] of [["ok", true], ["cancel", false], [null, false]]) { answer = a; assert.equal(await dropBaked(baked), go); }
+  },
+  "сцена та же, а мир новый — Boundless забывает прежние картинки земли"() {
+    let forgot = 0;
+    globalThis.Boundless = { clearSceneCache: () => forgot++ };
+    const show = (id, ...urls) => { canvas = { scene: { id, flags: {}, levels: urls.map((manifestUrl) => ({ flags: { boundless: { manifestUrl } } })) } }; freshWorld(); return forgot; };
+    globalThis.canvas = {};
+    assert.deepEqual([show("a", "x?v=1", "y?v=1"), show("a", "x?v=1", "y?v=1"), show("a", "x?v=1", "y?v=2"), show("b", "z"), show("b", "z")], [0, 0, 1, 1, 1]);
+    delete globalThis.Boundless;
+  },
+  async "две стены на одной линии: правка одной не задевает другую"() {
+    // Полог палатки: изнутри видно, снаружи нет.
+    const line = [100, 100, 200, 100], inner = [...line, 20, 10, 10, 10, 2], outer = [...line, 20, 20, 20, 20, 1];
+    const world = (...w) => ({ [GROUND]: { sectors: { "0_0": { w } } } });
+    const after = async (edits, now, was = world(inner, outer)) => { const r = await rebuilt({ wallEdits: { [GROUND]: edits } }, was, now); return [r.wallEdits?.[GROUND], r.walls, r.lost]; };
+    const door = edit(line, { door: 1 });
+    assert.deepEqual(await after({ "0_0:w:1": null }, world(inner, outer)), [{ "0_0:w:1": null }, [], 0]);
+    assert.deepEqual(await after({ "0_0:w:0": null, "0_0:w:1": door }, world(outer, inner)), [{ "0_0:w:1": null, "0_0:w:0": door }, [], 0]);
+    // Убранную убрали и с карты — вторая цела. Свойства одинокой стены сменили — это всё та же стена.
+    assert.deepEqual(await after({ "0_0:w:1": null }, world(inner)), [undefined, [], 0]);
+    assert.deepEqual(await after({ "0_0:w:0": null }, world(outer), world(inner)), [{ "0_0:w:0": null }, [], 0]);
+    // Одинаковые, внахлёст: убрана одна, вторая закрывает своё.
+    const twins = world(wall(0, 0, 1000, 0), wall(500, 0, 1500, 0));
+    assert.deepEqual(await after({ "0_0:w:0": null }, twins, twins), [{ "0_0:w:0": null }, [], 0]);
+    // Правка без отрезка Boundless не понимает: не роняет обновление и не переносится.
+    assert.deepEqual(await after({ "0_0:w:0": { door: 1 } }, world(inner)), [undefined, [], 0]);
+  },
+  async "остаток разрезанной стены — всё ещё стена карты"() {
+    const halves = { [GROUND]: { sectors: { "0_0": { w: [wall(0, 0, 2500, 0)] }, "1_0": { w: [wall(2500, 0, 3000, 0)] } } } }, whole = { [GROUND]: { sectors: { "0_0": { w: [wall(0, 0, 3000, 0)] } } } }, none = { [GROUND]: { sectors: {} } };
+    const cut = { wallEdits: { [GROUND]: { "0_0:w:0": null } } }, left = rest(0, 0, 2500, 0);
+    const one = await rebuilt({ wallEdits: { [GROUND]: { "1_0:w:0": null } } }, halves, whole);
+    assert.deepEqual([one.wallEdits, one.walls], [cut.wallEdits, [left]]);
+    const next = async (now, walls = [left]) => { const r = await rebuilt(cut, whole, now, { docs: { walls } }); return [r.wallEdits?.[GROUND], r.walls, r.lost]; };
+    assert.deepEqual(await next(whole), [{ "0_0:w:0": null }, [left], 0], "карта та же — и остаток тот же");
+    assert.deepEqual(await next(halves), [{ "1_0:w:0": null }, [], 0], "разрезало обратно — остаток снова на карте");
+    assert.deepEqual(await next(none), [undefined, [], 0], "стены на карте нет — нет и остатка");
+    // Остаток, что Мастер поправил или убрал, — его дело.
+    const door = { ...left, door: 1 };
+    assert.deepEqual(await next(halves, [door]), [{ "0_0:w:0": null, "1_0:w:0": null }, [door], 0]);
+    assert.deepEqual(await next(halves, []), [{ "0_0:w:0": null, "1_0:w:0": null }, [], 0]);
+  },
+  async "правка вещи, которой больше нет, не ложится на соседку"() {
+    const fire = [150, 150, 40, 20, "#ff8800", 0.5, "torch"], glow = [150, 150, 10, 5, "#0000ff", 0.2, ""], by = (l, d) => [l[0] + d, ...l.slice(1)];
+    const lamps = (...l) => ({ [GROUND]: { sectors: { "0_0": { l } } } }), off = (k) => ({ lightEdits: { [GROUND]: { [`0_0:l:${k}`]: null } } });
+    const lit = async (edits, was, now) => (await rebuilt(edits, was, now)).lightEdits?.[GROUND];
+    assert.equal(await lit(off(0), lamps(fire, glow), lamps(glow)), undefined);
+    assert.deepEqual(await lit(off(1), lamps(fire, by(fire, 8)), lamps(fire, by(fire, 8))), { "0_0:l:1": null }, "одинаковые лампы рядом");
+    // Лампу на карте перекрасили и сдвинули на волос — это она же.
+    assert.deepEqual(await lit(off(0), lamps(fire), lamps(by([...fire.slice(0, 4), "#ffffff", 0.5, "torch"], 5))), { "0_0:l:0": null });
+    const box = { src: "k/crate.webp", x: 100, y: 100, w: 100, h: 100 }, cloth = { ...box, src: "k/cloth.webp" };
+    const tiles = (...t) => ({ [GROUND]: { sectors: {}, tiles: t } }), gone = (k) => ({ tileEdits: { [GROUND]: { [`t:${k}`]: null } } });
+    assert.equal((await rebuilt(gone(0), tiles(box, cloth), tiles(cloth))).tileEdits, undefined);
+    assert.deepEqual((await rebuilt(gone(1), tiles(box, { ...box, x: 106 }), tiles(box, { ...box, x: 106 }))).tileEdits, gone(1).tileEdits);
+  },
+  async "передвинутая тележка едет по рельсам новой карты, а звук играет из новой папки"() {
+    const live = (x) => ({ [LIVE]: { rail: { path: [[x, 150], [x + 750, 150]] } }, other: { a: 1 } });
+    const cart = (x) => ({ src: "k/cart.webp", x: x - 50, y: 100, w: 100, h: 100, flags: live(x) }), tune = (d) => ({ "0_0": { s: [[100, 100, 20, `${d}/fire.ogg`]] } });
+    const moved = { ...cart(150), x: 160, anchorX: 0.5, anchorY: 0.5, y: 150, flags: { ...live(150), other: { a: 2 } } };
+    const got = await rebuilt({ tileEdits: { [GROUND]: { "t:0": moved } }, soundEdits: { [GROUND]: { "0_0:s:0": { x: 100, y: 100, path: "old/fire.ogg" } } } },
+      { [GROUND]: { sectors: tune("old"), tiles: [cart(150)] } }, { [GROUND]: { sectors: { "0_0": { s: [[600, 100, 20, "new/fire.ogg"]] } }, tiles: [cart(650)] } }, { grown: 5 });
+    assert.deepEqual(got.tileEdits[GROUND]["t:0"], { ...moved, x: 660, flags: { ...live(650), other: { a: 2 } } });
+    assert.deepEqual(got.soundEdits[GROUND], { "0_0:s:0": { x: 600, y: 100, path: "new/fire.ogg" } });
+  },
+  async "картинку сундука Мастер убрал или передвинул до Gridventory — так и остаётся"() {
+    const { scene, made, U } = chestScene([]);
+    const box = (x) => ({ src: "k/chest.webp", x, y: 100, w: 100, h: 100, flags: { [OWN]: { chest: {} } } });
+    foundry.utils.getRoute = (p) => p;
+    let ok = true;
+    globalThis.fetch = async () => ({ ok, json: async () => ({ tiles: [box(100), box(300), box(500)] }) });
+    scene.tiles = [];
+    scene.flags.boundless = { enabled: true, tileEdits: { [U]: { "t:0": null, "t:1": { ...box(300), x: 900 } } } };
+    scene.levels[1].flags.boundless = { manifestUrl: "k/b.json" };
+    // Манифест не прочёлся — о сундуках не судим, память цела.
+    ok = false;
+    scene.flags[OWN].chestsPut = [[9, 9, 7]];
+    withGridventory(made, scene);
+    await assert.rejects(chests(scene));
+    assert.deepEqual([made, scene.flags[OWN].chestsPut], [[], [[9, 9, 7]]]);
+    ok = true;
+    await chests(scene);
+    assert.deepEqual([made, scene.flags[OWN].chestsPut], [[[900, U], [500, U]], [[1.5, 1.5, 7], [3.5, 1.5, 7], [5.5, 1.5, 7]]]);
+    game.modules.delete("gridventory");
   },
 });
 

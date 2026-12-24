@@ -12,6 +12,13 @@ fn step_weight(m: &Map) -> usize {
     m.props.len() * size_of::<Prop>() + m.walls.iter().map(|w| size_of::<Wall>() + w.points.len() * 8).sum::<usize>() + m.portals.len() * size_of::<Portal>() + m.paths.iter().map(|p| p.points.len() * 8 + 64).sum::<usize>()
 }
 
+/// Шаг отмены: этаж, каким он был, и настройки сцены на всех — правка одного этажа меняет их и у других.
+pub(super) struct Step {
+    level: usize,
+    map: Map,
+    scenes: Vec<map::Scene>,
+}
+
 impl App {
     /// Запомнить карту перед правкой.
     pub fn checkpoint(&mut self) {
@@ -27,12 +34,13 @@ impl App {
         // Сжать правленые куски масок до копии: копия делит с картой все нетронутые
         // куски, и шаг отмены стоит столько, сколько правили, а не вся карта.
         self.map.compact();
-        self.undo.push((self.level, self.map.clone()));
+        let step = Step { level: self.level, map: self.map.clone(), scenes: self.scenes() };
+        self.undo.push(step);
         // Предел — и по числу шагов, и по памяти: списки предметов, стен, дверей
         // копируются в каждый шаг целиком.
-        let mut weight: usize = self.undo.iter().map(|(_, m)| step_weight(m)).sum();
+        let mut weight: usize = self.undo.iter().map(|s| step_weight(&s.map)).sum();
         while self.undo.len() > HISTORY || (weight > HISTORY_BYTES && self.undo.len() > 1) {
-            weight -= step_weight(&self.undo[0].1);
+            weight -= step_weight(&self.undo[0].map);
             self.undo.remove(0);
         }
         self.redo.clear();
@@ -46,22 +54,44 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        if let Some((level, prev)) = self.undo.pop() {
-            // Правка была на другом этаже — сначала туда.
-            self.switch_level(level);
-            self.redo.push((level, std::mem::replace(&mut self.map, prev)));
-            self.share_scene();
-            self.after_history();
+        if let Some(step) = self.undo.pop() {
+            let back = self.take_step(step);
+            self.redo.push(back);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some((level, next)) = self.redo.pop() {
-            self.switch_level(level);
-            self.undo.push((level, std::mem::replace(&mut self.map, next)));
-            self.share_scene();
-            self.after_history();
+        if let Some(step) = self.redo.pop() {
+            let back = self.take_step(step);
+            self.undo.push(back);
         }
+    }
+
+    /// Вернуть карту к шагу; ответ — шаг обратно.
+    fn take_step(&mut self, step: Step) -> Step {
+        // Правка была на другом этаже — сначала туда.
+        self.switch_level(step.level);
+        let scenes = self.scenes();
+        let back = Step { level: step.level, map: std::mem::replace(&mut self.map, step.map), scenes };
+        for (k, scene) in step.scenes.into_iter().enumerate().filter(|(k, _)| *k != self.level) {
+            self.levels[k].put_scene(scene);
+        }
+        self.after_history();
+        back
+    }
+
+    /// Настройки сцены на этажах; у открытого они в его карте.
+    fn scenes(&self) -> Vec<map::Scene> {
+        self.levels.iter().map(Map::scene).collect()
+    }
+
+    /// Все этажи разом, открытый — на своём месте в списке; второе — его номер.
+    fn with_floors<R>(&mut self, f: impl FnOnce(&mut [Map], usize) -> R) -> R {
+        let at = self.level;
+        std::mem::swap(&mut self.map, &mut self.levels[at]);
+        let r = f(&mut self.levels, at);
+        std::mem::swap(&mut self.map, &mut self.levels[at]);
+        r
     }
 
     /// Перейти на этаж `k`: живая карта уходит на своё место в списке.
@@ -96,9 +126,7 @@ impl App {
     pub fn share_scene(&mut self) {
         let at = self.level;
         if self.levels.len() > 1 {
-            std::mem::swap(&mut self.map, &mut self.levels[at]);
-            map::part_light(&mut self.levels);
-            std::mem::swap(&mut self.map, &mut self.levels[at]);
+            self.with_floors(|all, _| map::part_light(all));
         }
         for (k, other) in self.levels.iter_mut().enumerate() {
             if k != at {
@@ -111,14 +139,16 @@ impl App {
     }
 
     /// Открытый этаж построил генератор: чьи теперь звук, погода и свет у сцены ([`map::agree`]).
-    /// `owned` — она и до постройки была по нему.
-    pub(super) fn agree_floors(&mut self, owned: bool) {
-        let at = self.level;
+    /// `owned` — она и до постройки была по нему, `led` — по нему она и шла ([`Self::leads_scene`]).
+    pub(super) fn agree_floors(&mut self, owned: bool, led: bool) {
         if self.levels.len() > 1 {
-            std::mem::swap(&mut self.map, &mut self.levels[at]);
-            map::agree(&mut self.levels, owned.then_some(at));
-            std::mem::swap(&mut self.map, &mut self.levels[at]);
+            self.with_floors(|all, at| map::agree(all, owned.then_some(at), led));
         }
+    }
+
+    /// Сцена — по открытому этажу ([`map::leads`]).
+    pub(super) fn leads_scene(&mut self) -> bool {
+        self.with_floors(|all, at| map::leads(all, at))
     }
 
     /// Свет открытого этажа — свой или, как у прочих, один на сцену.
@@ -149,7 +179,15 @@ impl App {
         if self.levels.len() < 2 {
             return;
         }
+        let led = self.leads_scene();
         map::drop_floor(&mut self.levels, self.level);
+        if led {
+            map::agree(&mut self.levels, None, true);
+        }
+        // Единственному этажу делить сцену не с кем.
+        if let [one] = &mut self.levels[..] {
+            (one.own_light, one.own_scene) = (None, None);
+        }
         self.level = self.level.min(self.levels.len() - 1);
         self.map = self.levels[self.level].clone();
         self.undo.clear();

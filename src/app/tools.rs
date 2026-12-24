@@ -16,7 +16,7 @@ pub enum Waiting {
 }
 
 /// Готовый ответ или ожидание.
-enum Out {
+pub(crate) enum Out {
     Done(Result<Value, String>),
     Wait(Waiting),
 }
@@ -178,7 +178,7 @@ impl App {
             .ok_or(format!("нет ассета «{name}» — найдите ключ через find_assets"))
     }
 
-    fn run_tool(&mut self, tool: &str, a: &Value) -> Out {
+    pub(crate) fn run_tool(&mut self, tool: &str, a: &Value) -> Out {
         let r = match tool {
             "map_info" => {
                 let mut info = self.tool_info();
