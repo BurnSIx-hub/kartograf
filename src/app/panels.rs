@@ -257,6 +257,7 @@ impl App {
         if light != self.map.scene_light {
             self.checkpoint();
             self.map.scene_light = light;
+            self.map.built_light = false;
             self.share_scene();
         }
         ui.separator();

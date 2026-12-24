@@ -103,7 +103,7 @@ impl App {
 
     pub fn add_level(&mut self, above: bool) {
         let mut fresh = self.map.new_level();
-        fresh.floor = self.levels.iter().map(|m| m.floor).max().unwrap_or(0) + 1;
+        fresh.floor = map::next_floor(&self.levels);
         let at = if above { self.level + 1 } else { self.level };
         self.levels[self.level] = self.map.clone();
         self.levels.insert(at, fresh);
@@ -118,7 +118,7 @@ impl App {
         if self.levels.len() < 2 {
             return;
         }
-        self.levels.remove(self.level);
+        map::drop_floor(&mut self.levels, self.level);
         self.level = self.level.min(self.levels.len() - 1);
         self.map = self.levels[self.level].clone();
         self.undo.clear();

@@ -1454,6 +1454,7 @@ impl App {
         }
         if let Some(v) = light {
             m.scene_light = v;
+            m.built_light = false;
         }
         if let Some(v) = particles {
             m.particles = v;

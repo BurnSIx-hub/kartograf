@@ -80,12 +80,15 @@ impl App {
             return Err(format!("район {x0},{y0}–{x1},{y1} пустой: карта {}×{}", self.map.width, self.map.height));
         }
         let (w, h) = (x1 - x0, y1 - y0);
+        self.start_export(dir, format!("{name} {x0},{y0}–{x1},{y1}"), px, quit);
         let mut maps = Vec::new();
         let mut edges = Vec::new();
         for k in 0..self.levels.len() {
             let src = if k == self.level { &self.map } else { &self.levels[k] };
-            // Мост у края района решает и за лужу под ним: смотрим на всю карту, метим в вырезанном.
-            let bound = floor_bound(src, false, self.settings.export_3d);
+            // Мост у края района решает и за лужу под ним: `floor_props` — по всей карте, метим в вырезанном.
+            // Карту ради меток копируем, только если такая вещь в районе есть.
+            let frame = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+            let bound: Vec<usize> = self.export.iter().filter_map(|e| e.floor_props.get(k)).flatten().copied().filter(|&i| crate::grid::touch(&crate::grid::bounds(&src.props[i].corners()), &frame)).collect();
             maps.push(if bound.is_empty() {
                 src.crop(x0, y0, w, h)
             } else {
@@ -95,7 +98,6 @@ impl App {
             });
             edges.push(export::clip_segments(&src.room_edges(), [x0 as f32, y0 as f32, x1 as f32, y1 as f32], [-(x0 as f32), -(y0 as f32)]));
         }
-        self.start_export(dir, format!("{name} {x0},{y0}–{x1},{y1}"), px, quit);
         let px = export::fit_px(w, h, px);
         if let Some(e) = &mut self.export {
             e.px = px;
@@ -282,8 +284,10 @@ impl App {
         }
         // Кладку стены разворачивает и подсовывает под соседнюю то, что у её конца: у дальних
         // кусков той же стены в отпечатке этого нет.
-        for ends in self.wall_ends().iter() {
+        let ends = self.wall_ends();
+        for (wall, ends) in self.map.walls.iter().zip(ends.iter()).filter(|(_, ends)| **ends != Default::default()) {
             ends.hash(&mut h);
+            wall.points.iter().for_each(|p| p.map(f32::to_bits).hash(&mut h));
         }
         // Что из плоского осталось рисунком пола: решает мост или помост рядом, а не сама вещь.
         if let Some(bound) = e.floor_props.get(self.level) {
@@ -1530,15 +1534,19 @@ pub(super) fn floor_bound(map: &Map, view3d: bool, three_d: bool) -> std::collec
     }
     let ground = three_d.then(|| crate::ground3d::ground(map, None, &|_| None, &|_| true).0).filter(|g| g.relief.is_some() || !g.blocks.is_empty());
     let order = |i: usize| (map.props[i].layer(), i);
-    let mut drawn: Vec<usize> = (0..map.props.len()).filter(|&i| map.props[i].in_ground() || map::name_traits(&map.props[i].asset).bridge).collect();
+    // Рамка по осям — первой: на огромной карте таких пар миллионы.
+    let shape = |i: usize| {
+        let quad = map.props[i].corners();
+        (order(i), crate::grid::bounds(&quad), quad)
+    };
+    let mut drawn: Vec<_> = (0..map.props.len()).filter(|&i| map.props[i].in_ground() || map::name_traits(&map.props[i].asset).bridge).map(shape).collect();
     flats.sort_by_key(|&i| std::cmp::Reverse(order(i)));
     let mut out = std::collections::HashSet::new();
     for i in flats {
-        let p = &map.props[i];
-        let quad = p.corners();
-        if drawn.iter().any(|&o| order(o) > order(i) && quads_overlap(&quad, &map.props[o].corners())) || ground.as_ref().is_some_and(|g| !lies_flat(g, &quad)) {
+        let (at, frame, quad) = shape(i);
+        if drawn.iter().any(|(o, near, q)| *o > at && crate::grid::touch(near, &frame) && quads_overlap(&quad, q)) || ground.as_ref().is_some_and(|g| !lies_flat(g, &quad)) {
             out.insert(i);
-            drawn.push(i);
+            drawn.push((at, frame, quad));
         }
     }
     out

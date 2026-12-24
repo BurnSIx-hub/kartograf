@@ -153,6 +153,31 @@ Object.assign(cases, {
     const flat = await updated(old, { levels: undefined });
     assert.deepEqual(flat.tokens.map((t) => [t.level, t.elevation]), [["defaultLevel0000", 0], ["defaultLevel0000", 0]]);
   },
+  async "область через несколько этажей ужимается до оставшихся, а не пропадает"() {
+    const L = ["defaultLevel0000", "kartografLevel01", "kartografLevel02"];
+    /** Область `[низ, верх]` на этажах `on` после того, как из трёх этажей остались `floors`. */
+    const after = async (floors, range, on = []) => {
+      const region = { _id: "Abc123", shapes: [], levels: on.map((k) => L[k]), elevation: { bottom: range[0], top: range[1] } };
+      const now = await updated({ levels: [level(0, 0), level(1, 1), level(2, 2)], regions: [region] }, { levels: floors.map((f, k) => level(k, f)) });
+      const { levels, elevation: e } = now.regions[0];
+      return [[e.bottom, e.top], levels.map((id) => L.indexOf(id))];
+    };
+    // Верхний убран: потолок первого этажа — его, а не следующего.
+    assert.deepEqual(await after([0], [0, 10]), [[0, 10], []]);
+    assert.deepEqual(await after([0], [5, 10]), [[5, 10], []]);
+    assert.deepEqual(await after([0, 1], [5, 24]), [[5, 19], []]);
+    // Средний убран.
+    assert.deepEqual(await after([0, 2], [5, 14], [0, 1]), [[5, 9], [0]]);
+    assert.deepEqual(await after([0, 2], [12, 25], [1, 2]), [[10, 15], [1]]);
+    assert.deepEqual(await after([0, 2], [0, 29]), [[0, 19], []]);
+    assert.deepEqual(await after([0, 2], [12, 15]), [[2, 5], []]);
+    // Нижний убран, а между прочими встал новый.
+    assert.deepEqual(await after([1, 3, 2], [5, 25]), [[0, 25], []]);
+    // Без края — без края.
+    assert.deepEqual(await after([0, 2], [12, null], [1, 2]), [[10, null], [1]]);
+    assert.deepEqual(await after([0], [null, 14]), [[null, 9], []]);
+    assert.deepEqual(await after([0], [null, null], [0, 1, 2]), [[null, null], [0]]);
+  },
   async "этажи те же — ничего не сдвинулось"() {
     const token = { _id: "a", level: "kartografLevel01", elevation: 12 };
     for (const was of [[level(0), level(1)], [level(0, 0), level(1, 1)]]) {

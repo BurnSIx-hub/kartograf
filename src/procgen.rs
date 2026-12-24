@@ -1264,8 +1264,10 @@ fn clear(m: &mut Map) {
     m.rails.clear();
     m.shade = None;
     m.relief = None;
-    // Свет — по месту: дневной от прежних руин остался бы и в подземелье.
-    m.scene_light.clear();
+    // День от прежних руин остался бы и в подземелье; выбранный человеком свет — его.
+    if std::mem::take(&mut m.built_light) {
+        m.scene_light.clear();
+    }
     m.shadows = Shadows { on: true, angle: 45.0, dist: 0.7, blur: 0.3, opacity: 0.6, fade: 0.7, ..Shadows::default() };
 }
 

@@ -132,7 +132,8 @@ async function toScene(files, update) {
     if (!r?.path) throw new Error(`${f.path}: Foundry не принял файл`);
   }
   if (!scene) return;
-  return applyScene(scene, update ? game.scenes.get(offeredScene) ?? lastScene() : null);
+  // Предложенную сцену за время выгрузки удалили — новая, а не чужая последняя.
+  return applyScene(scene, update ? (offeredScene ? game.scenes.get(offeredScene) : lastScene()) : null);
 }
 
 // Новая сцена — в папку «Картограф», вне меню навигации; поверх старой — её
@@ -360,7 +361,7 @@ function dropModel(mine, scene) {
 // Этажи сцены снизу вверх. Номер этажа (флаг `floor` уровня) у него один на всю жизнь карты, а id
 // уровня — по порядку: добавили погреб — и прежний id первого этажа достался погребу. Сцена
 // прежних выгрузок номеров не знает: там номер — порядок снизу. Нет уровней — этаж один.
-const floorsOf = (levels) => (levels?.length ? levels.map((l) => ({ id: l._id, floor: l.flags?.[MODULE_ID]?.floor, bottom: l.elevation?.bottom ?? 0 })) : [{ id: "defaultLevel0000", bottom: 0 }])
+const floorsOf = (levels) => (levels?.length ? levels.map((l) => ({ id: l._id, floor: l.flags?.[MODULE_ID]?.floor, bottom: l.elevation?.bottom ?? 0, top: l.elevation?.top })) : [{ id: "defaultLevel0000", bottom: 0 }])
   .sort((a, b) => a.bottom - b.bottom)
   .map((l, k) => ({ ...l, floor: l.floor ?? k }));
 
@@ -373,12 +374,28 @@ function refloor(mine, scene, kept) {
     let to = same[k];
     for (let d = 1; !to && d < before.length; d++) to = same[k - d] ?? same[k + d];
     to ??= after[0];
-    return { from: b.id, id: to.id, bottom: b.bottom, shift: to.bottom - b.bottom };
+    return { from: b.id, id: to.id, gone: !same[k], bottom: b.bottom, shift: to.bottom - b.bottom, to };
   });
   const split = before.length === 1 && after.length > 1;
   if (!split && moves.every((m) => m.from === m.id && !m.shift)) return;
   const of = (id) => moves.find((m) => m.from === id);
   const at = (z) => moves.findLast((m) => m.bottom <= z) ?? moves[0];
+  // Область может идти через несколько этажей: низ едет со своим, верх — со своим (потолок этажа — ещё
+  // его, а не следующего). Крайний этаж убран — область ужимается до оставшихся, убраны все — едет целиком.
+  const stretch = ({ bottom, top }, only) => {
+    const up = (z, m) => (typeof z === "number" ? z + m.shift : z);
+    const whole = (m) => ({ bottom: up(bottom, m), top: up(top, m) });
+    if (only) return whole(only);
+    const first = typeof bottom === "number" ? Math.max(moves.findLastIndex((m) => m.bottom <= bottom), 0) : 0;
+    const last = typeof top === "number" ? Math.max(moves.findLastIndex((m) => m.bottom < top), first) : moves.length - 1;
+    const left = moves.slice(first, last + 1).filter((m) => !m.gone);
+    if (!left.length) return whole(moves[first]);
+    const [low, high] = [left[0], left.at(-1)];
+    return {
+      bottom: low === moves[first] || typeof bottom !== "number" ? up(bottom, low) : low.to.bottom,
+      top: high === moves[last] || typeof top !== "number" ? up(top, high) : high.to.top ?? up(top, high)
+    };
+  };
   for (const t of kept.tokens) {
     const m = of(t.level) ?? at(t.elevation ?? 0);
     t.level = m.id;
@@ -393,13 +410,15 @@ function refloor(mine, scene, kept) {
   for (const k of [...KEEP, "regions"]) {
     if (k === "tokens") continue;
     for (const d of kept[k]) {
-      const own = (d.levels ?? []).map(of).filter(Boolean);
-      const lift = (z) => (typeof z === "number" ? z + ((own.length === 1 && own[0]) || at(z)).shift : z);
+      const was = (d.levels ?? []).map(of).filter(Boolean), left = was.filter((m) => !m.gone);
+      // Была на нескольких этажах, и какой-то убрали — остаётся на прочих.
+      const own = left.length ? left : was;
+      const only = was.length === 1 ? was[0] : null;
       if (own.length) d.levels = [...new Set(own.map((m) => m.id))];
       // Этаж был один, и вещь к нему не привязана: на новых этажах её не было.
       else if (split) d.levels = [moves[0].id];
-      if (d.elevation && typeof d.elevation === "object") Object.assign(d.elevation, { bottom: lift(d.elevation.bottom), top: lift(d.elevation.top) });
-      else d.elevation = lift(d.elevation);
+      if (d.elevation && typeof d.elevation === "object") Object.assign(d.elevation, stretch(d.elevation, only));
+      else if (typeof d.elevation === "number") d.elevation += (only ?? at(d.elevation)).shift;
     }
   }
 }

@@ -1163,7 +1163,10 @@ pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
     let place = p.options.ruin_place;
     let (w, h) = (m.width as f32, m.height as f32);
     m.shadows = Shadows { on: true, ..Shadows::default() };
-    m.scene_light = "day".into();
+    if m.scene_light.is_empty() {
+        m.scene_light = "day".into();
+        m.built_light = true;
+    }
     let mut d = Dice::new(&p.seed, "план");
     let (plan, frame, spare) = match choose(p, [m.width, m.height], &mut d) {
         Ok(found) => found,
@@ -1307,16 +1310,18 @@ mod tests {
         }
     }
 
-    /// День остаётся при руинах: подземелье на той же карте снова тёмное.
+    /// День остаётся при руинах: подземелье на той же карте снова тёмное. Выбранное человеком — его.
     #[test]
     fn daylight_goes_away_with_the_ruins() {
-        let mut m = Map::new(30, 24);
-        let mut lit = |kind| {
+        let lit = |m: &mut Map, kind| {
             let p = Plan::random(&Options { kind, seed: "свет".into(), ..Default::default() }, [30, 24]);
-            build(&mut m, &p, 0, Palette::builtin()).unwrap();
+            build(m, &p, 0, Palette::builtin()).unwrap();
             m.scene_light.clone()
         };
-        assert_eq!([lit(Kind::Ruins), lit(Kind::Dungeon)], ["day", ""]);
+        let mut m = Map::new(30, 24);
+        assert_eq!([Kind::Ruins, Kind::Ruins, Kind::Dungeon].map(|k| lit(&mut m, k)), ["day", "day", ""]);
+        m.scene_light = "dark".into();
+        assert_eq!([Kind::Ruins, Kind::Dungeon].map(|k| lit(&mut m, k)), ["dark", "dark"]);
     }
 
     /// Готовая карта проходит свою же «Проверку»: ничего не свисает, не слиплось и не заткнуло проход.

@@ -42,7 +42,7 @@ impl App {
             let mut fresh = Map::new(size[0], size[1]);
             fresh.materials = self.map.materials.clone();
             fresh.wall_style = self.map.wall_style.clone();
-            fresh.floor = self.map.floor;
+            (fresh.floor, fresh.gone_floor) = (self.map.floor, self.map.gone_floor);
             self.map = fresh;
             self.fitted = false;
         }

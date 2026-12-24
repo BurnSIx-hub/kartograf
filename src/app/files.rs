@@ -141,6 +141,8 @@ impl App {
         self.outline_cache.clear();
         self.outline_last.clear();
         self.roof_jobs.clear();
+        // У этажей под открытым — свои.
+        self.under.clear();
         self.check.forget();
     }
 

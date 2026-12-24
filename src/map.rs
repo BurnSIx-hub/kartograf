@@ -2272,6 +2272,19 @@ fn ground_floor(n: &u32) -> bool {
     *n == 0
 }
 
+/// Номер новому этажу: таких ещё не было — ни у нынешних этажей, ни у убранных.
+pub fn next_floor(floors: &[Map]) -> u32 {
+    floors.iter().map(|m| m.floor.max(m.gone_floor)).max().unwrap_or(0) + 1
+}
+
+/// Убрать этаж `k`, запомнив его номер: достанься он новому — фишки с убранного этажа модуль
+/// Foundry перенёс бы на новый.
+pub fn drop_floor(floors: &mut Vec<Map>, k: usize) {
+    let last = next_floor(floors) - 1;
+    floors.remove(k);
+    floors.iter_mut().for_each(|m| m.gone_floor = last);
+}
+
 /// Номера этажей ([`Map::floor`]) без повторов: первый с таким номером остаётся при своём,
 /// прочим — следующие свободные. У старой карты все нули, и выходит порядок снизу: 0, 1, 2…
 pub fn number_floors(floors: &mut [Map]) {
@@ -2327,6 +2340,9 @@ pub struct Map {
     /// места. Отдельно от звука: станция гудит как станция, а светло в ней или темно — выбор карты.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scene_light: String,
+    /// Свет поставил генератор (день у руин), а не человек: с новой постройкой он уходит.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub built_light: bool,
     /// Течение воды в «Wild Canvas», клеток в секунду: корабль на ходу стоит, а
     /// вода уходит мимо борта, за кормой след. 0 — вода стоит.
     #[serde(default, skip_serializing_if = "still")]
@@ -2352,6 +2368,9 @@ pub struct Map {
     /// номеров нет — их даёт [`number_floors`].
     #[serde(default, skip_serializing_if = "ground_floor")]
     pub floor: u32,
+    /// Самый большой номер, что был у этажей карты до того, как какой-то из них убрали; одно на все этажи.
+    #[serde(default, skip_serializing_if = "ground_floor")]
+    pub gone_floor: u32,
     pub width: u32,
     pub height: u32,
     pub materials: Vec<Material>,
@@ -2558,12 +2577,14 @@ impl Map {
             ambience: String::new(),
             indoor: String::new(),
             scene_light: String::new(),
+            built_light: false,
             current: 0.0,
             drift: drift_down(),
             flows: Vec::new(),
             rails: Vec::new(),
             origin: [0, 0],
             floor: 0,
+            gone_floor: 0,
             width,
             height,
             materials: builtin_materials(),
@@ -3101,6 +3122,7 @@ impl Map {
     pub fn take_scene(&mut self, from: &Map) {
         self.ambience = from.ambience.clone();
         self.scene_light = from.scene_light.clone();
+        self.built_light = from.built_light;
         self.particles = from.particles.clone();
         self.weather = from.weather.clone();
         self.current = from.current;
@@ -3388,6 +3410,14 @@ mod tests {
         assert_eq!(numbers([0, 0, 0, 0]), [0, 1, 2, 3]);
         assert_eq!(numbers([3, 0, 1, 2]), [3, 0, 1, 2]);
         assert_eq!(numbers([2, 0, 2, 0]), [2, 0, 3, 4]);
+        // Номер убранного этажа новому не достаётся — и после записи в файл.
+        let mut all: Vec<Map> = (0..2).map(|n| Map { floor: n, ..Map::new(4, 4) }).collect();
+        drop_floor(&mut all, 1);
+        let mut all: Vec<Map> = serde_json::from_str(&serde_json::to_string(&all).unwrap()).unwrap();
+        assert_eq!((all.len(), all[0].floor, next_floor(&all)), (1, 0, 2));
+        all.push(Map { floor: 2, ..Map::new(4, 4) });
+        drop_floor(&mut all, 0);
+        assert_eq!((all[0].floor, next_floor(&all)), (2, 3));
         // Звук места и свет сцены — у сцены: новый этаж их наследует.
         m.ambience = "cave-2".into();
         m.scene_light = "dim".into();
