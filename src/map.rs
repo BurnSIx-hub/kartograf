@@ -3615,6 +3615,44 @@ impl Map {
         own.chain(set.filter(|((s, half), _)| near(s, *half))).collect()
     }
 
+    /// Камни, которыми выложены нарисованные стены: слой «над стенами», лежат в самой стене, не
+    /// крупнее её, и их на всю стену. В 3D стена объёмная и сама — картинки её камней там лишние.
+    /// `seen` — видимая часть картинки (`library::visible_box`): у камней FA широкие прозрачные поля.
+    pub fn masonry(&self, seen: impl Fn(&str) -> Option<[f32; 4]>) -> std::collections::HashSet<usize> {
+        let stones: Vec<(usize, &Prop)> = self.props.iter().enumerate().filter(|(_, q)| q.with_walls()).collect();
+        let mut out = std::collections::HashSet::new();
+        if stones.is_empty() {
+            return out;
+        }
+        for w in self.walls.iter().filter(|w| !w.is_decor()) {
+            // Лента стены уже своей кладки: камни стоят по краям и выходят за неё.
+            let far = w.style.as_ref().unwrap_or(&self.wall_style).width * 0.85;
+            let big = far.max(0.35);
+            let line: Vec<Segment> = w.segments().collect();
+            let [x0, y0, x1, y1] = crate::grid::grow(crate::grid::bounds(&line.iter().flat_map(|s| [s.0, s.1]).collect::<Vec<_>>()), far);
+            let (mut laid, mut own) = (0.0, Vec::new());
+            for &(i, q) in stones.iter().filter(|(_, q)| q.pos[0] >= x0 && q.pos[0] <= x1 && q.pos[1] >= y0 && q.pos[1] <= y1) {
+                let Some(&(a, b)) = line.iter().min_by(|s, t| segment_distance(q.pos, s.0, s.1).total_cmp(&segment_distance(q.pos, t.0, t.1))) else { continue };
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-3);
+                let u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+                let [l, t, r, d] = seen(&q.asset).unwrap_or([-0.5, -0.5, 0.5, 0.5]);
+                let (w, h) = (q.size[0] * q.scale * if q.flip { -1.0 } else { 1.0 }, q.size[1] * q.scale);
+                let (s, c) = q.rot.to_radians().sin_cos();
+                let turned = |x: f32, y: f32| [x * w * c - y * h * s, x * w * s + y * h * c];
+                let mid = turned((l + r) / 2.0, (t + d) / 2.0);
+                let of = |n: [f32; 2]| [turned((r - l) / 2.0, (d - t) / 2.0), turned((r - l) / 2.0, (t - d) / 2.0)].iter().map(|c| (c[0] * n[0] + c[1] * n[1]).abs()).fold(0.0, f32::max);
+                if segment_distance([q.pos[0] + mid[0], q.pos[1] + mid[1]], a, b) <= far && of([-u[1], u[0]]) <= big {
+                    laid += 2.0 * of(u);
+                    own.push(i);
+                }
+            }
+            if laid >= 0.6 * line.iter().map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).sum::<f32>() {
+                out.extend(own);
+            }
+        }
+        out
+    }
+
     /// Половина толщины стены на вид: у кладки из камней слоя «над стенами» сама стена уже её и
     /// лежит под камнями. Столбик-другой у стены её не утолщает.
     pub fn wall_face(&self, (a, b): Segment, half: f32) -> f32 {
@@ -4310,6 +4348,23 @@ mod tests {
         }
         assert!((m.wall_face(wall, 0.27) - 0.45).abs() < 0.01, "{}", m.wall_face(wall, 0.27));
         assert_eq!(m.wall_face(([1.0, 5.5], [5.0, 5.5]), 0.27), 0.27, "кладка чужая");
+        // Стен на карте ещё нет: камни — просто камни. Со стеной это её кладка, но не колонна на
+        // ней и не камень рядом.
+        assert!(m.masonry(|_| None).is_empty());
+        let style = WallStyle { paint: Paint::Color([90, 90, 90]), width: 0.54 };
+        m.walls.push(Wall { points: vec![wall.0, wall.1], closed: false, bends: Vec::new(), low: false, style: Some(style.clone()) });
+        m.walls.push(Wall { points: vec![[7.0, 1.0], [7.0, 5.0]], closed: false, bends: Vec::new(), low: false, style: Some(style) });
+        m.props.push(Prop { size: [1.4, 1.4], ..stone(3.0, 3.0, Some(ABOVE_WALLS)) });
+        m.props.push(stone(7.0, 3.0, Some(ABOVE_WALLS)));
+        let own = |m: &Map| {
+            let mut own: Vec<usize> = m.masonry(|k| (k == "wide").then_some([-0.1, -0.3, 0.1, 0.3])).into_iter().collect();
+            own.sort();
+            own
+        };
+        assert_eq!(own(&m), [0, 1, 3, 5, 7, 9], "камни стены, и только они");
+        // У картинки камня прозрачные поля: холст крупнее стены, а сам камень — нет.
+        m.props[11].asset = "wide".into();
+        assert_eq!(own(&m), [0, 1, 3, 5, 7, 9, 11], "камень с полями");
     }
 
     #[test]

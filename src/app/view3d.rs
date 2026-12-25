@@ -1477,7 +1477,13 @@ impl App {
                 heights[*i] = h;
             }
         }
+        let masonry: Vec<_> = (0..self.levels.len()).map(|k| self.level_ref(k).masonry(|key| library::visible_box(&self.textures.sources, key))).collect();
         for (i, (k, index, p, lift)) in plans.iter().enumerate() {
+            // Камни кладки: стена тут объёмная, а они лежали бы плашмя у её подножия и висели бы
+            // над подкопом.
+            if masonry[*k].contains(index) {
+                continue;
+            }
             // На помосте, ступени, склоне — на их высоте.
             let y0 = View3d::floor_y(*k) + grounds.get(*k).map_or(0.0, |g| g.at(p.pos)) + heights[i];
             let size = [p.size[0] * p.scale, p.size[1] * p.scale];
