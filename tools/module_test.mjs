@@ -13,7 +13,9 @@ function merge(a, b) {
   return out;
 }
 
-globalThis.Hooks = { on() {}, once() {} };
+const hooks = {};
+// Первый обработчик события: у сундуков он первый и есть.
+globalThis.Hooks = { on: (name, f) => (hooks[name] ??= f), once() {} };
 globalThis.CONFIG = {};
 globalThis.foundry = {
   utils: { mergeObject: (a, b) => merge(a, b), deepClone: clone, randomID: () => "random" },
@@ -31,15 +33,16 @@ function fromCompendium(doc, { clearOwnership = true } = {}) {
 }
 const warned = [];
 globalThis.ui = { notifications: { warn: (m) => warned.push(m), info() {} } };
-globalThis.game = { scenes: { fromCompendium }, i18n: { format: (k) => k }, modules: new Map() };
+globalThis.game = { scenes: { fromCompendium }, i18n: { format: (k) => k }, modules: new Map(), user: { id: "gm", isGM: true } };
+game.users = { activeGM: game.user };
 
 const file = process.argv[2] ?? new URL("../foundry/scripts/main.js", import.meta.url);
-const { refresh, weatherByFloor, lightByFloor, chests, rebase, rebaseWorld, settleWorld, dropBaked, freshWorld } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
+const { refresh, weatherByFloor, lightByFloor, chests, chestsToTiles, sameLoot, rebase, rebaseWorld, settleWorld, dropBaked, freshWorld } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
 
 /** Сцена, что уже стоит в мире. */
 function standing(data) {
   const src = { name: "Дом", weather: "", grid: { size: 100 }, regions: [], tokens: [], ...data };
-  return { ...clone(src), regions: [], dimensions: { sceneX: 0, sceneY: 0 }, toObject: () => clone(src), async update(d) { this.now = clone(d); return this; } };
+  return { ...clone(src), regions: [], dimensions: { sceneX: 0, sceneY: 0 }, toObject: () => clone(src), async update(d, how) { this.now = clone(d); this.how = how; return this; } };
 }
 async function updated(old, fresh, worlds) {
   const doc = standing(old);
@@ -100,25 +103,38 @@ const cases = {
   },
 };
 
+/** Документы внутри других: список с поиском по id, как у ядра. */
+class Docs extends Array { get(id) { return this.find((d) => d.id === id); } }
+const docs = (...list) => Docs.from(list);
+/** Документ: `toObject` отдаёт его данные. */
+const doc = (id, data) => ({ id, ...data, toObject() { return { _id: id, ...clone(data) }; } });
+
 /** Сцена с двумя этажами под сундуки; `put` — какие уже стояли, `undefined` — ставил прежний модуль. */
 function chestScene(put) {
   const L = "defaultLevel0000", U = "kartografLevel01";
   globalThis.CONST = { TOKEN_DISPLAY_MODES: {} };
-  const tile = (id, x, y, lv = L) => ({ id, x, y, width: 100, height: 100, elevation: lv === L ? 0 : 10, levels: [lv], texture: {}, _source: {}, flags: { [OWN]: { chest: {} } } });
+  const tile = (id, x, y, lv = L) => doc(id, { x, y, width: 100, height: 100, elevation: lv === L ? 0 : 10, levels: [lv], texture: {}, flags: { [OWN]: { chest: {} } } });
   const scene = {
-    id: "s", grid: { size: 100 }, dimensions: {}, flags: { [OWN]: put ? { chestsPut: put } : {} }, tokens: [], gone: [],
+    id: "s", grid: { size: 100 }, dimensions: {}, flags: { [OWN]: put ? { chestsPut: put } : {} }, tokens: docs(), tiles: docs(), gone: [],
     levels: [{ id: L, elevation: { bottom: 0 }, flags: { [OWN]: { floor: 4 } } }, { id: U, elevation: { bottom: 10 }, flags: { [OWN]: { floor: 7 } } }],
-    async updateEmbeddedDocuments(_, list) { for (const u of list) this.tokens.find((t) => t.id === u._id).flags[OWN].chest = u[`flags.${OWN}.chest`]; },
-    async deleteEmbeddedDocuments(_, ids) { this.gone.push(...ids); },
+    async updateEmbeddedDocuments(_, list) { for (const u of list) this.tokens.get(u._id).flags[OWN].chest = u[`flags.${OWN}.chest`]; },
+    async deleteEmbeddedDocuments(_, ids) { this.gone.push(...ids); this.tiles = this.tiles.filter((t) => !ids.includes(t.id)); },
     async update(d) { this.flags[OWN].chestsPut = d[`flags.${OWN}.chestsPut`]; },
   };
   return { scene, made: [], tile, L, U };
 }
-function withGridventory(made, scene) {
-  game.modules.set("gridventory", { active: true, api: { createLootPile: async ({ position: { x, y }, tokenOverrides: { level, flags } }) => {
-    made.push([x, level]);
-    scene.tokens.push({ id: `new${scene.tokens.length}`, x, y, level, flags });
-    return { ok: true };
+/** Gridventory ставит хранилище тайлом, а содержимое держит в своём актёре. `spoil` портит то, что в него легло. */
+function withGridventory(made, scene, spoil = (items) => items) {
+  game.actors = docs();
+  let n = 0;
+  game.modules.set("gridventory", { active: true, api: { getStorageConfig: (k) => k.storage, createLootPile: async ({ position, elevation, tileOverrides, storage, items, currency, tokenOverrides }) => {
+    assert.equal(tokenOverrides, undefined, "с ними вышел бы токен");
+    const { levels, flags, ...rest } = tileOverrides, x = position.x + scene.grid.size / 2, y = position.y + scene.grid.size / 2, id = `new${n++}`;
+    const own = { items: spoil(clone(items ?? [])), system: { currency: currency ?? {} }, flags: { gridventory: { storage } } };
+    game.actors.push({ ...doc(`box-${id}`, own), async update(d) { Object.assign(this.flags.gridventory, d["flags.gridventory"]); } });
+    scene.tiles.push({ ...doc(id, { ...rest, x, y, elevation, levels, flags: { ...flags, gridventory: { storageActorUuid: `Actor.box-${id}` } } }), async delete() { scene.tiles = scene.tiles.filter((t) => t !== this); } });
+    made.push([x, levels?.[0]]);
+    return { ok: true, data: { tileId: id } };
   } } });
 }
 
@@ -163,13 +179,50 @@ Object.assign(cases, {
       tokens: [{ _id: "t", level: "defaultLevel0000", elevation: 5, flags: { [OWN]: { chest: { level: "defaultLevel0000" } } } }],
       notes: [{ _id: "n", levels: [], elevation: 0 }], sounds: [{ _id: "s", levels: ["defaultLevel0000"], elevation: 0 }],
       regions: [{ _id: "Abc123", shapes: [], levels: [], elevation: { bottom: 0, top: null } }],
+      // Сундук-контейнер остаётся с добычей, прочие тайлы — из выгрузки.
+      tiles: [{ _id: "box", x: 1, y: 2, elevation: 0, levels: ["defaultLevel0000"], flags: { [OWN]: { chest: { level: "defaultLevel0000" } }, gridventory: { storageActorUuid: "Actor.b" } } }, { _id: "krtt1", levels: [] }],
       flags: { [LIVE]: { burrows: [{ x: 5, y: 6, level: "defaultLevel0000" }] } },
     };
     const now = await updated(old, { levels: [level(0, 1), level(1, 0)] });
     const up = "kartografLevel01";
     assert.deepEqual([now.tokens[0].level, now.tokens[0].elevation, now.tokens[0].flags[OWN].chest.level], [up, 15, up]);
+    assert.deepEqual(now.tiles.map((t) => [t._id, t.elevation, t.levels, t.flags[OWN].chest.level]), [["box", 10, [up], up]]);
     assert.deepEqual([now.notes[0], now.sounds[0]], [{ _id: "n", levels: [up], elevation: 10 }, { _id: "s", levels: [up], elevation: 10 }]);
     assert.deepEqual([now.regions[0].levels, now.regions[0].elevation, now.flags[LIVE].burrows], [[up], { bottom: 10, top: null }, [{ x: 5, y: 6, level: up }]]);
+  },
+  async "хранилища Gridventory на сцене остаются, а предмет карты под ними не двоится"() {
+    const L = "defaultLevel0000", at = (_id, x, more = {}) => ({ _id, x, y: 50, width: 100, height: 100, elevation: 0, levels: [L], texture: { src: "k/barrel.webp?v=1" }, ...more });
+    const box = { flags: { gridventory: { storageActorUuid: "Actor.b" } } }, chest = { flags: { [OWN]: { chest: {} } } };
+    // Брошенное игроком; бочка карты, из которой Мастер сделал хранилище; тайл Мастера без хранилища — как и раньше, уходит.
+    const mine = [at("pile", 900, box), at("krttA", 100, box), at("own", 700)];
+    // Бочка — на том же месте; её прежний номер достался другому предмету; вторая бочка, сундук и этаж выше — свои.
+    const came = [at("krttZ", 110, { texture: { src: "k/barrel.webp?v=2" } }), at("krttA", 300), at("krttC", 100, chest), at("krttU", 100, { levels: ["kartografLevel01"] }), at("krttD", 100, { texture: { src: "k/lamp.webp" } })];
+    const now = await updated({ levels: [level(0, 0), level(1, 1)], tiles: mine }, { levels: [level(0, 0), level(1, 1)], tiles: came });
+    assert.deepEqual(now.tiles.map((t) => [t._id, t.x]), [["krttrandom", 300], ["krttC", 100], ["krttU", 100], ["krttD", 100], ["pile", 900], ["krttA", 100]]);
+    // Одноэтажная карта: этаж в файле не назван.
+    const flat = await updated({ tiles: mine }, { tiles: [{ ...came[0], levels: undefined }] });
+    assert.deepEqual(flat.tiles.map((t) => t._id), ["pile", "krttA"]);
+    // Открытому хранилищу Gridventory сменил картинку. Осмотр бочки — теперь на хранилище, а лампы — на её новом номере.
+    const open = [at("krttA", 100, { ...box, texture: { src: "k/open.webp" } })], look = (_id, tile) => ({ _id, levels: [], shapes: [], flags: { [OWN]: { inspect: { prop: 1, tile } } } });
+    assert.deepEqual((await updated({ tiles: open }, { tiles: [at("krttA", 100)] })).tiles.map((t) => t._id), ["krttA"]);
+    const seen = await updated({ tiles: mine }, { tiles: [came[0], at("krttA", 300)], regions: [look("krtr1", "krttZ"), look("krtr2", "krttA"), look("krtr3", "krttQ"), { _id: "krtr4", levels: [], shapes: [] }] });
+    assert.deepEqual(seen.regions.map((r) => r.flags?.[OWN].inspect.tile), ["krttA", "krttrandom", "krttQ", undefined]);
+    // И в мире Boundless, где свои тайлы карты — в манифестах.
+    const flags = { boundless: { enabled: true, manifestUrl: "k/a.json" } };
+    const world = await updated({ levels: [level(0, 0)], tiles: mine, flags }, { levels: [level(0, 0)], flags });
+    assert.deepEqual(world.tiles.map((t) => t._id), ["pile", "krttA", "own"]);
+  },
+  async "пока сцена обновлялась, игрок бросил вещь и поднял другую — так и остаётся"() {
+    const L = "defaultLevel0000", pile = (_id, x) => ({ _id, x, y: 50, width: 50, height: 50, elevation: 0, levels: [L], flags: { gridventory: { storageActorUuid: `Actor.${_id}` } } });
+    const tiles = [pile("taken", 100), pile("stays", 300)], doc = standing({}), scene = Scene.implementation, was = scene.fromImport;
+    doc.toObject = () => clone({ name: "Дом", weather: "", grid: { size: 100 }, regions: [], tokens: [], levels: [level(0, undefined, false)], tiles });
+    // Своя картинка Мастера без хранилища уходит и теперь.
+    scene.fromImport = async (s) => (tiles.splice(0, 1), tiles.push(pile("thrown", 500), { _id: "own", x: 1, y: 1 }), s);
+    await refresh(doc, { name: "Дом", weather: "", width: 1000, height: 1000, grid: { size: 50 }, regions: [], levels: [level(0, 1), level(1, 0)], tiles: [{ _id: "krttA", x: 0, y: 0 }], flags: { [OWN]: { origin: [1, 0] } } });
+    scene.fromImport = was;
+    assert.equal(doc.how[OWN], true, "сундуки после своего обновления разбирает `chests`, а не `updateScene`");
+    const up = ["kartografLevel01"];
+    assert.deepEqual(doc.now.tiles.map((t) => [t._id, t.x, t.width, t.elevation, t.levels]), [["krttA", 0, undefined, undefined, undefined], ["stays", 200, 25, 10, up], ["thrown", 300, 25, 10, up]]);
   },
   async "этажа больше нет — фишка на ближайшем, а прочие не тронуты"() {
     const old = { levels: [level(0, 0), level(1, 1), level(2, 2)], tokens: [{ _id: "a", level: "kartografLevel02", elevation: 20 }, { _id: "b", level: "defaultLevel0000", elevation: 0 }] };
@@ -260,27 +313,37 @@ Object.assign(cases, {
   async "убранный Мастером сундук не возвращается, пока он на том же месте карты"() {
     const { scene, made, tile, L, U } = chestScene([]);
     const list = () => scene.flags[OWN].chestsPut;
-    scene.tiles = [tile("A", 150, 150, U), tile("B", 150, 150), tile("C", 350, 150)];
+    // Сцену обновили: картинки сундуков — снова с карты, контейнеры — прежние.
+    const fresh = (...tiles) => { scene.tiles = docs(...scene.tiles.filter((t) => t.flags.gridventory), ...tiles); };
+    const three = () => fresh(tile("A", 150, 150, U), tile("B", 150, 150), tile("C", 350, 150));
+    three();
     // Без Gridventory сундук — картинка: его не ставили, и помнить нечего.
     game.modules.delete("gridventory");
     await chests(scene);
     assert.deepEqual([made.length, list()], [0, []]);
     withGridventory(made, scene);
     await chests(scene);
-    assert.deepEqual([made.splice(0), list()], [[[100, L], [300, L], [100, U]], [[1.5, 1.5, 4], [3.5, 1.5, 4], [1.5, 1.5, 7]]]);
+    assert.deepEqual([made.splice(0), list()], [[[150, L], [350, L], [150, U]], [[1.5, 1.5, 4], [3.5, 1.5, 4], [1.5, 1.5, 7]]]);
+    assert.deepEqual([[...scene.tiles].map((t) => t.id), scene.tokens.length], [["new0", "new1", "new2"], 0], "картинок и токенов не осталось");
     // Убрали верхний и правый: над убранным, на том же месте другого этажа, — свой сундук, он стоит.
-    scene.tokens = scene.tokens.filter((t) => t.x === 100 && t.level === L);
+    scene.tiles = scene.tiles.filter((t) => t.x === 150 && t.levels[0] === L);
+    three();
     await chests(scene);
     assert.deepEqual([made, list().length], [[], 3]);
     // Отменили удаление — и сундук снова просто стоит. С карты сундук убрали, а потом вернули — это новый.
-    scene.tiles = [tile("A", 150, 150, U)];
+    fresh(tile("A", 150, 150, U));
     await chests(scene);
     assert.deepEqual([made, list()], [[], [[1.5, 1.5, 7]]]);
-    scene.tiles = [tile("C", 350, 150)];
+    fresh(tile("C", 350, 150));
     await chests(scene);
-    assert.deepEqual([made.splice(0), list()], [[[300, L]], [[3.5, 1.5, 4]]]);
+    assert.deepEqual([made.splice(0), list()], [[[350, L]], [[3.5, 1.5, 4]]]);
+    // Копия контейнера, что Мастер вставил рядом: Gridventory связь снял, место в метке — чужое. Это картинка.
+    scene.tiles.push(doc("copy", { ...scene.tiles.at(-1).toObject(), x: 950, flags: { [OWN]: { chest: { level: L, at: [3.5, 1.5] } } } }));
+    fresh(tile("C", 350, 150), scene.tiles.get("copy"));
+    await chests(scene);
+    assert.deepEqual([made, list(), !!scene.tiles.get("copy")], [[], [[3.5, 1.5, 4]], true]);
     // Не осталось ни одного — забыты все.
-    scene.tiles = [];
+    fresh();
     await chests(scene);
     assert.deepEqual(list(), []);
     game.modules.delete("gridventory");
@@ -295,11 +358,13 @@ Object.assign(cases, {
       answer = reply;
       const { scene, made, tile } = chestScene(undefined);
       withGridventory(made, scene);
-      scene.tiles = [tile("A", 150, 150), tile("B", 350, 150)];
-      scene.tokens = [{ id: "a", x: 100, y: 100, flags: { [OWN]: { chest: true } } }, ...(stand ? [] : [{ id: "b", x: 300, y: 100, flags: { [OWN]: { chest: true } } }])];
+      const fresh = () => scene.tiles.push(tile("A", 150, 150), tile("B", 350, 150));
+      scene.tokens = docs({ id: "a", x: 100, y: 100, flags: { [OWN]: { chest: true } } }, ...(stand ? [] : [{ id: "b", x: 300, y: 100, flags: { [OWN]: { chest: true } } }]));
+      fresh();
       asked.length = 0;
       await chests(scene);
       const first = [asked.length, made.splice(0).length, scene.flags[OWN].chestsPut?.length, scene.gone.splice(0).length];
+      fresh();
       await chests(scene);
       return [first, [asked.length, made.length]];
     };
@@ -314,19 +379,22 @@ Object.assign(cases, {
     const box = (x, y) => ({ src: "k/chest.webp", x, y, w: 100, h: 50, rot: 90, elevation: 10, tint: "#ff0000", flags: { [OWN]: { chest: { open: "k/o.webp", empty: "k/e.webp" } } } });
     globalThis.fetch = async (url) => { asked.push(url); return { ok: true, json: async () => ({ tiles: url.startsWith("k/b") ? [{ src: "k/table.webp" }, box(100, 200), box(300, 200)] : [] }) }; };
     foundry.utils.getRoute = (p) => p;
-    game.modules.set("gridventory", { active: true, api: { createLootPile: async (d) => { made.push(d); return { ok: true }; } } });
+    game.modules.set("gridventory", { active: true, api: { createLootPile: async (d) => { made.push(d); return { ok: true, data: { tileId: "new" } }; } } });
+    game.actors = docs(doc("b", {}));
     const url = (u) => ({ boundless: { manifestUrl: u } });
     const scene = {
-      id: "s", grid: { size: 100 }, dimensions: {}, tiles: [], flags: { boundless: { enabled: true, manifestUrl: "k/a.json?v=1" }, [OWN]: { chestsPut: [] } },
+      id: "s", grid: { size: 100 }, dimensions: {}, tokens: docs(), flags: { boundless: { enabled: true, manifestUrl: "k/a.json?v=1" }, [OWN]: { chestsPut: [] } },
       levels: [{ id: L, elevation: { bottom: 0 }, flags: url("k/a.json?v=1") }, { id: U, elevation: { bottom: 10 }, flags: url("k/b.json?v=1") }],
       // Второй уже стоит контейнером: заново не ставится, а картинка под ним гаснет.
-      tokens: [{ id: "t", x: 0, y: 0, flags: { [OWN]: { chest: { level: U, at: [3.5, 2.25] } } } }], updateEmbeddedDocuments: async () => {}, deleteEmbeddedDocuments: async () => { throw new Error("тайлов сцены нет"); },
+      tiles: docs({ id: "t", x: 0, y: 0, width: 100, height: 50, flags: { [OWN]: { chest: { level: U, at: [3.5, 2.25] } }, gridventory: { storageActorUuid: "Actor.b" } } }), updateEmbeddedDocuments: async () => {}, deleteEmbeddedDocuments: async () => { throw new Error("тайлов сцены нет"); },
       async update(d) { this.now = d; },
     };
     await chests(scene);
     assert.deepEqual([asked, made.length], [["k/a.json?v=1", "k/b.json?v=1"], 1]);
-    const t = made[0].tokenOverrides;
-    assert.deepEqual([made[0].position, t.level, t.elevation, t.rotation, t.width, t.height, t.texture.tint, made[0].storage.visuals.openImg], [{ x: 100, y: 200 }, U, 10, 90, 1, 0.5, "#ff0000", "k/o.webp"]);
+    const t = made[0].tileOverrides;
+    // Место — середина картинки минус полклетки: так его читает Gridventory.
+    assert.deepEqual([made[0].position, t.levels, made[0].elevation, t.rotation, t.width, t.height, t.texture.tint, made[0].storage.visuals.openImg], [{ x: 100, y: 175 }, [U], 10, 90, 100, 50, "#ff0000", "k/o.webp"]);
+    assert.deepEqual([t.flags[OWN].chest, made[0].tokenOverrides], [{ level: U, at: [1.5, 2.25] }, undefined]);
     assert.deepEqual(scene.now, { [`flags.boundless.tileEdits.${U}.t:1`]: null, [`flags.boundless.tileEdits.${U}.t:2`]: null, [`flags.${OWN}.chestsPut`]: [[1.5, 2.25, 1], [3.5, 2.25, 1]] });
     // Без Gridventory новый сундук остаётся картинкой, а стоящий контейнером — контейнером.
     game.modules.delete("gridventory");
@@ -336,20 +404,107 @@ Object.assign(cases, {
   },
   async "передвинутый сундук не появляется второй раз"() {
     const made = [], changed = [], gone = [];
-    game.modules.set("gridventory", { active: true, api: { createLootPile: async (d) => { made.push(d.position); return { ok: true }; } } });
+    game.actors = docs(doc("b", {}));
+    game.modules.set("gridventory", { active: true, api: { createLootPile: async (d) => { made.push(d.position); return { ok: true, data: { tileId: "new" } }; } } });
     const chest = (at) => ({ [OWN]: { chest: { level: "defaultLevel0000", ...(at ? { at } : {}) } } });
-    const tile = (id, x, y) => ({ id, x, y, width: 100, height: 100, elevation: 0, levels: ["defaultLevel0000"], texture: {}, _source: {}, flags: { [OWN]: { chest: {} } } });
-    globalThis.CONST = { TOKEN_DISPLAY_MODES: {} };
+    const tile = (id, x, y, flags = { [OWN]: { chest: {} } }) => doc(id, { x, y, width: 100, height: 100, elevation: 0, levels: ["defaultLevel0000"], texture: {}, flags });
+    const box = { gridventory: { storageActorUuid: "Actor.b" } };
     await chests({
       id: "s", grid: { size: 100 }, dimensions: { sceneX: 0, sceneY: 0 }, flags: { [OWN]: { origin: [1, 0], chestsPut: [] } },
-      // a — передвинут на место b, b — передвинут прочь, c — прежний, места не помнит.
-      tiles: [tile("A", 150, 150), tile("B", 350, 150), tile("C", 550, 150), tile("D", 750, 150)],
-      tokens: [{ id: "a", x: 300, y: 100, flags: chest([0.5, 1.5]) }, { id: "b", x: 900, y: 900, flags: chest([2.5, 1.5]) }, { id: "c", x: 500, y: 100, flags: chest() }],
-      updateEmbeddedDocuments: async (_, u) => changed.push(...u), deleteEmbeddedDocuments: async (_, ids) => gone.push(...ids), async update() {},
+      // a — передвинут на место b, b — передвинут прочь, c — прежний, ещё токеном, места не помнит.
+      tiles: docs(tile("A", 150, 150), tile("B", 350, 150), tile("C", 550, 150), tile("D", 750, 150), tile("a", 350, 150, { ...chest([0.5, 1.5]), ...box }), tile("b", 950, 950, { ...chest([2.5, 1.5]), ...box })),
+      tokens: docs({ id: "c", x: 500, y: 100, flags: chest() }),
+      updateEmbeddedDocuments: async (kind, u, how) => changed.push(kind, ...u, how), deleteEmbeddedDocuments: async (_, ids) => gone.push(...ids), async update() {},
     });
     game.modules.delete("gridventory");
     assert.deepEqual([made, gone], [[{ x: 700, y: 100 }], ["A", "B", "C", "D"]]);
-    assert.deepEqual(changed, [{ _id: "c", [`flags.${OWN}.chest`]: { level: "defaultLevel0000", at: [4.5, 1.5] } }]);
+    assert.deepEqual(changed, ["Token", { _id: "c", [`flags.${OWN}.chest`]: { level: "defaultLevel0000", at: [4.5, 1.5] } }, { isUndo: true }], "метку Ctrl+Z не снимет");
+  },
+  async "сундук-токен становится тайлом со всей добычей, а не вышло — остаётся токеном"() {
+    const L = "defaultLevel0000", storage = { enabled: true, type: "container", closed: true, locked: true };
+    const loot = [{ _id: "bag", name: "Мешок", system: { quantity: 1 } }, { _id: "gem", name: "Рубин", system: { quantity: 3, container: "bag" } }];
+    const run = async ({ spoil, link = false, cfg = storage, sound = false, others = [] } = {}) => {
+      const { scene, made } = chestScene([]);
+      withGridventory(made, scene, spoil);
+      const open = "modules/burn-kartograf/sounds/chest-open.mp3";
+      scene.flags[LIVE] = { shadows: { on: true } };
+      const own = doc("a1", { items: loot, system: { currency: { gp: 30, sp: 0 } }, flags: { [OWN]: { chest: true }, gridventory: { cols: 8, rows: 6 }, ...(sound && { "item-piles": { data: { openSound: open } } }) } });
+      const base = { ...own, async delete() { game.actors = game.actors.filter((a) => a !== this); } };
+      game.actors.push(base);
+      const flags = sound ? { gridventory: { storage: { sounds: { open } } } } : { [OWN]: { chest: { level: L, at: [9.5, 9.5] } }, gridventory: { storage: {} } };
+      const k = { ...doc("k", { x: 300, y: 100, width: 2, height: 1, rotation: 90, elevation: 0, level: L, hidden: true, actorId: "a1", actorLink: link, texture: { src: "k/closed.webp", scaleX: 1, scaleY: 1 }, flags }), uuid: "Scene.s.Token.k", documentName: "Token", actor: own, storage: cfg, async delete() { scene.tokens = scene.tokens.filter((t) => t !== this); } };
+      scene.tokens.push(k);
+      game.scenes = [{ tokens: others }, scene];
+      const out = await chestsToTiles(scene);
+      game.scenes = { fromCompendium };
+      return { out, scene, tile: scene.tiles[0], box: game.actors.find((a) => a.id.startsWith("box")), base: game.actors.get("a1") };
+    };
+    const good = await run();
+    assert.deepEqual([good.out, good.scene.tokens.length, good.scene.tiles.length], [{ done: 1, failed: 0 }, 0, 1]);
+    const { x, y, width, height, rotation, hidden, levels, flags } = good.tile;
+    assert.deepEqual({ x, y, width, height, rotation, hidden, levels }, { x: 400, y: 150, width: 200, height: 100, rotation: 90, hidden: true, levels: [L] });
+    assert.deepEqual([flags[OWN].chest, flags[LIVE]], [{ level: L, at: [9.5, 9.5], from: "k" }, { shadow: 1 }], "место на карте — прежнее, хоть сундук и передвинут");
+    assert.deepEqual([good.box.items, good.box.system.currency, good.box.flags.gridventory], [loot, { gp: 30, sp: 0 }, { storage, cols: 8, rows: 6 }]);
+    assert.equal(good.base, undefined, "свой актёр прежнего сундука больше не нужен");
+    // Без нашей метки, времён Item Piles: место — где стоит.
+    assert.deepEqual((await run({ sound: true })).tile.flags[OWN].chest, { level: L, at: [4, 1.5], from: "k" });
+    // Пропала вещь — новый тайл убран, прежний сундук цел.
+    const error = console.error;
+    console.error = () => {};
+    const bad = await run({ spoil: (items) => items.slice(1) });
+    console.error = error;
+    assert.deepEqual([bad.out, bad.scene.tokens.length, bad.scene.tiles.length, !!bad.base], [{ done: 0, failed: 1 }, 1, 0, true]);
+    // Связан со своим актёром — тоже сундук; с общим на две фишки, или Мастер сделал из него торговца — не трогать.
+    const other = { uuid: "Scene.x.Token.o", actorId: "a1" };
+    const asIs = async (o) => { const { out, scene } = await run(o); return [out.done, out.failed, scene.tokens.length]; };
+    assert.deepEqual([await asIs({ link: true }), await asIs({ link: true, others: [other] }), await asIs({ cfg: { ...storage, type: "merchant" } })], [[1, 0, 0], [0, 0, 1], [0, 0, 1]]);
+    assert.ok((await run({ others: [other] })).base, "актёр нужен другой фишке");
+    game.modules.delete("gridventory");
+  },
+  async "добыча сверяется по вещам, числу, сумкам и монетам"() {
+    const a = { items: [{ _id: "1", system: { quantity: 2 } }, { _id: "2", system: { container: "1", currency: { gp: 9 } } }], system: { currency: { gp: 5, sp: 0 } } };
+    const change = (f) => { const b = clone(a); f(b); return sameLoot(a, b); };
+    assert.deepEqual([
+      change((b) => b.items.reverse()), change((b) => delete b.system.currency.sp), change((b) => (b.items[0].system.quantity = 1)),
+      change((b) => (b.items[1].system.container = null)), change((b) => (b.system.currency.gp = 4)), change((b) => b.items.pop()), change((b) => (b.items[1].system.currency.gp = 8))
+    ], [true, true, false, false, false, false, false]);
+  },
+  async "у копии сцены сундуки свои, а с удалённой сценой уходят и её хранилища"() {
+    const actor = (id, home) => ({ ...doc(id, { name: "Сундук", items: [{ _id: "i" }], flags: { gridventory: { systemRole: "tileStorage", linkedTileUuid: home } } }), uuid: `Actor.${id}` });
+    const tile = (scene, id, box) => ({ ...doc(id, { flags: { [OWN]: { chest: {} }, gridventory: { storageActorUuid: `Actor.${box}` } } }), uuid: `Scene.${scene}.Tile.${id}`, async update(d) { this.flags.gridventory.storageActorUuid = d["flags.gridventory.storageActorUuid"]; } });
+    const one = { tiles: docs(tile("1", "t", "a")) }, two = { tiles: docs(tile("2", "t", "a"), { ...doc("p", { flags: {} }) }) }, gone = [];
+    game.actors = docs(actor("a", "Scene.1.Tile.t"));
+    game.scenes = { fromCompendium, contents: [one, two] };
+    game.user = { id: "gm", isGM: true };
+    game.users = { activeGM: game.user };
+    globalThis.fromUuidSync = (u) => [...one.tiles, ...two.tiles].find((t) => t.uuid === u);
+    globalThis.Actor = { implementation: {
+      create: async (d) => { const a = { ...doc("b", d), uuid: "Actor.b" }; game.actors.push(a); return a; },
+      deleteDocuments: async (ids) => gone.push(...ids),
+    } };
+    hooks.createScene(two, {}, "gm");
+    await new Promise((r) => setTimeout(r));
+    const link = (s) => s.tiles[0].flags.gridventory.storageActorUuid;
+    assert.deepEqual([link(one), link(two), game.actors.get("b").flags.gridventory.linkedTileUuid, game.actors.get("b").items], ["Actor.a", "Actor.b", "Scene.2.Tile.t", [{ _id: "i" }]]);
+    hooks.deleteScene(two);
+    // Хранилище, на которое смотрит ещё одна сцена, остаётся.
+    game.scenes.contents = [one, { tiles: docs(tile("3", "t", "a")) }];
+    hooks.deleteScene(one);
+    assert.deepEqual(gone, ["b"]);
+    // Сундук удалили и отменили: тайл вернулся с прежней связью, а хранилища уже нет.
+    const t = one.tiles[0];
+    hooks.preDeleteTile(t);
+    game.actors = docs();
+    hooks.createTile(t, {}, "gm");
+    await new Promise((r) => setTimeout(r));
+    assert.deepEqual([link(one), game.actors[0].items], ["Actor.b", [{ _id: "i" }]]);
+    // Обычный новый контейнер и чужой тайл — мимо.
+    game.actors = docs();
+    hooks.createTile(tile("1", "z", "never"), {}, "gm");
+    hooks.createTile(t, {}, "other");
+    await new Promise((r) => setTimeout(r));
+    assert.equal(game.actors.length, 0);
+    game.scenes = { fromCompendium };
   },
 });
 
@@ -610,7 +765,6 @@ Object.assign(cases, {
     foundry.utils.getRoute = (p) => p;
     let ok = true;
     globalThis.fetch = async () => ({ ok, json: async () => ({ tiles: [box(100), box(300), box(500)] }) });
-    scene.tiles = [];
     scene.flags.boundless = { enabled: true, tileEdits: { [U]: { "t:0": null, "t:1": { ...box(300), x: 900 } } } };
     scene.levels[1].flags.boundless = { manifestUrl: "k/b.json" };
     // Манифест не прочёлся — о сундуках не судим, память цела.
@@ -621,7 +775,7 @@ Object.assign(cases, {
     assert.deepEqual([made, scene.flags[OWN].chestsPut], [[], [[9, 9, 7]]]);
     ok = true;
     await chests(scene);
-    assert.deepEqual([made, scene.flags[OWN].chestsPut], [[[900, U], [500, U]], [[1.5, 1.5, 7], [3.5, 1.5, 7], [5.5, 1.5, 7]]]);
+    assert.deepEqual([made, scene.flags[OWN].chestsPut], [[[950, U], [550, U]], [[1.5, 1.5, 7], [3.5, 1.5, 7], [5.5, 1.5, 7]]]);
     game.modules.delete("gridventory");
   },
 });

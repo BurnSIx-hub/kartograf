@@ -317,15 +317,18 @@ export async function refresh(old, scene, worlds) {
   const edits = renewWorld(mine, scene);
   keepInspectMemory(old, scene);
   const kept = Object.fromEntries(KEEP.map((k) => [k, mine[k] ?? []]));
-  if (world) for (const k of WORLD_KEEP) kept[k] = (mine[k] ?? []).filter((d) => !d._id?.startsWith(OWN) && !pieces.includes(d));
+  if (world) for (const k of WORLD_KEEP) kept[k] = (mine[k] ?? []).filter((d) => isStorage(d) || (!d._id?.startsWith(OWN) && !pieces.includes(d)));
+  // Хранилища Gridventory — тоже тайлы: и сундуки, и то, что игрок бросил на землю. Добыча осталась бы без них.
+  else kept.tiles = (mine.tiles ?? []).filter(isStorage);
   kept.regions = handmade(mine.regions);
   const moves = floorMoves(mine, scene), way = wayOf(old, scene);
   refloor(mine, moves, kept);
   const moved = relocate(way, scene, kept, mine);
+  if (kept.tiles) noTwins(scene, kept.tiles.filter(isStorage), way.g1);
   const joined = ["regions", ...WORLD_KEEP].filter((k) => kept[k]).map((k) => [k, [...(scene[k] ?? []), ...kept[k]]]);
   Object.assign(scene, kept, Object.fromEntries(joined));
   // Картинки сундуков спрятал сам модуль: вместо них стоят контейнеры.
-  const hidden = mine.flags?.[MODULE_ID]?.chestsPut?.length ?? (mine.tokens ?? []).filter((t) => t.flags?.[MODULE_ID]?.chest).length;
+  const hidden = mine.flags?.[MODULE_ID]?.chestsPut?.length ?? [...(mine.tokens ?? []).filter(isChestToken), ...(mine.tiles ?? []).filter(isBox)].length;
   moveEdits(edits, worlds, moves, way, scene, { pieces, hidden });
   settleLive(mine, scene);
   dropModel(mine, scene);
@@ -346,10 +349,43 @@ export async function refresh(old, scene, worlds) {
   // Права не чистить: у рисунков пропал бы автор, у фишек — доступ, что Мастер дал игрокам.
   const data = game.scenes.fromCompendium(doc, { clearSort: false, clearOwnership: false });
   for (const k of Scene.implementation.metadata.preserveOnImport) delete data[k];
+  catchUp(old, mine, data, moves, way);
   // Негодную сцену ядро не принимает молча: сообщает Мастеру и ничего не возвращает.
-  if (!(await old.update(data, { diff: false, recursive: false, noHook: true }))) throw new Error(`сцена «${old.name}» не обновилась`);
+  if (!(await old.update(data, { diff: false, recursive: false, noHook: true, [MODULE_ID]: true }))) throw new Error(`сцена «${old.name}» не обновилась`);
   if (moved) console.info(`${MODULE_ID} | «${old.name}»: сдвинуто вслед за картой — ${moved}`);
   return old;
+}
+
+// `fromImport` ходит на сервер. Что игрок за это время бросил на землю, на сцене остаётся, а что поднял — не вернётся.
+function catchUp(old, mine, data, moves, way) {
+  const before = new Set((mine.tiles ?? []).filter(isStorage).map((t) => t._id));
+  const now = (old.toObject().tiles ?? []).filter(isStorage), here = new Set(now.map((t) => t._id));
+  const late = now.filter((t) => !before.has(t._id));
+  refloor({}, moves, { tokens: [], tiles: late });
+  relocate(way, {}, { tiles: late, regions: [] }, {});
+  data.tiles = [...(data.tiles ?? []).filter((t) => !before.has(t._id) || here.has(t._id)), ...late];
+}
+
+// Хранилищем Мастер мог сделать и предмет карты. С новой выгрузкой тот пришёл бы на своё место вторым, а его номер
+// мог достаться другому предмету — из двух с одним номером ядро оставило бы один. Сундуки разбирает `chests`.
+function noTwins(scene, kept, grid) {
+  const file = (t) => t.texture?.src?.split("?")[0];
+  // У одноэтажной карты этаж в файле не пишется.
+  const floor = (t, k) => !t.levels?.length || !k.levels?.length || t.levels[0] === k.levels[0];
+  // Открытому и пустому хранилищу Gridventory меняет картинку — тогда предмет узнаётся по номеру.
+  const twin = (t, k) => k._id?.startsWith(OWN) && (t._id === k._id || file(t) === file(k)) && floor(t, k) && Math.abs(t.x - k.x) < grid / 4 && Math.abs(t.y - k.y) < grid / 4;
+  const ids = {};
+  scene.tiles = (scene.tiles ?? []).filter((t) => {
+    const own = !t.flags?.[MODULE_ID]?.chest && kept.find((k) => twin(t, k));
+    if (own) ids[t._id] = own._id;
+    return !own;
+  });
+  for (const t of scene.tiles) if (kept.some((k) => k._id === t._id)) t._id = ids[t._id] = `${OWN}t${foundry.utils.randomID(12)}`;
+  // Зона осмотра помнит номер своего предмета.
+  for (const { flags } of scene.regions ?? []) {
+    const look = flags?.[MODULE_ID]?.inspect;
+    if (ids[look?.tile]) look.tile = ids[look.tile];
+  }
 }
 
 // Свет, с которым карта выгружена: общий свет и темнота.
@@ -686,6 +722,10 @@ function refloor(mine, moves, kept) {
     const chest = t.flags?.[MODULE_ID]?.chest;
     if (chest?.level) chest.level = of(chest.level)?.id ?? m.id;
   }
+  for (const t of kept.tiles ?? []) {
+    const chest = t.flags?.[MODULE_ID]?.chest;
+    if (chest?.level) chest.level = (of(chest.level) ?? at(t.elevation ?? 0)).id;
+  }
   for (const pit of mine.flags?.[LIVE]?.burrows ?? []) {
     if (pit.level) pit.level = of(pit.level)?.id ?? pit.level;
     else if (split) pit.level = moves[0].id;
@@ -1017,49 +1057,68 @@ async function lossy(bytes) {
 // Сундук с сокровищем приходит тайлом с пометкой `chest` (картинки открытого и
 // пустого). С Gridventory он становится контейнером: щелчок открывает, внутрь
 // Мастер кладёт добычу. Без Gridventory остаётся картинкой.
+// Контейнер — тоже тайл: содержимое Gridventory держит в своём актёре, которого в списке не видно.
+// До 0.2.65 контейнером был токен; стоящие токены модуль меняет на тайлы вместе с добычей (`tokenToTile`).
 // Сундук, уже стоящий на том же месте (сцену обновили), не трогается — с добычей. Место на карте
-// (`at`, клетки от её начала) помнит сам токен: Мастер передвинул сундук — второй не появится. В мире
+// (`at`, клетки от её начала) помнит он сам: Мастер передвинул сундук — второй не появится. В мире
 // Boundless сундуки — тайлы манифестов, а не сцены.
 const CHEST_SFX_OPEN = `modules/${MODULE_ID}/sounds/chest-open.mp3`;
 const CHEST_SFX_CLOSE = `modules/${MODULE_ID}/sounds/chest-close.mp3`;
 
+// Тайл, связанный с хранилищем Gridventory: и сундук карты, и то, что поставили игрок или Мастер.
+const isStorage = (t) => !!t.flags?.gridventory?.storageActorUuid;
+// Сундук карты — тайл-контейнер.
+const isBox = (t) => !!t.flags?.[MODULE_ID]?.chest && isStorage(t);
+// Сундук-токен; без нашей метки его ставил скрипт — узнаётся по звуку.
+const isChestToken = (k) => !!(k.flags?.[MODULE_ID]?.chest || k.flags?.gridventory?.storage?.sounds?.open === CHEST_SFX_OPEN);
+const boxId = (t) => t.flags.gridventory.storageActorUuid.split(".").pop();
+const boxOf = (t) => game.actors.get(boxId(t));
+
 export async function chests(scene) {
-  // Метка тайла из выгрузки — картинки `{ open, empty }`; метка токена — его этаж `{ level }`, у прежних сборок `true`.
+  // Метка тайла из выгрузки — картинки `{ open, empty }`; метка контейнера — этаж и место `{ level, at }`, у прежних
+  // сборок — `{ level }` или `true`.
   // Снизу вверх: прежние сборки ставили все сундуки на нижний этаж, и безэтажный токен достаётся нижнему тайлу.
   const marked = [...chestTiles(scene), ...(await worldChests(scene))].sort((a, b) => a.elevation - b.elevation);
-  // Места и этажи сундуков карты, что на сцене уже стояли. Есть в списке, а токена нет — его убрал Мастер, и
+  // Места и этажи сундуков карты, что на сцене уже стояли. Есть в списке, а контейнера нет — его убрал Мастер, и
   // обновление его не вернёт. Списка нет вовсе — сцену ставил модуль до 0.2.65.
   const put = scene.flags?.[MODULE_ID]?.chestsPut;
   const gv = game.modules.get("gridventory");
   const api = gv?.active ? gv.api : null;
   const grid = scene.grid.size;
   const taken = new Set();
-  const origin = scene.flags?.[MODULE_ID]?.origin ?? [0, 0];
-  const { sceneX = 0, sceneY = 0 } = scene.dimensions ?? {};
-  // Место на карте — где сундук нарисован, даже если его картинку Мастер передвинул правкой Boundless (`home`).
-  const spotOf = ({ home, x, y }) => [((home?.[0] ?? x) - sceneX) / grid - origin[0], ((home?.[1] ?? y) - sceneY) / grid - origin[1]].map((v) => Math.round(v * 100) / 100);
-  const stand = scene.tokens.filter((k) => k.flags?.[MODULE_ID]?.chest);
+  const spotOf = spotsOf(scene);
+  // Стоящие: `x`, `y` — левый верхний угол.
+  const stand = [
+    ...scene.tiles.filter(isBox).map((t) => ({ doc: t, id: t.id, x: t.x - t.width / 2, y: t.y - t.height / 2, dead: !boxOf(t) })),
+    ...scene.tokens.filter(isChestToken).map((k) => ({ doc: k, id: k.id, x: k.x, y: k.y, token: true }))
+  ].map((k) => ({ ...k, at: k.doc.flags[MODULE_ID]?.chest?.at, level: k.doc.flags[MODULE_ID]?.chest?.level }));
   const near = (a, b) => Array.isArray(a) && Math.abs(a[0] - b[0]) < 0.25 && Math.abs(a[1] - b[1]) < 0.25;
-  const floor = (k) => k.flags[MODULE_ID].chest.level;
   const all = marked.map((t) => ({ t, spot: spotOf(t), floor: floorOf(scene, t.level) }));
   // Сначала — все, кто помнит своё место: иначе передвинутый сошёл бы за соседа, на чьё место встал.
   for (const c of all) {
-    c.token = stand.find((k) => !taken.has(k.id) && near(k.flags[MODULE_ID].chest.at, c.spot) && (floor(k) ?? c.t.level) === c.t.level);
-    if (c.token) taken.add(c.token.id);
+    c.box = stand.find((k) => !taken.has(k.id) && near(k.at, c.spot) && (k.level ?? c.t.level) === c.t.level);
+    if (c.box) taken.add(c.box.id);
   }
   for (const c of all) {
-    if (c.token) continue;
+    if (c.box) continue;
     const x = Math.round(c.t.x - c.t.width / 2), y = Math.round(c.t.y - c.t.height / 2);
     // Сундук после обновления сцены мог сдвинуться вслед за картой с округлением — допуск в четверть клетки.
     // Сундуки прежних сборок не помнят этаж (в метке `true`) — их узнаём по месту; новые — по месту и этажу.
-    // Один токен — за один тайл: сундуки друг над другом на разных этажах иначе сочлись бы одним.
+    // Один контейнер — за один тайл: сундуки друг над другом на разных этажах иначе сочлись бы одним.
     const here = stand.filter((k) => !taken.has(k.id) && Math.abs(k.x - x) < grid / 4 && Math.abs(k.y - y) < grid / 4);
-    c.token = here.find((k) => floor(k) && floor(k) === c.t.level) ?? here.find((k) => !floor(k) || !c.t.level);
-    if (c.token) taken.add(c.token.id);
+    c.box = here.find((k) => k.level && k.level === c.t.level) ?? here.find((k) => !k.level || !c.t.level);
+    if (c.box) taken.add(c.box.id);
     else c.out = c.t.off || !!put?.some((g) => near(g, c.spot) && g[2] === c.floor);
   }
+  // Хранилища у сундука нет (сцену принесли из другого мира) — его не открыть: на его место встанет новый. Но если
+  // добыча ещё в самом тайле (`loot`: при ввозе сцены не разложилась), сундук остаётся, а она ложится в хранилище.
+  for (const c of all) if (c.box?.dead) {
+    const { loot } = c.box.doc.flags[MODULE_ID];
+    if (loot) await newBox(loot, c.box.doc).catch((err) => console.error(`${MODULE_ID} | добыча сундука`, err));
+    else if (api?.createLootPile) [c.dead, c.box] = [c.box.id, null];
+  }
   // Без списка не понять, убрал сундук Мастер или его только что добавили на карту, — спросить, один раз.
-  const lone = all.filter((c) => !c.token && !c.out);
+  const lone = all.filter((c) => !c.box && !c.out && !c.dead);
   let sure = !!put || !lone.length;
   if (!sure && api?.createLootPile) {
     const answer = await askChests(lone.length);
@@ -1069,34 +1128,17 @@ export async function chests(scene) {
   let failed = 0, closed = 0;
   for (const c of all) {
     const { t, spot } = c;
-    if (c.token || c.out) {
+    if (c.box || c.out) {
       c.done = true;
     } else if (!api?.createLootPile) {
       closed++;
     } else {
-      // Токен без своего актёра: Gridventory держит содержимое в данных токена.
-      const made = await api.createLootPile({
-        sceneId: scene.id,
-        position: { x: Math.round(t.x - t.width / 2), y: Math.round(t.y - t.height / 2) },
-        name: tr("Chest"),
-        // Этаж — только здесь: поле `level` самого createLootPile Gridventory 14.2 не передаёт дальше.
-        tokenOverrides: {
-          ...(t.level ? { level: t.level } : {}),
-          elevation: t.elevation,
-          name: tr("Chest"),
-          displayName: CONST.TOKEN_DISPLAY_MODES.OWNER,
-          width: t.width / grid, height: t.height / grid,
-          rotation: t.rotation,
-          texture: { src: t.src, scaleX: t.scaleX, scaleY: t.scaleY, tint: t.tint },
-          flags: { [MODULE_ID]: { chest: { level: t.level, at: spot } } }
-        },
-        storage: {
-          type: "container", closed: true, pickupable: false, deleteWhenEmpty: false,
-          visuals: { closedImg: t.src, openImg: t.open, emptyImg: t.empty, lockedImg: t.src, defaultImg: t.src },
-          sounds: { open: CHEST_SFX_OPEN, close: CHEST_SFX_CLOSE }
-        }
-      }).catch((error) => ({ ok: false, error }));
-      c.done = !!made && made.ok !== false;
+      const made = await putBox(api, scene, t, { level: t.level, at: spot }, {
+        type: "container", closed: true, pickupable: false, deleteWhenEmpty: false,
+        visuals: { closedImg: t.src, openImg: t.open, emptyImg: t.empty, lockedImg: t.src, defaultImg: t.src },
+        sounds: { open: CHEST_SFX_OPEN, close: CHEST_SFX_CLOSE }
+      });
+      c.done = made.ok;
       // Не вышло — тайл остаётся, как был: сундук не пропадёт с карты.
       if (!c.done) {
         console.warn(`${MODULE_ID} | сундук не создан`, made);
@@ -1104,20 +1146,196 @@ export async function chests(scene) {
       }
     }
   }
-  const moved = all.filter((c) => c.token && !near(c.token.flags[MODULE_ID].chest.at, c.spot));
-  if (moved.length) await scene.updateEmbeddedDocuments("Token", moved.map((c) => ({ _id: c.token.id, [`flags.${MODULE_ID}.chest`]: { level: floor(c.token) ?? c.t.level, at: c.spot } })));
+  const moved = all.filter((c) => c.box && !near(c.box.at, c.spot));
+  for (const [kind, list] of [["Token", moved.filter((c) => c.box.token)], ["Tile", moved.filter((c) => !c.box.token)]]) {
+    if (list.length) await scene.updateEmbeddedDocuments(kind, list.map((c) => ({ _id: c.box.id, [`flags.${MODULE_ID}.chest`]: { level: c.box.level ?? c.t.level, at: c.spot } })), { isUndo: true });
+  }
   const done = all.filter((c) => c.done);
-  const tiles = done.filter((c) => c.t.id).map((c) => c.t.id);
-  if (tiles.length) await scene.deleteEmbeddedDocuments("Tile", tiles);
+  const tiles = done.flatMap((c) => [c.t.id, c.dead]).filter(Boolean);
+  // `isUndo` — мимо истории слоя: Ctrl+Z вернул бы картинку поверх сундука.
+  if (tiles.length) await scene.deleteEmbeddedDocuments("Tile", tiles, { isUndo: true });
   // Картинку мира Boundless убирает сам Boundless — в этой сцене, а не в манифесте.
   const changes = Object.fromEntries(done.filter((c) => c.t.key).map((c) => [`flags.${WORLD}.tileEdits.${c.t.level}.${c.t.key}`, null]));
   // Сундука больше нет на карте — и помнить о нём незачем.
   const seen = done.map((c) => [...c.spot, c.floor]);
   if (sure && JSON.stringify(seen) !== JSON.stringify(put)) changes[`flags.${MODULE_ID}.chestsPut`] = seen;
   if (Object.keys(changes).length) await scene.update(changes);
+  if (api?.createLootPile) await chestsToTiles(scene);
   if (closed) ui.notifications.info(tr("NeedGridventory"));
   if (failed) ui.notifications.warn(tr("ChestFailed", { n: failed }));
 }
+
+// Место на карте — где сундук нарисован, даже если его картинку Мастер передвинул правкой Boundless (`home`).
+function spotsOf(scene) {
+  const grid = scene.grid.size, origin = scene.flags?.[MODULE_ID]?.origin ?? [0, 0];
+  const { sceneX = 0, sceneY = 0 } = scene.dimensions ?? {};
+  return ({ home, x, y }) => [((home?.[0] ?? x) - sceneX) / grid - origin[0], ((home?.[1] ?? y) - sceneY) / grid - origin[1]].map((v) => Math.round(v * 100) / 100);
+}
+
+// Контейнер-тайл на месте `t` (см. chestTiles); `chest` — наша метка, `more` — содержимое. `ok` — тайл стоит.
+async function putBox(api, scene, t, chest, storage, more = {}) {
+  const half = scene.grid.size / 2, { tile } = t, name = tile.name || tr("Chest");
+  const made = await api.createLootPile({
+    sceneId: scene.id,
+    // Серединой тайла Gridventory 14.2 берёт это место плюс полклетки, каким бы большим тайл ни был.
+    position: { x: t.x - half, y: t.y - half },
+    elevation: t.elevation,
+    name,
+    tileOverrides: { ...tile, name, flags: { ...tile.flags, [MODULE_ID]: { ...tile.flags?.[MODULE_ID], chest } } },
+    storage, ...more
+  }).catch((error) => ({ ok: false, error }));
+  if (made?.ok === false || !made?.data?.tileId) {
+    // Gridventory до 14.2 ставит только токены.
+    await scene.tokens.get(made?.data?.tokenId)?.delete({ isUndo: true });
+    return { ...made, ok: false, error: made?.error ?? "Gridventory не поставил тайл: нужна версия 14.2 или новее" };
+  }
+  // Ставил другой Мастер (Gridventory поручает это активному) — тайл мог сюда ещё не дойти.
+  const doc = scene.tiles.get(made.data.tileId);
+  const off = Object.fromEntries(["x", "y", "width", "height"].filter((k) => doc && Math.abs(doc[k] - t[k]) > 0.5).map((k) => [k, Math.round(t[k])]));
+  if (Object.keys(off).length) await doc.update(off, { animate: false, isUndo: true });
+  return { ...made, ok: true };
+}
+
+// Сундуки-токены сцены становятся тайлами, добыча и замок — с ними. Не вышло — токен стоит, как стоял.
+// Запуски идут по очереди: два разом поставили бы на каждый токен по тайлу.
+let turning = Promise.resolve();
+export function chestsToTiles(scene) {
+  const run = turning.then(() => turnChests(scene));
+  turning = run.catch(() => {});
+  return run;
+}
+
+async function turnChests(scene) {
+  const gv = game.modules.get("gridventory"), out = { done: 0, failed: 0 };
+  // Тайл ставит активный Мастер. Другой ждал бы его ответа, а не дождался — добыча осталась бы и в токене, и в тайле.
+  if (game.user !== game.users.activeGM || !gv?.active || !gv.api?.createLootPile) return out;
+  for (const k of scene.tokens.filter(isChestToken)) {
+    const ok = await tokenToTile(gv.api, scene, k).catch((err) => { console.error(`${MODULE_ID} | сундук остался токеном`, err); return false; });
+    // `null` — Мастер сделал из сундука что-то своё.
+    if (ok !== null) out[ok ? "done" : "failed"]++;
+  }
+  return out;
+}
+
+async function tokenToTile(api, scene, k) {
+  const storage = api.getStorageConfig?.(k), actor = k.actor;
+  if (!actor || !storage?.enabled || storage.type !== "container") return null;
+  // Без нашей метки — только сундук прежних сборок: своему контейнеру Мастер мог просто выбрать наш звук.
+  const placed = game.actors.get(k.actorId)?.flags?.gridventory?.systemRole === "lootPrototype";
+  if (!k.flags?.[MODULE_ID]?.chest && !placed && !legacyChest(...chestFlags(k))) return null;
+  // Сундук времён Item Piles мог быть связан со своим актёром; с общим на несколько фишек — это уже не просто сундук.
+  const shared = () => game.scenes.some((s) => s.tokens.some((o) => o.uuid !== k.uuid && o.actorId === k.actorId));
+  if (k.actorLink && (!game.actors.get(k.actorId)?.flags?.[MODULE_ID]?.chest || shared())) return null;
+  const grid = scene.grid.size, own = actor.toObject(), was = k.toObject(), { src, scaleX = 1, scaleY = 1, tint, fit } = was.texture;
+  const width = k.width * grid, height = k.height * grid, x = k.x + width / 2, y = k.y + height / 2;
+  const { [MODULE_ID]: mark, gridventory: gvFlags, ...flags } = was.flags;
+  // `from` — чей это тайл: перевод могли оборвать на полпути (страницу перезагрузили), и токен тогда ещё стоит.
+  const chest = { level: mark?.chest?.level ?? was.level ?? null, at: mark?.chest?.at ?? spotsOf(scene)({ x, y }), from: k.id };
+  let tile = scene.tiles.find((t) => isBox(t) && t.flags[MODULE_ID].chest.from === k.id && boxOf(t));
+  const fresh = !tile;
+  if (fresh) {
+    // Тень «Wild Canvas» у предметов карты — по этой метке: токену она не полагалась.
+    if (scene.flags?.[LIVE]?.shadows) flags[LIVE] ??= { shadow: 1 };
+    const put = await putBox(api, scene, {
+      x, y, width, height, elevation: was.elevation ?? 0,
+      // Поверх прочих тайлов: стоял он и на ковре.
+      tile: { name: was.name, sort: Math.max(0, ...scene.tiles.map((t) => t.sort ?? 0)) + 1, width, height, rotation: was.rotation ?? 0, hidden: !!was.hidden, ...(was.level ? { levels: [was.level] } : {}), texture: { src, scaleX, scaleY, fit: fit ?? "fill", ...(tint ? { tint } : {}) }, occlusion: { modes: [] }, flags }
+    }, chest, storage, { items: own.items, currency: own.system?.currency });
+    tile = put.ok && scene.tiles.get(put.data.tileId);
+    if (!tile || !boxOf(tile)) throw new Error(put.error ?? "Gridventory не создал тайл");
+  }
+  const box = boxOf(tile);
+  // Размер сетки и раскладка монет — у прежнего хранилища; остальные его метки — о служебном актёре.
+  const kept = Object.fromEntries(["cols", "rows", "coinLayout"].map((f) => [f, gvFlags?.[f] ?? own.flags?.gridventory?.[f]]).filter(([, v]) => v != null));
+  if (Object.keys(kept).length) await box.update({ "flags.gridventory": kept }, { gvSkipRefresh: true });
+  // Сверяем с тем, что в токене сейчас: пока ставился тайл, игрок мог взять вещь или положить.
+  if (!scene.tokens.get(k.id) || !sameLoot(k.actor.toObject(), box.toObject())) {
+    // Вместе с тайлом Gridventory уберёт и новое хранилище. Тайл прошлого раза — не трогать: где добыча верная, видно только Мастеру.
+    if (fresh) await tile.delete({ isUndo: true });
+    throw new Error("содержимое не сошлось");
+  }
+  // Мимо истории слоя: Ctrl+Z вернул бы токен со второй такой же добычей.
+  await k.delete({ isUndo: true });
+  // Свой актёр такого сундука больше ни на что не нужен.
+  const base = game.actors.get(was.actorId);
+  if (base?.flags?.[MODULE_ID]?.chest && !shared()) await base.delete();
+  return true;
+}
+
+// Те же вещи, в тех же сумках, в том же числе, и столько же монет — в сундуке и в каждой сумке.
+export function sameLoot(a, b) {
+  const coins = (d) => Object.entries(d.system?.currency ?? {}).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).sort();
+  const list = (d) => (d.items ?? []).map((i) => `${i._id} ${i.system?.quantity ?? 1} ${i.system?.container ?? ""} ${coins(i)}`).sort();
+  return same(list(a), list(b)) && same(coins(a), coins(b));
+}
+
+// Новое хранилище по данным прежнего — под тайл `tile`. Мимо истории слоя: Ctrl+Z вернул бы связь с прежним.
+async function newBox(data, tile) {
+  const { _id, ...own } = data;
+  const box = await Actor.implementation.create(foundry.utils.mergeObject(own, { flags: { gridventory: { linkedTileUuid: tile.uuid } } }), { keepEmbeddedIds: true });
+  await tile.update({ "flags.gridventory.storageActorUuid": box.uuid, ...(tile.flags[MODULE_ID].loot ? { [`flags.${MODULE_ID}.loot`]: _del } : {}) }, { isUndo: true });
+}
+
+// Хранилище сундука-тайла — отдельный актёр. Копия делила бы его с оригиналом: взяли тут — пропало там, а удалили
+// один — опустел и другой.
+async function ownBox(tile) {
+  const box = boxOf(tile), home = box?.flags.gridventory?.linkedTileUuid;
+  if (!box || home === tile.uuid) return;
+  const first = home && fromUuidSync(home, { strict: false });
+  if (first && isBox(first) && boxOf(first) === box) await newBox(box.toObject(), tile);
+  else await box.update({ "flags.gridventory.linkedTileUuid": tile.uuid });
+}
+
+// Вместе с тайлом Gridventory удаляет и хранилище, а Ctrl+Z возвращает один тайл — добычу вернуть нам.
+const dropped = new Map();
+Hooks.on("preDeleteTile", (tile, options) => {
+  // Сундук подняли: вещи ушли к игроку, и возвращать с тайлом нечего.
+  const box = !options?.gvSkipCascadeActorDelete && isBox(tile) && boxOf(tile);
+  if (box) dropped.set(box.id, box.toObject());
+});
+Hooks.on("createTile", (tile, options, userId) => {
+  if (userId !== game.user.id || !isBox(tile)) return;
+  // Сундук поставил модуль: Ctrl+Z на слое тайлов убрал бы его вместе с добычей.
+  if (options?.gvKeepStorageLink) {
+    const { scene, tiles } = globalThis.canvas ?? {};
+    if (tiles?.history && scene === tile.parent) tiles.history = tiles.history.filter((e) => e.type !== "create" || e.data.length > 1 || e.data[0]._id !== tile.id);
+    return;
+  }
+  // Вернули удалённый (его хранилище могло ещё не уйти с сервера) — или вставили сундук с другой сцены.
+  const was = dropped.get(boxId(tile)), box = boxOf(tile);
+  const back = was && (!box || box.flags.gridventory?.linkedTileUuid === tile.uuid);
+  (back ? newBox(was, tile) : ownBox(tile)).catch((err) => console.error(`${MODULE_ID} | добыча сундука`, err));
+});
+
+// Копия сцены — со своими хранилищами. В компендиум они не едут (это актёры мира): добычу везёт сам тайл (`loot`),
+// а в мире она снова ложится в хранилище.
+async function ownBoxes(scene) {
+  if (scene.pack) {
+    const list = scene.tiles.filter((t) => isBox(t) && boxOf(t)).map((t) => ({ _id: t.id, [`flags.${MODULE_ID}.loot`]: boxOf(t).toObject() }));
+    if (list.length) await scene.updateEmbeddedDocuments("Tile", list);
+    return;
+  }
+  for (const t of scene.tiles.filter(isBox)) {
+    const { loot } = t.flags[MODULE_ID];
+    await (loot ? newBox(loot, t) : ownBox(t)).catch((err) => console.error(`${MODULE_ID} | добыча сундука`, err));
+  }
+}
+Hooks.on("createScene", (scene, options, userId) => {
+  if (userId === game.user.id && game.user.isGM) ownBoxes(scene).catch((err) => console.error(`${MODULE_ID} | сундуки копии`, err));
+});
+// Сцену заменили целиком: «Import Data» или повторная выгрузка папки в компендиум. После своего обновления (`refresh`)
+// сундуки разбирает `chests`.
+Hooks.on("updateScene", (scene, changes, options, userId) => {
+  if (!changes.tiles || options?.[MODULE_ID] || userId !== game.user.id || !game.user.isGM) return;
+  ownBoxes(scene).catch((err) => console.error(`${MODULE_ID} | сундуки сцены`, err));
+});
+// От удалённой сцены хранилища остались бы навсегда, невидимые.
+Hooks.on("deleteScene", (scene) => {
+  if (scene.pack || game.user !== game.users.activeGM) return;
+  const used = new Set(game.scenes.contents.flatMap((s) => (s === scene ? [] : s.tiles.filter(isBox).map((t) => boxOf(t)?.id))));
+  const lost = [...new Set(scene.tiles.filter(isBox).map(boxOf).filter((a) => a?.flags.gridventory?.systemRole === "tileStorage" && !used.has(a.id)).map((a) => a.id))];
+  if (lost.length) Actor.implementation.deleteDocuments(lost).catch((err) => console.error(`${MODULE_ID} | сундуки удалённой сцены`, err));
+});
 
 // "put", "skip"; окно закрыли — `null`: сундуки не ставятся, а при следующем обновлении вопрос будет снова.
 const askChests = (count) => foundry.applications.api.DialogV2.wait({
@@ -1130,13 +1348,14 @@ const askChests = (count) => foundry.applications.api.DialogV2.wait({
   rejectClose: false
 });
 
-// Сундуки сцены в одном виде: `x`, `y` — середина, `id` — тайл сцены, `key` — тайл мира Boundless.
-const chestTiles = (scene) => scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest && typeof t.flags[MODULE_ID].chest === "object").map((t) => ({
+// Сундуки сцены в одном виде: `x`, `y` — середина, `id` — тайл сцены, `key` — тайл мира Boundless, `tile` — каким
+// тайлом быть контейнеру. Копия контейнера, что Мастер вставил рядом, — просто картинка: место (`at`) у неё чужое.
+const chestTiles = (scene) => scene.tiles.filter((t) => t.flags?.[MODULE_ID]?.chest && typeof t.flags[MODULE_ID].chest === "object" && !isBox(t) && !t.flags[MODULE_ID].chest.at).map((t) => ({
   id: t.id, x: t.x, y: t.y, width: t.width, height: t.height, rotation: t.rotation ?? 0, elevation: Number(t.elevation) || 0,
   // Этаж: уровень тайла, а нет его — тот, на полу которого лежит высота тайла.
   level: [...(t.levels ?? [])][0] ?? levelAt(scene, Number(t.elevation) || 0)?.id ?? null,
-  src: t.texture.src, scaleX: t.texture.scaleX ?? 1, scaleY: t.texture.scaleY ?? 1, tint: t._source.texture?.tint ?? null,
-  open: t.flags[MODULE_ID].chest.open, empty: t.flags[MODULE_ID].chest.empty
+  src: t.texture.src, open: t.flags[MODULE_ID].chest.open, empty: t.flags[MODULE_ID].chest.empty,
+  tile: (({ _id, ...own }) => own)(t.toObject())
 }));
 
 async function worldChests(scene) {
@@ -1156,8 +1375,12 @@ async function worldChests(scene) {
       const edit = world.tileEdits?.[level.id]?.[`t:${n}`];
       const t = { ...own, ...edit }, [x, y] = middle(t);
       out.push({
-        key: `t:${n}`, off: edit === null, home: middle(own), level: level.id, x, y, width: t.w, height: t.h, rotation: t.rot ?? 0, elevation: Number(t.elevation) || 0,
-        src: t.src, scaleX: t.scaleX ?? 1, scaleY: t.scaleY ?? 1, tint: t.tint ?? null, open: chest.open, empty: chest.empty
+        key: `t:${n}`, off: edit === null, home: middle(own), level: level.id, x, y, width: t.w, height: t.h, elevation: Number(t.elevation) || 0,
+        src: t.src, open: chest.open, empty: chest.empty,
+        tile: {
+          width: t.w, height: t.h, rotation: t.rot ?? 0, sort: t.sort ?? 0, levels: [level.id], occlusion: { modes: [] }, flags: t.flags,
+          texture: { src: t.src, scaleX: t.scaleX ?? 1, scaleY: t.scaleY ?? 1, fit: "fill", ...(t.tint ? { tint: t.tint } : {}) }
+        }
       });
     }
   }
@@ -1183,7 +1406,9 @@ async function tidyChestActors() {
   const loose = [...ids].map((id) => game.actors.get(id)).filter((a) => a && !a.folder && !system(a));
   if (!loose.length) return;
   const folder = await chestFolder();
-  await Actor.implementation.updateDocuments(loose.map((a) => ({ _id: a.id, folder: folder.id, [`flags.${MODULE_ID}.chest`]: true })));
+  // Метка — «актёр только для сундука», он уходит вместе с токеном. Один наш звук этого не значит: его мог выбрать Мастер.
+  const sure = (a) => a.flags?.[MODULE_ID]?.chest || a.flags?.["item-piles"]?.data?.openSound === CHEST_SFX_OPEN || game.scenes.some((s) => s.tokens.some((k) => k.actorId === a.id && k.flags?.[MODULE_ID]?.chest));
+  await Actor.implementation.updateDocuments(loose.map((a) => ({ _id: a.id, folder: folder.id, ...(sure(a) ? { [`flags.${MODULE_ID}.chest`]: true } : {}) })));
 }
 Hooks.once("ready", () => tidyChestActors().catch((err) => console.error(`${MODULE_ID} | папка сундуков`, err)));
 
@@ -2445,7 +2670,7 @@ Hooks.once("init", () => {
   };
   // `takeFolder(имя, [[путь, File]…])` — своя папка без окна выбора (для проверок и макросов).
   // `importExport(путь к .json, id сцены | "")` — сцена из выгрузки без окна (для проверок и макросов).
-  game.modules.get(MODULE_ID).api = { open, close, chests, rebuildWebs, rebuildSwitches, toggleLight, takeFolder, fromExport, importExport };
+  game.modules.get(MODULE_ID).api = { open, close, chests, chestsToTiles, rebuildWebs, rebuildSwitches, toggleLight, takeFolder, fromExport, importExport };
 });
 
 Hooks.on("canvasReady", rebuildWebs);
