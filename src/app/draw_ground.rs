@@ -1,14 +1,21 @@
 //! Отрисовка: пол, маски, крыши и их тени.
 
 use super::*;
+use crate::seams;
 
 /// Кусок земли (слоя на кусок маски), собранный в координатах карты: вершины в клетках.
 /// Каждый кадр он только переводится в точки экрана — сила вершин, кривые на краю и узор
 /// считаются заново, лишь когда сменился сам кусок маски, его соседи или слои над ним.
 struct GroundMesh {
     key: u64,
+    /// Отпечаток точек всех масок под куском: ключ сменился, а отпечаток нет — правили рядом.
+    print: u64,
     verts: Vec<egui::epaint::Vertex>,
     idx: Vec<u32>,
+    /// Чей пол под каждой вершиной — только у слоя, что ложится по рисунку ([`crate::seams`]).
+    under: Vec<[u8; seams::UNDER]>,
+    /// Какие это полы: номера слоёв под ним.
+    floors: Vec<usize>,
     used: u64,
 }
 
@@ -45,7 +52,7 @@ impl GroundCache {
 }
 
 fn piece_bytes(p: &GroundMesh) -> usize {
-    p.verts.len() * std::mem::size_of::<egui::epaint::Vertex>() + p.idx.len() * 4
+    p.verts.len() * std::mem::size_of::<egui::epaint::Vertex>() + p.idx.len() * 4 + p.under.len() * seams::UNDER
 }
 
 impl App {
@@ -54,17 +61,18 @@ impl App {
     /// за которую слой не выходит (пол комнат — за саму комнату). `above` — слои,
     /// которые лягут поверх: сила в маске — доля слоя в точке, а рисуются слои
     /// друг на друга, поэтому прозрачность пересчитывается (см. [`map::coat_alpha`]).
+    /// `below` — слои под ним: по их рисунку ложится мох или снег ([`map::Seep`]).
     /// `slot` — какой это слой (вид и номер): под ним кэшируются его куски.
-    pub(super) fn draw_coat(&mut self, painter: &egui::Painter, canvas: Rect, coat: &Coat, above: &[Coat], clip: Option<&Mask>, view: Rect, slot: u64) {
+    pub(super) fn draw_coat(&mut self, painter: &egui::Painter, canvas: Rect, coat: &Coat, above: &[Coat], below: &[Coat], clip: Option<&Mask>, view: Rect, slot: u64) {
         let Some(material) = self.map.materials.get(coat.material as usize).cloned() else { return };
-        self.draw_mask(painter, canvas, &material, &coat.mask, above, clip, view, slot);
+        self.draw_mask(painter, canvas, &material, &coat.mask, above, below, clip, view, slot);
     }
 
     /// Маска, залитая материалом: сила точки — прозрачность. Кусками маски: видимые куски
     /// берутся из кэша и перестраиваются, только если в них (или у соседей, или в слоях
     /// над ними) что-то поменялось.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_mask(&mut self, painter: &egui::Painter, canvas: Rect, material: &Material, m: &Mask, above: &[Coat], clip: Option<&Mask>, view: Rect, slot: u64) {
+    pub(super) fn draw_mask(&mut self, painter: &egui::Painter, canvas: Rect, material: &Material, m: &Mask, above: &[Coat], below: &[Coat], clip: Option<&Mask>, view: Rect, slot: u64) {
         let res = RES as f32;
         // Мельче четырёх точек экрана четырёхугольник не дробится: дальше глаз не различит,
         // а на большой карте издалека это сотни тысяч лишних вершин.
@@ -95,11 +103,14 @@ impl App {
         // по кривой Катмулла — Рома через соседние точки. По прямой между четырьмя
         // углами край ложится ступеньками в шаг маски, по кривой — плавной линией.
         let detail = if step == 1 { ((px / 6.0).ceil() as usize).clamp(1, 8) } else { 1 };
+        // Ложится ли слой по рисунку нижних: у каких из них рисунок есть.
+        let seeps = !material.seep.is_off() && tex.is_some() && !self.seams.broken();
+        let drawn: Vec<bool> = if seeps { below.iter().map(|c| self.map.materials.get(c.material as usize).is_some_and(|m| matches!(m.paint, Paint::Texture(_)))).collect() } else { Vec::new() };
         // Общая часть ключа: вид слоя, шаг, дробление, размер маски.
         let base = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (tex, tile[0].to_bits(), tile[1].to_bits(), tint, material.rot.to_bits(), step, detail, m.w, m.h, above.len(), clip.is_some()).hash(&mut h);
+            (tex, tile[0].to_bits(), tile[1].to_bits(), tint, material.rot.to_bits(), step, detail, m.w, m.h, above.len(), clip.is_some(), &drawn).hash(&mut h);
             h.finish()
         };
         // Кэшируется кусками: чем мельче дробление вблизи, тем мельче кусок — вершин в куске
@@ -110,6 +121,11 @@ impl App {
             3 | 4 => 2,
             _ => 3,
         };
+        // Куски не крупнее 8×8 клеток, пока их в окне немного: мазок кисти перестраивает только
+        // тронутые. А слой по рисунку нижних различает под куском всего несколько полов, и
+        // комнат в крупном куске для него слишком много; издали рисунка не видно.
+        let few = (i1 - i0) as usize / mask::CHUNK < 8 && (j1 - j0) as usize / mask::CHUNK < 8;
+        let tshift = if few || seeps && self.cam.scale * self.canvas_ppp.max(1.0) >= seams::FAR { tshift.max(2) } else { tshift };
         let tsz = mask::CHUNK >> tshift;
         let (npw, nph) = (m.w.div_ceil(tsz).max(1), m.h.div_ceil(tsz).max(1));
         let piece_of = |v: isize, n: usize| ((v.max(0) as usize) / tsz).min(n - 1);
@@ -134,6 +150,11 @@ impl App {
                 if let Some(cl) = clip {
                     h = mix(h, cl.chunk_gen(c));
                 }
+                if seeps {
+                    for b in below {
+                        h = mix(h, b.mask.chunk_gen(c));
+                    }
+                }
                 own[(cy - cy0) * cw + cx - cx0] = h;
             }
         }
@@ -143,22 +164,42 @@ impl App {
             Some(id) => egui::Mesh::with_texture(id),
             None => egui::Mesh::default(),
         };
+        // Куски с одними и теми же полами под ними — одним листом.
+        let mut sheets: Vec<(Vec<usize>, Vec<seams::Vertex>, Vec<u32>)> = Vec::new();
         let cam = self.cam;
         let started = crate::plat::Instant::now();
         for pj in py0..=py1 {
             for pi in px0..=px1 {
                 let (cx, cy) = (pi * tsz / mask::CHUNK, pj * tsz / mask::CHUNK);
                 let mut key = mix(base, (pi as u64) << 32 | pj as u64);
-                for y in cy.saturating_sub(1)..=(cy + 1).min(ny - 1) {
-                    for x in cx.saturating_sub(1)..=(cx + 1).min(nx - 1) {
+                // Соседний кусок маски — только если этот лежит у него на краю: иначе мазок
+                // перестраивал бы и всё, чего не касался.
+                let part = |p: usize| (p % (1 << tshift) == 0, (p + 1) % (1 << tshift) == 0);
+                let ((west, east), (north, south)) = (part(pi), part(pj));
+                for y in cy - (north && cy > 0) as usize..=(cy + south as usize).min(ny - 1) {
+                    for x in cx - (west && cx > 0) as usize..=(cx + east as usize).min(nx - 1) {
                         key = mix(key, own[(y - cy0) * cw + x - cx0]);
                     }
                 }
                 let id = (slot ^ under.rotate_left(56), (tshift as u32) << 28 | (pj * npw + pi) as u32);
-                let fresh = self.ground_cache.pieces.get(&id).is_some_and(|p| p.key == key);
+                let mut fresh = self.ground_cache.pieces.get(&id).is_some_and(|p| p.key == key);
+                let mut print = 0;
+                if !fresh {
+                    // Точки, что берёт кусок, — с запасом на соседние квадраты.
+                    let area = |p: usize| (p * tsz).saturating_sub(2)..(p + 1) * tsz + 10;
+                    print = m.print_area(mix(base, (pi as u64) << 32 | pj as u64), area(pi), area(pj));
+                    let others = above.iter().map(|a| &a.mask).chain(clip).chain(below.iter().filter(|_| seeps).map(|b| &b.mask));
+                    print = others.fold(print, |h, o| o.print_area(h, area(pi), area(pj)));
+                    if let Some(p) = self.ground_cache.pieces.get_mut(&id).filter(|p| p.print == print) {
+                        p.key = key;
+                        fresh = true;
+                    }
+                }
                 if !fresh {
                     let (verts, idx) = ground_piece(m, above, clip, step, detail, tex.is_some(), tile, tint, material.rot, pi, pj, tsz);
-                    let piece = GroundMesh { key, verts, idx, used: frame };
+                    let floors = if verts.is_empty() { Vec::new() } else { floors_under(below, &drawn, pi, pj, tsz, step) };
+                    let under = if seeps { under_shares(&verts, below, &floors) } else { Vec::new() };
+                    let piece = GroundMesh { key, print, verts, idx, under, floors, used: frame };
                     self.ground_cache.bytes += piece_bytes(&piece);
                     if let Some(old) = self.ground_cache.pieces.insert(id, piece) {
                         self.ground_cache.bytes -= piece_bytes(&old);
@@ -167,12 +208,45 @@ impl App {
                 let Some(piece) = self.ground_cache.pieces.get_mut(&id) else { continue };
                 piece.used = frame;
                 // В точки экрана — только сдвиг и масштаб.
+                if seeps {
+                    if piece.verts.is_empty() {
+                        continue;
+                    }
+                    let k = sheets.iter().position(|s| s.0 == piece.floors).unwrap_or_else(|| {
+                        sheets.push((piece.floors.clone(), Vec::new(), Vec::new()));
+                        sheets.len() - 1
+                    });
+                    let (_, verts, idx) = &mut sheets[k];
+                    let base_v = verts.len() as u32;
+                    verts.extend(piece.verts.iter().zip(&piece.under).map(|(v, u)| {
+                        let at = [v.pos.x, v.pos.y];
+                        seams::Vertex { pos: cam.to_screen(canvas, at).into(), uv: v.uv.into(), at, share: v.color.a() as f32 / 255.0, under: *u }
+                    }));
+                    idx.extend(piece.idx.iter().map(|&i| i + base_v));
+                    continue;
+                }
                 let base_v = mesh.vertices.len() as u32;
                 mesh.vertices.extend(piece.verts.iter().map(|v| egui::epaint::Vertex { pos: cam.to_screen(canvas, [v.pos.x, v.pos.y]), ..*v }));
                 mesh.indices.extend(piece.idx.iter().map(|&i| i + base_v));
             }
         }
         self.prof.add("ground_pieces", started);
+        if let Some(texture) = tex.filter(|_| seeps) {
+            let scale = self.cam.scale * self.canvas_ppp.max(1.0);
+            for (floors, mut vertices, indices) in sheets {
+                let mut under = Vec::new();
+                for (n, &k) in floors.iter().enumerate() {
+                    let ready = self.under_floor(below[k].material);
+                    // Высота ещё не раскрыта: пол пока без рисунка.
+                    if ready.is_none() {
+                        vertices.iter_mut().for_each(|v| v.under[n] = 0);
+                    }
+                    under.push(ready.unwrap_or(seams::Under { height: texture, turn: [0.0; 4] }));
+                }
+                self.seams.paint(painter, seams::Sheet { texture, under, high: material.seep == map::Seep::High, scale, vertices, indices });
+            }
+            return;
+        }
         if mesh.is_empty() {
             return;
         }
@@ -181,6 +255,18 @@ impl App {
         } else {
             painter.add(Shape::mesh(mesh));
         }
+    }
+
+    /// Картинка высоты пола под слоем, что ложится по рисунку, и как точка карты попадает в его
+    /// плитку. `None` — пол без картинки или она ещё не раскрыта.
+    fn under_floor(&mut self, material: u8) -> Option<seams::Under> {
+        let m = self.map.materials.get(material as usize)?;
+        let Paint::Texture(key) = &m.paint else { return None };
+        let key = if m.vary { format!("{}{key}", library::VARY) } else { key.clone() };
+        let (rs, rc) = m.rot.to_radians().sin_cos();
+        let (height, px) = self.textures.height(&key)?;
+        let tile = px.map(|p| (p as f32 / PX_PER_CELL).max(MIN_TILE));
+        Some(seams::Under { height, turn: [rc / tile[0], rs / tile[0], -rs / tile[1], rc / tile[1]] })
     }
 
     /// Крыша: скаты своей картинкой, каждый со своей освещённостью; гребни на
@@ -686,6 +772,64 @@ pub(super) fn outline_ppc(want: f32, span: f32, exact: bool) -> f32 {
     }
     const STEPS: [f32; 10] = [8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0];
     STEPS.iter().copied().find(|s| *s >= want * 0.85).unwrap_or(library::PX_PER_CELL).min(4096.0 / span).max(4.0)
+}
+
+/// Какие полы с рисунком лежат под куском `(pi, pj)`: не больше [`seams::UNDER`] — тех, кого там
+/// больше. По куску, а не по карте: в подземелье у каждой комнаты свой пол.
+fn floors_under(below: &[Coat], drawn: &[bool], pi: usize, pj: usize, tsz: usize, step: usize) -> Vec<usize> {
+    let mut found: Vec<(u32, usize)> = below
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| drawn.get(*k).copied().unwrap_or(false))
+        .filter_map(|(k, c)| {
+            // С запасом в шаг: квадраты у края куска берут точки соседа.
+            let at = |p: usize| (p * tsz) as isize - 1..=((p + 1) * tsz + step) as isize;
+            let sum: u32 = at(pj).map(|j| at(pi).map(|i| c.mask.get(i, j) as u32).sum::<u32>()).sum();
+            (sum > 0).then_some((sum, k))
+        })
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.truncate(seams::UNDER);
+    let mut floors: Vec<usize> = found.into_iter().map(|f| f.1).collect();
+    floors.sort_unstable();
+    floors
+}
+
+/// Чей пол виден под каждой вершиной слоя: доли полов `chosen` среди всех нижних, 0–255.
+/// Слои делят точку между собой, поэтому считается не доля в маске, а доля среди нижних.
+fn under_shares(verts: &[egui::epaint::Vertex], below: &[Coat], chosen: &[usize]) -> Vec<[u8; seams::UNDER]> {
+    let res = RES as f32;
+    // Слои, которых под куском нет, не считаются: в подземелье полов десяток, под куском — один-два.
+    let (lo, hi) = verts.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(l, h), v| ([l[0].min(v.pos.x), l[1].min(v.pos.y)], [h[0].max(v.pos.x), h[1].max(v.pos.y)]));
+    let span = |k: usize| ((lo[k] * res) as isize - 1)..=((hi[k] * res) as isize + 1);
+    let below: Vec<(usize, &Mask)> = below.iter().enumerate().map(|(k, c)| (k, &c.mask)).filter(|(_, m)| !verts.is_empty() && span(1).any(|j| span(0).any(|i| m.get(i, j) > 0))).collect();
+    let part_of: Vec<Option<usize>> = below.iter().map(|(k, _)| chosen.iter().position(|c| c == k)).collect();
+    verts
+        .iter()
+        .map(|v| {
+            let mut out = [0u8; seams::UNDER];
+            if v.color.a() == 0 {
+                return out;
+            }
+            let (x, y) = (v.pos.x * res - 0.5, v.pos.y * res - 0.5);
+            let (i, j) = (x.floor(), y.floor());
+            let (fx, fy) = (x - i, y - j);
+            let mut part = [0f32; seams::UNDER];
+            let mut total = 0f32;
+            for ((_, m), n) in below.iter().zip(&part_of) {
+                let at = |di: isize, dj: isize| m.get((i as isize + di).clamp(0, m.w as isize - 1), (j as isize + dj).clamp(0, m.h as isize - 1)) as f32;
+                let s = (at(0, 0) * (1.0 - fx) + at(1, 0) * fx) * (1.0 - fy) + (at(0, 1) * (1.0 - fx) + at(1, 1) * fx) * fy;
+                total += s;
+                if let Some(n) = n {
+                    part[*n] = s;
+                }
+            }
+            if total > 0.0 {
+                out = part.map(|p| (p / total * 255.0).round() as u8);
+            }
+            out
+        })
+        .collect()
 }
 
 /// Сетка куска `(pi, pj)` со стороной `tsz` точек маски в координатах карты: то же, что рисовалось прежде по

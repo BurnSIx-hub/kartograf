@@ -1079,7 +1079,7 @@ mod tests {
     #[test]
     fn indoors_the_ground_does_not_wave_and_water_knows_it() {
         let mut m = crate::map::Map::new(32, 20);
-        let grass = m.material_index(Material { name: "Трава".into(), paint: crate::map::Paint::Texture("builtin:grass_green".into()), vary: false, live: Live::Auto, rot: 0.0 }).unwrap();
+        let grass = m.material_index(Material { name: "Трава".into(), paint: crate::map::Paint::Texture("builtin:grass_green".into()), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap();
         m.paint_rect(crate::map::Layer::Floor, (0, 0), (31, 19), Some(grass));
         let mut d = fresh();
         dig(&mut d, Dig::Pit, 5.0, 3.0, &[[8.0, 8.0], [12.0, 9.0]]);

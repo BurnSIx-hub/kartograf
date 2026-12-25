@@ -49,7 +49,7 @@ globalThis.foundry = { utils: { mergeObject: (a, b) => merge(clone(a), b), deepC
 const gm = { id: "gm", isGM: true }, helper = { id: "helper", isGM: true }, player = { id: "player", isGM: false };
 globalThis.game = { i18n: { format: (k) => k } };
 const file = process.argv[2] ?? new URL("../foundry/scripts/main.js", import.meta.url);
-const { chests, chestsToTiles } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
+const { chests, chestsToTiles, seeRealTile } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
 /** Дать дойти всему, что обработчики начали и не ждут. */
 const settle = () => new Promise((r) => setTimeout(r, 25));
 const tick = () => new Promise((r) => setTimeout(r, 1));
@@ -437,6 +437,20 @@ const cases = {
     const mark = (id) => !!game.actors.get(id).flags[OWN]?.chest;
     assert.deepEqual([mark("his"), mark("old"), mark("worn")], [false, true, true]);
     assert.ok(["his", "old", "worn"].every((id) => game.actors.get(id).folder), "в папку сундуков — все");
+  },
+  async "видимость сундука проверяют по настоящему тайлу"() {
+    // Чужая проверка, как у SUtils: зовёт `getFlag` у документа.
+    const proto = { testVisibility: (points, { object } = {}) => { object?.document?.getFlag("sweetyutilities", "tokens"); return object ?? null; } };
+    const fake = { id: "tile:box", document: { flags: {} } }, tile = { id: "box", document: { getFlag() {} } }, token = { id: "hero", document: { getFlag() {} } };
+    const was = globalThis.canvas;
+    globalThis.canvas = { tiles: { get: (id) => (id === "box" ? tile : undefined) } };
+    try {
+      assert.throws(() => proto.testVisibility({}, { object: fake }), "без подмены проверка падает");
+      seeRealTile(proto);
+      assert.equal(proto.testVisibility({}, { tolerance: 5, object: fake }), tile);
+      assert.equal(proto.testVisibility({}, { object: token }), token, "остальное — как было");
+      assert.equal(proto.testVisibility({}), null);
+    } finally { globalThis.canvas = was; }
   },
 };
 

@@ -4,6 +4,7 @@ use crate::export;
 use crate::generate::{self, Options};
 use crate::library::{self, Kind, Library, PX_PER_CELL, Textures};
 use crate::blend::Blend;
+use crate::seams::Seams;
 use crate::map::{self, Coat, Layer, Map, Material, Paint, Portal, PortalKind, Prop, Segment, Wall};
 use crate::mask::{self, Brush, Mask, RES, Shape as Tip};
 use crate::palette::Palette;
@@ -579,6 +580,9 @@ pub struct App {
     /// Клетка, с которой начали тянуть заливку.
     drag_from: Option<(i32, i32)>,
     pub brush: Brush,
+    /// Сколько кладёт за мазок пол, что ложится сперва в швы: своя «сила», чтобы первый же
+    /// мазок не закрыл камни сплошь.
+    pub seep_flow: f32,
     /// Где был последний отпечаток идущего мазка.
     stroke_last: Option<[f32; 2]>,
     /// Где сейчас курсор в мазке: отпечатки идут с шагом и могут не дойти до него.
@@ -676,6 +680,8 @@ pub struct App {
     big: Option<exporting::BigJob>,
     /// Стены комнат целыми ломаными и отпечаток того, из чего они собраны.
     wall_lines: Option<(u64, std::rc::Rc<draw::WallLines>)>,
+    /// Стены, что висят над ямами, и отпечаток стен и рельефа.
+    hung: Option<(u64, std::rc::Rc<Vec<(Segment, f32)>>)>,
     /// Не все крыши по контуру нарисованы под нынешний масштаб: снимок ждёт.
     outline_pending: bool,
     /// Этажи ниже текущего, видные сквозь его пустоту и решётки: их кэши отрисовки
@@ -747,6 +753,8 @@ pub struct App {
     pub library: Library,
     pub textures: Textures,
     blend: Blend,
+    /// Слои, что ложатся по рисунку нижнего пола.
+    seams: Seams,
     pub browse: Kind,
     pub query: String,
     filtered: Vec<usize>,
@@ -992,6 +1000,7 @@ impl App {
             below: Vec::new(),
             drag_from: None,
             brush: Brush::default(),
+            seep_flow: 0.35,
             stroke_last: None,
             stroke_tip: [0.0, 0.0],
             stroke_max: Default::default(),
@@ -1055,6 +1064,7 @@ impl App {
             outline_last: std::collections::HashMap::new(),
             roof_jobs: std::collections::HashMap::new(),
             wall_lines: None,
+            hung: None,
             big: None,
             outline_pending: false,
             under: std::collections::HashMap::new(),
@@ -1094,6 +1104,7 @@ impl App {
             library,
             textures: Textures::new(&cc.egui_ctx),
             blend: Blend::default(),
+            seams: Seams::default(),
             browse: Kind::Floor,
             query: String::new(),
             filtered: Vec::new(),

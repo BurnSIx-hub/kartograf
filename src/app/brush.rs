@@ -55,9 +55,18 @@ impl App {
             }
             return;
         }
+        if self.seeping() {
+            let (w, h) = (probe.rooms.w, probe.rooms.h);
+            let mut weights = if self.brush.shape == Tip::Oval { mask::oval(w, h, a, b) } else { mask::cells(w, h, a, b) };
+            weights.iter_mut().for_each(|w| w.1 *= self.seep_flow);
+            self.checkpoint();
+            self.map.paint_seeping(self.material, &weights);
+            self.map.prune();
+            return;
+        }
         let (layer, material) = match self.tool {
             Tool::Erase => (Layer::Floor, None),
-            Tool::Dungeon => (Layer::Rooms, Some(self.material)),
+            Tool::Dungeon => (Layer::Rooms, Some(self.room_material())),
             _ => (Layer::Floor, Some(self.material)),
         };
         let changed = if self.brush.shape == Tip::Oval {
@@ -69,6 +78,43 @@ impl App {
             self.checkpoint();
             self.map = probe;
         }
+    }
+
+    /// Кладёт ли кисть пол по рисунку нижнего ([`map::Seep`]).
+    pub(super) fn seeping(&self) -> bool {
+        self.tool == Tool::Floor && !self.brush_erase && self.map.seeps(self.material)
+    }
+
+    /// Слой лёг не туда — на камни вместо швов: перевернуть его целиком, вместе с нарисованным.
+    pub(super) fn flip_seep(&mut self) {
+        let Some(m) = self.map.materials.get(self.material).cloned() else { return };
+        let seep = match m.seep {
+            map::Seep::Off => return,
+            map::Seep::Low => map::Seep::High,
+            map::Seep::High => map::Seep::Low,
+        };
+        self.checkpoint();
+        self.map.materials[self.material].seep = seep;
+    }
+
+    /// Пол новой комнаты: под ним рисунка нет, и ложиться «в швы» ему не во что.
+    fn room_material(&mut self) -> usize {
+        self.map.material_with_seep(self.material, map::Seep::Off).unwrap_or(self.material)
+    }
+
+    /// Класть выбранный пол сперва в швы нижнего (или наоборот) либо обычным краем. Уже
+    /// нарисованное не меняется: у такого слоя свой номер в палитре.
+    pub(super) fn set_seep(&mut self, seep: map::Seep) {
+        let mut probe = self.map.clone();
+        let Some(i) = probe.material_with_seep(self.material, seep) else {
+            self.error = Some("В карте уже 255 материалов — больше не помещается.".into());
+            return;
+        };
+        if probe.materials.len() != self.map.materials.len() {
+            self.checkpoint();
+            self.map = probe;
+        }
+        self.material = i;
     }
 
     /// Второй угол рамки; с Shift у овала — квадрат, чтобы вышел круг.
@@ -89,6 +135,9 @@ impl App {
         let mut brush = self.brush;
         if self.tool == Tool::Shade {
             brush.hardness = 1.0 - self.shade_soft;
+        }
+        if self.seeping() {
+            brush.flow = self.seep_flow;
         }
         let mut weights = mask::dab(self.map.rooms.w, self.map.rooms.h, &brush, w, self.dabs);
         self.dabs = self.dabs.wrapping_add(1);
@@ -135,7 +184,11 @@ impl App {
             // Alt, как в Dungeondraft: кисть пола стирает свой материал, подземелья — комнаты.
             Tool::Floor if self.brush_erase => self.map.fade_material(self.material, &weights),
             Tool::Dungeon if self.brush_erase => self.map.erase_rooms(&weights),
-            Tool::Dungeon => self.map.paint(Layer::Rooms, self.material, &weights),
+            Tool::Dungeon => {
+                let m = self.room_material();
+                self.map.paint(Layer::Rooms, m, &weights);
+            }
+            _ if self.seeping() => self.map.paint_seeping(self.material, &weights),
             _ => self.map.paint(Layer::Floor, self.material, &weights),
         }
         self.edges_dirty = true;

@@ -514,7 +514,8 @@ impl App {
             for (i, m) in materials.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let resp = self.swatch(ui, &m.paint, 18.0);
-                    let label = ui.selectable_label(self.material == i, &m.name);
+                    let name = if m.seep.is_off() { m.name.clone() } else { format!("{} · в швы", m.name) };
+                    let label = ui.selectable_label(self.material == i, name);
                     if resp.clicked() || label.clicked() {
                         self.material = i;
                         self.recolor_path();
@@ -566,6 +567,24 @@ impl App {
             {
                 self.checkpoint();
                 self.map.materials[self.material].vary = vary;
+            }
+            if self.tool == Tool::Floor {
+                ui.horizontal(|ui| {
+                    let mut on = !m.seep.is_off();
+                    if ui
+                        .checkbox(&mut on, "Сперва в швы")
+                        .on_hover_text("Мох, снег, грязь ложатся по рисунку пола под ними: первый мазок — в швы между камнями, следующие — и на сами камни. Работает и в комнатах.")
+                        .changed()
+                    {
+                        self.set_seep(if on { map::Seep::Low } else { map::Seep::Off });
+                    }
+                    if on {
+                        let mut high = m.seep == map::Seep::High;
+                        if ui.checkbox(&mut high, "наоборот").on_hover_text("Сперва на камни, а швы остаются. Для пыли и инея или если слой лёг не в швы. Меняет и уже нарисованное этим слоем.").changed() {
+                            self.flip_seep();
+                        }
+                    }
+                });
             }
         }
 
@@ -739,7 +758,10 @@ impl App {
                             if self.tool != Tool::Shade {
                                 ui.add(egui::Slider::new(&mut self.brush.hardness, 0.0..=1.0).text("жёсткость"));
                             }
-                            ui.add(egui::Slider::new(&mut self.brush.flow, 0.05..=1.0).text("сила"));
+                            let flow = if self.tool == Tool::Floor && self.map.seeps(self.material) { &mut self.seep_flow } else { &mut self.brush.flow };
+                            ui.add(egui::Slider::new(flow, 0.05..=1.0).text("сила"));
+                        } else if self.tool == Tool::Floor && self.map.seeps(self.material) {
+                            ui.add(egui::Slider::new(&mut self.seep_flow, 0.05..=1.0).text("сила"));
                         }
                     }
                     Tool::Door => {

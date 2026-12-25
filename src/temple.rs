@@ -187,7 +187,7 @@ impl Gear {
         };
         let figure = |slot: &str| opt(slot).unwrap_or_else(|| kit.statue.clone());
         let flame = |color: &str| if missing("brazier_lit") { kit.brazier.clone() } else { asset_toned("brazier_lit", color) };
-        let strip = |name: &str, paint: Paint| Material { name: name.into(), paint, vary: false, live: Live::Auto, rot: 0.0 };
+        let strip = |name: &str, paint: Paint| Material { name: name.into(), paint, vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() };
         // Узор ложится на цвет: у части текстур FA полотно просвечивает.
         let mut weave = vec![strip("Кайма ковра", Paint::Color(TRIM)), strip("Храмовый ковёр", Paint::Color(plain))];
         if !missing("temple_carpet") {
@@ -528,7 +528,7 @@ fn fill_pool(m: &mut Map, c: &Chamber) {
     let k = mask::RES as f32;
     // Своё имя: в Foundry вода купели стоит и молчит, рыб в ней нет (`Material::fishless`).
     let paint = Paint::Texture(asset("water_shallow").key);
-    let wet = m.material_index(Material { name: "Купель".into(), paint, vary: false, live: Live::Auto, rot: 0.0 }).unwrap_or(0);
+    let wet = m.material_index(Material { name: "Купель".into(), paint, vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap_or(0);
     let r = c.r;
     let mut water = Vec::new();
     for j in (r.y as usize * mask::RES)..((r.y + r.h) as usize * mask::RES).min(mh) {
@@ -544,7 +544,7 @@ fn fill_pool(m: &mut Map, c: &Chamber) {
         Paint::Texture(key) => library::label(key),
         Paint::Color(_) => "Борт".into(),
     };
-    let stone = m.material_index(Material { name, paint, vary: false, live: Live::Auto, rot: 0.0 });
+    let stone = m.material_index(Material { name, paint, vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() });
     let n = outer.len();
     for i in 0..n {
         let j = (i + 1) % n;
@@ -1717,7 +1717,7 @@ impl Theme for Temple {
     fn floors(m: &mut Map, p: &Plan, rooms: &[Chamber], scenes: &[Scene]) {
         if p.style.floor.is_none() {
             let key = asset("temple_hall").key;
-            let tiles = m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0 });
+            let tiles = m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() });
             let hall = |s: Scene| matches!(s, Scene::Climax | Scene::Chapel | Scene::Font | Scene::Oracle | Scene::Rite);
             for i in (0..rooms.len()).filter(|&i| hall(scenes[i]) && p.rooms.get(i).is_none_or(|s| s.floor.is_none())) {
                 if let Some(t) = tiles {

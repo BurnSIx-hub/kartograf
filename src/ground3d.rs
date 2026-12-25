@@ -11,7 +11,7 @@
 
 use crate::map::{Map, Prop, Segment};
 use crate::platform::{self, Stair, StairGeo, TREAD};
-use crate::scene3d::{Block, Cover, Field, Ground, Picture, SAG, STOREY, Skin, Top};
+use crate::scene3d::{Block, Cover, Field, Ground, Picture, SAG, STOREY, Skin, Stand, Top};
 
 /// Видимая ширина стенки помоста → его настоящая высота: ступень на карте — 0,08 клетки
 /// стенки, на деле — 0,12 (7 дюймов); помост в пять ступеней — 0,6 клетки (3 фута).
@@ -60,7 +60,8 @@ pub fn over_flight(map: &Map, below: &Map, skip: &dyn Fn(&Prop) -> bool) -> std:
 pub fn ground(map: &Map, high: bool, upper: Option<&Cover>, picture: &dyn Fn(&str) -> Option<Picture>, skip: &dyn Fn(&Prop) -> bool) -> (Ground, Vec<usize>) {
     // Кручи рельефа — серединой полосы кромки обрыва, как бока стен: середина без кромок.
     let cliff = map.relief.as_ref().filter(|r| !r.is_flat()).and_then(|r| picture(&r.face_key())).map(|p| Picture { key: side_key(&p.key), size: [p.size[0], (p.size[1] / 2).max(1)], alpha: false });
-    let mut g = Ground { relief: field(map, high), blocks: Vec::new(), cliff };
+    let (relief, stand) = field(map, high);
+    let mut g = Ground { relief, blocks: Vec::new(), cliff, stand };
     for pl in &map.platforms {
         let poly = platform::tidy(&pl.points);
         if poly.len() < 3 || pl.height <= 0.0 {
@@ -96,18 +97,20 @@ pub fn ground(map: &Map, high: bool, upper: Option<&Cover>, picture: &dyn Fn(&st
     (g, flights)
 }
 
-/// Рельеф карты сеткой высот — ярусы вместе с ямами и кочками; ровный — нет.
-fn field(map: &Map, high: bool) -> Option<Field> {
+/// Рельеф карты сеткой высот — ярусы вместе с ямами и кочками; ровный — нет. Второе — как стены
+/// стоят над его ямами.
+fn field(map: &Map, high: bool) -> (Option<Field>, Option<Stand>) {
     let tiers = map.relief.as_ref().filter(|r| !r.is_flat());
     let dents = map.dents.as_ref().filter(|d| d.layers().any(|l| !l.power.is_empty()));
     if tiers.is_none() && dents.is_none() {
-        return None;
+        return (None, None);
     }
     let (w, h) = (map.width as f32, map.height as f32);
     let step = FIELD_STEP.max((w * h / FIELD_MAX).sqrt());
     let (nw, nh) = ((w / step).ceil() as usize + 1, (h / step).ceil() as usize + 1);
     let spot = |k: usize| [((k % nw) as f32 * step).min(w), ((k / nw) as f32 * step).min(h)];
-    let small: Vec<f32> = dents
+    // Высота мелкого рельефа в узле: с налитым и без него.
+    let small: Vec<[f32; 2]> = dents
         .map(|d| {
             // На воде рельефа нет и на картинке: яма у берега не прогибает озеро.
             let every = ((step * crate::mask::RES as f32) as usize).max(1);
@@ -124,18 +127,25 @@ fn field(map: &Map, high: bool) -> Option<Field> {
                 .map(|k| {
                     // Налитое — ровной поверхностью: дно под ним видно на картинке.
                     let (p, land) = (spot(k), land(spot(k)));
-                    if land > 0.5 { d.wet_height(p, d.height(p) * land) } else { d.height(p) * land }
+                    let dry = d.height(p) * land;
+                    [if land > 0.5 { d.wet_height(p, dry) } else { dry }, dry]
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let small = (small.iter().any(|v| v.abs() >= crate::dents::RISE_3D)).then_some(small);
+    let small = (small.iter().any(|v| v[0].abs() >= crate::dents::RISE_3D)).then_some(small);
     if tiers.is_none() && small.is_none() {
-        return None;
+        return (None, None);
     }
     let least = if high { SAG } else { f32::MIN };
-    let data = (0..nw * nh).map(|k| (tiers.map_or(0.0, |r| r.at(spot(k))) + small.as_ref().map_or(0.0, |s| s[k])).max(least)).collect();
-    Some(Field { w: nw, h: nh, step, data })
+    let grid = |f: &dyn Fn(usize) -> f32| Field { w: nw, h: nh, step, data: (0..nw * nh).map(f).collect() };
+    let tier = |k: usize| tiers.map_or(0.0, |r| r.at(spot(k)));
+    let relief = grid(&|k| (tier(k) + small.as_ref().map_or(0.0, |s| s[k][0])).max(least));
+    let stand = small.filter(|s| s.iter().any(|v| v[1] <= -crate::dents::RISE_3D)).map(|s| Stand {
+        base: grid(&|k| (tier(k) + s[k][1].max(0.0)).max(least)),
+        sole: grid(&|k| (-s[k][1]).clamp(0.0, crate::dents::FOOTING)),
+    });
+    (Some(relief), stand)
 }
 
 /// Лестница помоста: ступени от края наружу (верхняя — на ступень ниже площадки) или пандус.
@@ -362,6 +372,28 @@ mod tests {
         let at = |high| ground(&m, high, None, &none, &no).0.at([6.0, 6.0]);
         assert!(at(false) < SAG - 0.05 && at(true) == SAG, "внизу {}, наверху {}", at(false), at(true));
         const { assert!(SAG + STOREY > 0.1, "дно верхней ямы выше пола нижнего этажа") };
+    }
+
+    #[test]
+    fn walls_keep_level_over_pits() {
+        use crate::dents::{Brush, Dents, Dig, FOOTING, Look};
+        let mut m = map(20, 12);
+        let grass = m.materials.iter().position(|x| matches!(&x.paint, crate::map::Paint::Texture(t) if t == "builtin:grass_green"));
+        m.paint_rect(crate::map::Layer::Floor, (0, 0), (19, 11), grass);
+        assert!(ground(&m, false, None, &none, &no).0.stand.is_none());
+        let mut d = Dents::for_cells(20, 12, Look::default(), String::new());
+        let mut dig = |dig, depth, x| d.draw(Brush { dig, size: 4.0, depth, add: false }, None, &[[x, 6.0]]);
+        dig(Dig::Pit, 6.0, 4.0);
+        dig(Dig::Pit, 1.5, 10.0);
+        dig(Dig::Hump, 2.0, 16.0);
+        m.dents = Some(d);
+        let g = ground(&m, false, None, &none, &no).0;
+        let stand = g.stand.as_ref().expect("есть ямы");
+        let at = |x: f32| (g.at([x, 6.0]), stand.base.at([x, 6.0]), stand.sole.at([x, 6.0]));
+        let (deep, shallow, hump) = (at(4.0), at(10.0), at(16.0));
+        assert!(deep.0 < -1.0 && deep.1 == 0.0 && deep.2 == FOOTING, "над глубокой — висит: {deep:?}");
+        assert!(shallow.0 < -0.2 && shallow.1 == 0.0 && (shallow.1 - shallow.2 - shallow.0).abs() < 1e-4, "в мелкой — до дна: {shallow:?}");
+        assert!(hump.0 > 0.2 && hump.1 == hump.0 && hump.2 == 0.0, "на кочке — на ней: {hump:?}");
     }
 
     #[test]

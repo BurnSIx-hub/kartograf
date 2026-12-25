@@ -434,6 +434,9 @@ impl App {
                 if x.rot != 0.0 {
                     j["angle"] = json!(x.rot);
                 }
+                if !x.seep.is_off() {
+                    j["seams"] = if x.seep == map::Seep::High { json!("raised") } else { json!(true) };
+                }
                 j
             }).collect::<Vec<_>>(),
             "cell": "5 ft (1.524 m); x right, y down, origin top-left",
@@ -934,6 +937,24 @@ impl App {
         // Свой «живой» вид: тот же материал, но с выбранным эффектом (или без) — отдельным.
         if let Some(live) = live_of(a)? {
             m = self.map.material_with_live(m, live).ok_or("в карте уже 255 материалов")?;
+        }
+        // По рисунку нижнего пола: `seams` — true (сперва в швы) или "raised" (сперва на камни).
+        let seep = match &a["seams"] {
+            Value::Bool(true) => Some(map::Seep::Low),
+            Value::Bool(false) => Some(map::Seep::Off),
+            Value::String(s) if s == "raised" => Some(map::Seep::High),
+            Value::Null => None,
+            _ => return Err("seams: true, false или \"raised\"".into()),
+        };
+        if let Some(seep) = seep {
+            m = self.map.material_with_seep(m, seep).ok_or("в карте уже 255 материалов")?;
+        }
+        if self.map.seeps(m) {
+            let strength = f(a, "strength").unwrap_or(0.35).clamp(0.0, 1.0);
+            weights.iter_mut().for_each(|w| w.1 *= strength);
+            self.checkpoint();
+            self.map.paint_seeping(m, &weights);
+            return Ok(json!({"material": m, "cells": cells, "seams": if self.map.materials[m].seep == map::Seep::High { json!("raised") } else { json!(true) }, "strength": strength, "feather": feather, "angle": self.map.materials[m].rot}));
         }
         self.checkpoint();
         self.map.paint(if room { Layer::Rooms } else { Layer::Floor }, m, &weights);
@@ -1957,7 +1978,7 @@ impl App {
             }
             None => {
                 let key = self.asset_key(v.as_str().unwrap_or_default())?;
-                let mat = Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: map::Live::Auto, rot: 0.0 };
+                let mat = Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() };
                 self.map.material_index(mat).ok_or("в карте уже 255 материалов".into())
             }
         }

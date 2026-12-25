@@ -397,6 +397,37 @@ impl Mask {
         }
     }
 
+    /// Отпечаток точек `[x0, x1) × [y0, y1)`, подмешанный к `h`: тот же — точки те же. Нужен, когда
+    /// отпечаток куска сменился, а поменялось ли именно здесь — неизвестно.
+    pub fn print_area(&self, mut h: u64, x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> u64 {
+        let mut mix = |v: u64| h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (x1, y1) = (x.end.min(self.w), y.end.min(self.h));
+        let mut top = y.start;
+        while top < y1 {
+            let end_y = ((top / CHUNK + 1) * CHUNK).min(y1);
+            let mut left = x.start;
+            while left < x1 {
+                let end_x = ((left / CHUNK + 1) * CHUNK).min(x1);
+                match &self.chunks[top / CHUNK * self.nx + left / CHUNK] {
+                    Chunk::Fill(v) => mix(1 << 63 | *v as u64),
+                    Chunk::Data(d) => {
+                        for j in top % CHUNK..top % CHUNK + end_y - top {
+                            let row = &d[j * CHUNK + left % CHUNK..][..end_x - left];
+                            for w in row.chunks(8) {
+                                let mut b = [0u8; 8];
+                                b[..w.len()].copy_from_slice(w);
+                                mix(u64::from_le_bytes(b));
+                            }
+                        }
+                    }
+                }
+                left = end_x;
+            }
+            top = end_y;
+        }
+        h
+    }
+
     /// Отпечатки плиток куска `c` ([`PRINT_TILE`]×[`PRINT_TILE`] точек) по строкам,
     /// одинаковые от запуска к запуску (кэш снимков выгрузки лежит на диске): плитка одной
     /// силы — по силе, где бы она ни лежала, иначе по точкам. Так кэш видит, где маска
@@ -1328,6 +1359,30 @@ mod tests {
     fn fill_cells(m: &mut Mask, a: (i32, i32), b: (i32, i32)) {
         let w = cells(m.w, m.h, a, b);
         fill(m, &w);
+    }
+
+    #[test]
+    fn the_print_of_an_area_follows_only_its_own_points() {
+        let mut m = Mask::new(300, 170);
+        for k in 0..400 {
+            m.set(k * 37 % 300, k * 53 % 170, (k % 255 + 1) as u8);
+        }
+        let area = |m: &Mask| m.print_area(7, 60..131, 40..99);
+        let was = area(&m);
+        assert_eq!(area(&m.clone()), was);
+        for (x, y) in [(59, 50), (131, 50), (70, 39), (70, 99), (299, 169)] {
+            let mut other = m.clone();
+            other.set(x, y, other.get(x as isize, y as isize) ^ 0x55);
+            assert_eq!(area(&other), was, "точка {x},{y} — снаружи");
+        }
+        for (x, y) in [(60, 40), (130, 98), (64, 64), (127, 63), (99, 71)] {
+            let mut other = m.clone();
+            other.set(x, y, other.get(x as isize, y as isize) ^ 0x55);
+            assert_ne!(area(&other), was, "точка {x},{y} — внутри");
+        }
+        assert_ne!(m.print_area(8, 60..131, 40..99), was, "начало считается");
+        // За краем маски точек нет, но и беды нет.
+        assert_eq!(m.print_area(7, 290..400, 160..900), m.print_area(7, 290..300, 160..170));
     }
 
     #[test]

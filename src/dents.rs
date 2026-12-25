@@ -13,7 +13,7 @@
 //! размылась бы: сила там уже полная. Поэтому на занятом месте у него своё поле ([`Layer`]),
 //! а высота земли — сумма всех.
 
-use crate::map::{Map, Material};
+use crate::map::{Map, Material, Segment};
 use crate::mask::{self, Mask};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,9 @@ pub const DEPTH: std::ops::RangeInclusive<f32> = 0.3..=10.0;
 pub const LIMIT: f32 = 2.0;
 /// Сколько слоёв ложится поверх основы в одном месте; дальше мазки вливаются в готовые.
 pub const LAYERS: usize = 8;
+/// Насколько стена уходит в землю, клетки (2 фута). Яма мельче её не подмывает, под глубокой —
+/// пустота: на картинке она темнеет, в 3D сквозь неё видно.
+pub const FOOTING: f32 = 0.4;
 /// Ямы и кочки, что в среднем по клетке мельче этого (клетки), в 3D не выдавливаются: их
 /// видно в картинке пола.
 pub const RISE_3D: f32 = 0.05;
@@ -418,6 +421,36 @@ impl Dents {
     pub fn lift_at(&self, p: [f32; 2]) -> f32 {
         let [i, j] = p.map(|v| (v * PER as f32).floor() as isize);
         self.lift(i, j)
+    }
+
+    /// Куски стен над ямами глубже [`FOOTING`]: под ними пусто. Стена — отрезок и половина её
+    /// толщины. Кусок берётся с запасом: у края пустота сходит на нет сама, по глубине.
+    pub fn undermined(&self, walls: impl IntoIterator<Item = (Segment, f32)>) -> Vec<(Segment, f32)> {
+        const PIECE: f32 = 0.4;
+        let mut out = Vec::new();
+        for ((a, b), half) in walls {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            if len < 1e-3 || half <= 0.0 {
+                continue;
+            }
+            let n = (len / PIECE).ceil() as usize;
+            let at = |t: f32, side: f32| [a[0] + dx * t - dy / len * side, a[1] + dy * t + dx / len * side];
+            let deep: Vec<bool> = (0..=2 * n).map(|k| [-half, 0.0, half].iter().any(|&o| self.lift_at(at(k as f32 / (2 * n) as f32, o)) < -FOOTING)).collect();
+            let near = |k: usize| deep[(2 * k).saturating_sub(2)..=(2 * k + 4).min(2 * n)].contains(&true);
+            let mut from = None;
+            for k in 0..=n {
+                match (from, k < n && near(k)) {
+                    (None, true) => from = Some(k),
+                    (Some(f), false) => {
+                        out.push(((at(f as f32 / n as f32, 0.0), at(k as f32 / n as f32, 0.0)), half));
+                        from = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     /// Кистью ничего не тронуто.
@@ -1130,6 +1163,23 @@ mod tests {
         let was = ground_print(&m);
         m.paths[1].points[2][0] += 0.01;
         assert_ne!(was, ground_print(&m), "дорогу подвинули");
+    }
+
+    #[test]
+    fn only_a_deep_pit_leaves_a_wall_hanging() {
+        let wall = |x0: f32, x1: f32| (([x0, 5.0], [x1, 5.0]), 0.25);
+        let mut d = Dents::for_cells(40, 10, Look::default(), String::new());
+        d.draw(Brush { depth: 5.0, ..pit(3.0) }, None, &[[10.0, 5.0]]);
+        d.draw(Brush { depth: 1.5, ..pit(3.0) }, None, &[[25.0, 5.0]]);
+        let hung = d.undermined([wall(0.0, 40.0), wall(30.0, 38.0)]);
+        assert_eq!(hung.len(), 1, "мелкая яма стену не подмывает: {hung:?}");
+        let ((a, b), half) = hung[0];
+        assert!(a[0] > 7.5 && a[0] < 9.6 && b[0] > 10.4 && b[0] < 12.5 && half == 0.25, "{a:?} {b:?}");
+        // Проём над ямой — не стена, точка вместо стены — тоже.
+        assert!(d.undermined([wall(0.0, 7.0), wall(13.0, 40.0), wall(10.0, 10.0)]).is_empty());
+        // Засыпали — стена снова на земле.
+        d.draw(Brush { dig: Dig::Level, size: 5.0, depth: 1.0, add: false }, None, &[[8.0, 5.0], [12.0, 5.0]]);
+        assert!(d.undermined([wall(0.0, 40.0)]).is_empty());
     }
 
     #[test]

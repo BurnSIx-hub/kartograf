@@ -981,7 +981,7 @@ impl Theme for Crypt {
         if !missing("crypt_hall") && p.style.floor.is_none() {
             let stone = m.room_floor.first().and_then(|c| m.materials.get(c.material as usize)).map(|x| x.name.to_lowercase()).unwrap_or_default();
             let key = asset_toned("crypt_hall", if stone.contains("volcanic") { "volcanic" } else { "slate" }).key;
-            let tiles = m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0 });
+            let tiles = m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() });
             for i in (0..rooms.len()).filter(|&i| matches!(scenes[i], Scene::Climax | Scene::Chapel) && p.rooms.get(i).is_none_or(|s| s.floor.is_none())) {
                 if let Some(t) = tiles {
                     let (mw, mh) = (m.rooms.w, m.rooms.h);

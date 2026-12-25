@@ -1732,7 +1732,7 @@ impl Theme for Prison {
         }
         for i in (0..rooms.len()).filter(|&i| scenes[i] == Scene::Warden && p.rooms.get(i).is_none_or(|s| s.floor.is_none())) {
             let key = asset_toned("wood_planks", "dark").key;
-            if let Some(t) = m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0 }) {
+            if let Some(t) = m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }) {
                 let (mw, mh) = (m.rooms.w, m.rooms.h);
                 m.paint(Layer::Rooms, t, &shape_mask(&rooms[i], mw, mh));
             }

@@ -184,6 +184,13 @@ impl App {
                 self.take_floor(m, Tool::Path);
             }
             _ => match self.poured_under(w).or_else(|| self.map.floor_under(w)) {
+                // Мох в швах пола комнаты — мазок кисти пола: «Комнаты» залили бы им весь пол.
+                Some((_, m)) if self.map.seeps(m) => {
+                    if self.pick_from == Tool::Dungeon {
+                        self.pick_from = Tool::Floor;
+                    }
+                    self.take_floor(m, Tool::Floor)
+                }
                 Some((Layer::Rooms, m)) => self.take_floor(m, Tool::Dungeon),
                 Some((Layer::Floor, m)) => self.take_floor(m, Tool::Floor),
                 None => self.notice = Some("Пипетка: здесь пусто".into()),

@@ -83,6 +83,8 @@ mod walls;
 mod jarl;
 #[path = "ruins.rs"]
 mod ruins;
+#[path = "wear.rs"]
+mod wear;
 #[path = "osm.rs"]
 pub mod osm;
 
@@ -108,7 +110,7 @@ fn key(name: &str) -> String {
 
 fn mat(m: &mut Map, name: &str) -> usize {
     let k = asset(name).key;
-    m.material_index(Material { name: library::label(&k), paint: Paint::Texture(k), vary: false, live: Live::Auto, rot: 0.0 }).unwrap_or(0)
+    m.material_index(Material { name: library::label(&k), paint: Paint::Texture(k), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap_or(0)
 }
 
 /// Стена слота: картинка своя или встроенная, толщина — встроенной полосы.
@@ -1300,7 +1302,14 @@ fn patches(m: &mut Map, rng: &mut Rng, name: &str, count: i32, r: (f32, f32), fl
         spots.push((c, r.0 + rng.random() as f32 * (r.1 - r.0)));
     }
     let weights = blobs(m, &spots, 0.2, flow);
-    m.paint(Layer::Floor, g, &weights);
+    stain(m, g, &weights);
+}
+
+/// Пятно другого пола по рисунку того, что под ним: край рваный, на мостовой — в швах, а не
+/// плёнкой поверх камней.
+fn stain(m: &mut Map, material: usize, weights: &[(usize, f32)]) {
+    let material = m.material_with_seep(material, map::Seep::Low).unwrap_or(material);
+    m.paint_seeping(material, weights);
 }
 
 /// Объекты плана вокруг точки: по кругу, не ближе `keep` к тропам, на свободное место.
@@ -1435,13 +1444,13 @@ fn cave(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
     }
     let inner = |m: &Map, weights: Vec<(usize, f32)>| -> Vec<(usize, f32)> { weights.into_iter().filter(|(i, _)| m.rooms.at(*i) > 200).collect() };
     for (name, count, radius, flow) in look.patches {
-        let g = mat(m, name);
+        let g = wear::mat_below(m, name);
         let mut spots = Vec::new();
         for _ in 0..count {
             spots.push((cell_pos(open[rng.int(0, open.len() as i32 - 1) as usize]), radius));
         }
         let weights = inner(m, blobs(m, &spots, 0.2, flow));
-        m.paint(Layer::Rooms, g, &weights);
+        stain(m, g, &weights);
     }
     let mut shores = Vec::new();
     if !deep.is_empty()
@@ -3004,6 +3013,7 @@ pub fn build(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result
         Kind::Ruins => ruins::ruins(m, p, &mut warnings),
     };
     wall_up_secrets(m);
+    wear::wear(m, p);
     mood(m, p);
     Ok(Report { count, warnings })
 }
@@ -3292,6 +3302,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_ruins_have_walls_over_washed_out_pits() {
+        use crate::plan::RuinPlace;
+        let hung = |m: &Map| {
+            let half = m.wall_style.width / 2.0;
+            let edges = m.room_edges();
+            let walls = m.walls.iter().filter(|w| !w.is_decor()).flat_map(|w| w.segments()).chain(edges).map(|s| (s, half));
+            m.dents.as_ref().map_or(0, |d| d.undermined(walls).len())
+        };
+        let (mut washed, mut all) = (0, 0);
+        for kind in Kind::ALL {
+            for seed in ["а", "б", "в", "г"] {
+                for place in RuinPlace::ALL.into_iter().take(if kind == Kind::Ruins { 3 } else { 1 }) {
+                    let mut m = Map::new(44, 34);
+                    let mut plan = Plan::random(&opt(kind, seed), [44, 34]);
+                    plan.options.ruin_place = place;
+                    build(&mut m, &plan, 0, Palette::builtin()).unwrap();
+                    let n = hung(&m);
+                    if kind == Kind::Ruins {
+                        (washed, all) = (washed + (n > 0) as usize, all + 1);
+                        assert!(n <= 8, "«{seed}»: подмыта каждая стена, {n}");
+                    } else {
+                        assert_eq!(n, 0, "{kind:?} «{seed}»: стена дома висит");
+                    }
+                }
+            }
+        }
+        assert!(washed * 2 >= all, "подмытые стены есть только на {washed} из {all}");
+    }
+
+    #[test]
+    fn wear_touches_only_the_ground() {
+        let mut touched = 0;
+        for kind in Kind::ALL {
+            for (seed, mood) in [("а", Mood::default()), ("б", Mood::Abandoned), ("в", Mood::Gloomy)] {
+                let mut m = Map::new(40, 30);
+                let mut plan = Plan::random(&opt(kind, seed), [40, 30]);
+                plan.mood = mood;
+                build(&mut m, &plan, 0, Palette::builtin()).unwrap();
+                touched += (m.dents.is_some() || m.terrain.iter().chain(&m.room_floor).any(|c| m.seeps(c.material as usize))) as usize;
+                // Снова состарить уже чистую: ни одна вещь, стена, дверь и дорога не шелохнулись.
+                let seeps: Vec<bool> = (0..m.materials.len()).map(|k| m.seeps(k)).collect();
+                m.dents = None;
+                m.terrain.retain(|c| !seeps[c.material as usize]);
+                m.room_floor.retain(|c| !seeps[c.material as usize]);
+                let clean = m.clone();
+                wear::wear(&mut m, &plan);
+                let what = format!("{kind:?} «{seed}»");
+                assert!(m.rooms == clean.rooms, "{what}: комнаты");
+                let bare = |x: &Map| {
+                    let mut x = x.clone();
+                    (x.dents, x.materials, x.terrain, x.room_floor) = (None, Vec::new(), Vec::new(), Vec::new());
+                    x.to_json()
+                };
+                assert_eq!(bare(&m), bare(&clean), "{what}");
+                // Слой лежит на прежних полах: полы те же, и места вместе занимают столько же.
+                for (now, was) in [(&m.terrain, &clean.terrain), (&m.room_floor, &clean.room_floor)] {
+                    let plain: Vec<u8> = now.iter().map(|c| c.material).filter(|t| !m.seeps(*t as usize)).collect();
+                    assert_eq!(plain, was.iter().map(|c| c.material).collect::<Vec<_>>(), "{what}: полы");
+                    let sum = |coats: &[map::Coat], k: usize| coats.iter().map(|c| c.mask.at(k) as i32).sum::<i32>();
+                    let off = (0..m.rooms.w * m.rooms.h).filter(|&k| sum(was, k) == 255 && (sum(now, k) - 255).abs() > 3).count();
+                    assert_eq!(off, 0, "{what}: просвет в полу");
+                }
+                // На воду, лаву и пустоту в швы ничего не ложится: швов там нет.
+                for (coats, inside) in [(&m.terrain, false), (&m.room_floor, true)] {
+                    let (seep, plain): (Vec<&map::Coat>, Vec<&map::Coat>) = coats.iter().partition(|c| m.seeps(c.material as usize));
+                    let plain: Vec<map::Coat> = plain.into_iter().cloned().collect();
+                    for (k, _) in seep.iter().flat_map(|c| (0..m.rooms.w * m.rooms.h).map(|k| (k, c.mask.at(k)))).filter(|(k, v)| *v > 0 && (m.rooms.at(*k) >= 128) == inside) {
+                        let under = map::visible_coat(&plain, (k % m.rooms.w) as isize, (k / m.rooms.w) as isize).map(|t| &m.materials[t]);
+                        assert!(under.is_some_and(|t| crate::dents::kind(t).is_some()), "{what}: в швах {:?}", under.map(|t| &t.name));
+                    }
+                }
+            }
+        }
+        assert!(touched > 20, "состарено всего {touched}");
     }
 
     /// Чужой человек без своей папки и паков: каждый генератор (кроме киберпанка — он

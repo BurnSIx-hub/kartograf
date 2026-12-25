@@ -469,7 +469,7 @@ impl App {
     /// Картинка из библиотеки становится материалом пола и выбирается.
     pub fn use_floor_texture(&mut self, key: &str) {
         // У мелкого рельефа пол с полки — голая земля в ямах.
-        let m = Material { name: library::label(key), paint: Paint::Texture(key.to_owned()), vary: false, live: map::Live::Auto, rot: 0.0 };
+        let m = Material { name: library::label(key), paint: Paint::Texture(key.to_owned()), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() };
         if self.small_relief() {
             // Вода, лава и болото — то, что наливают в ямы.
             if self.take_liquid(&m) {
@@ -486,7 +486,14 @@ impl App {
             self.checkpoint();
         }
         match self.map.material_index(m) {
-            Some(i) => self.material = i,
+            Some(i) => {
+                // «Сперва в швы» — выбор кисти: другой пол с полки ложится так же.
+                let seep = self.map.materials.get(self.material).map(|m| m.seep).unwrap_or_default();
+                self.material = i;
+                if self.tool == Tool::Floor && !seep.is_off() {
+                    self.set_seep(seep);
+                }
+            }
             None => self.error = Some("В карте уже 255 материалов — больше не помещается.".into()),
         }
         // У кисти рельефа пол — заливка поднятого: инструмент тот же, заливка включается.

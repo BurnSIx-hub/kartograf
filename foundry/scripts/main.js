@@ -1454,6 +1454,21 @@ async function pinChests() {
 }
 Hooks.once("ready", () => pinChests().catch((err) => console.error(`${MODULE_ID} | старые сундуки`, err)));
 
+// «Видно ли сундук» Gridventory спрашивает с подставным предметом: `id` — «tile:…», а у документа нет `getFlag`.
+// SUtils ждёт настоящий документ и роняет проверку, Gridventory ошибку глотает — и щелчок по сундуку молчит.
+// Отдаём дальше сам тайл.
+export function seeRealTile(proto) {
+  const test = proto.testVisibility;
+  proto.testVisibility = function (points, options) {
+    const o = options?.object;
+    const tile = typeof o?.id === "string" && o.id.startsWith("tile:") && !o.document?.getFlag && canvas.tiles?.get(o.id.slice(5));
+    return test.call(this, points, tile ? { ...options, object: tile } : options);
+  };
+}
+Hooks.once("ready", () => {
+  if (game.modules.get("gridventory")?.active) seeRealTile(CONFIG.Canvas.groups.visibility.groupClass.prototype);
+});
+
 // Паутина — тайл с пометкой `web`: нить между двумя стенами угла. Как бельё
 // у «Wild Canvas»: концы (по длинной стороне тайла) стоят — они прицеплены к
 // стенам, середина едва колышется, у каждой своя фаза.

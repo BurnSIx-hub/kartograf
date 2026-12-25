@@ -1994,7 +1994,7 @@ mod tests {
         let lay = Layout { tents: Vec::new(), walls: Vec::new(), low: Vec::new(), bars: Vec::new(), cliffs: Vec::new(), portals: Vec::new(), lights: Vec::new(), zones: Vec::new(), passages: Vec::new(), stairs: Vec::new(), inspects: Vec::new() };
         // Марш с юга (y = 6) на север (y = 3) по x 4..6: семь ступеней до пола второго этажа.
         let steps: Vec<scene3d::Block> = (0..7).map(|i| rect(4.0, 6.0 - (i + 1) as f32 * 3.0 / 7.0, 6.0, 6.0 - i as f32 * 3.0 / 7.0, STOREY * (i + 1) as f32 / 7.0)).collect();
-        let ground = scene3d::Ground { relief: None, blocks: steps, cliff: None };
+        let ground = scene3d::Ground { relief: None, blocks: steps, cliff: None, stand: None };
         // Наверху над маршем — дыра.
         let cover = scene3d::Cover { w: 10, h: 10, per: 1.0, data: (0..100).map(|k| !((4..6).contains(&(k % 10)) && (3..6).contains(&(k / 10)))).collect() };
         let floors = vec![Floor3::new(0, &lay, Mask::for_cells(10, 10), 0.1, 100.0, ground, None), Floor3::new(1, &lay, Mask::for_cells(10, 10), 0.1, 100.0, scene3d::Ground::default(), Some(cover))];

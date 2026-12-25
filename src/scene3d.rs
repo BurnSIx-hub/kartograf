@@ -57,6 +57,8 @@ const RIGHT: Hang = Hang { free: -0.002, mirror: true };
 pub const STEP: f32 = 1.0 / 3.0;
 /// Стена на рельефе дробится на куски не длиннее этого: низ идёт по земле.
 const RELIEF_PIECE: f32 = 1.0;
+/// Высота порога двери над ямой.
+const THRESHOLD: f32 = 0.02;
 
 /// Дерево створок, пока у дверей нет своих моделей.
 const WOOD: [u8; 3] = [104, 74, 48];
@@ -313,11 +315,35 @@ pub struct Ground {
     pub relief: Option<Field>,
     pub blocks: Vec<Block>,
     pub cliff: Option<Picture>,
+    /// Как стены стоят над ямами; ям нет — стены стоят на `relief`.
+    pub stand: Option<Stand>,
+}
+
+/// Стена не ныряет в яму: верх, двери и окна держатся земли вокруг (`base`), а низ уходит вниз
+/// на `sole` — до дна мелкой ямы, но не глубже фундамента ([`crate::dents::FOOTING`]). Под
+/// стеной над глубокой — пустота.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stand {
+    pub base: Field,
+    pub sole: Field,
 }
 
 impl Ground {
     fn relief_at(&self, p: [f32; 2]) -> f32 {
         self.relief.as_ref().map_or(0.0, |f| f.at(p))
+    }
+
+    /// Земля, на которой стоит стена.
+    fn wall_base(&self, p: [f32; 2]) -> f32 {
+        self.stand.as_ref().map_or_else(|| self.relief_at(p), |s| s.base.at(p))
+    }
+
+    /// На сколько стена уходит вниз от [`Self::wall_base`] и пусто ли под ней.
+    fn wall_sole(&self, p: [f32; 2]) -> (f32, bool) {
+        self.stand.as_ref().map_or((0.0, false), |s| {
+            let sole = s.sole.at(p);
+            (sole, s.base.at(p) - sole > self.relief_at(p) + 0.02)
+        })
     }
 
     /// Высота земли в точке: верх всего, что там стоит.
@@ -624,9 +650,11 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         }
         s.nodes.push(Node { name: format!("floor_{}", k + 1), part: Part::Floor, storey: k, at: [0.0; 3], yaw: 0.0, prims, door: None });
         blocks_node(&mut s, k, &st.ground.blocks, size, y0, floor_mat);
-        // Низ стен и створок — по земле: на рельефе стена стоит на склоне.
-        let base = |p: [f32; 2]| relief.map_or(0.0, |f| f.at(p));
-        let fine = |line: &[[f32; 2]]| if relief.is_some() { subdivide(line, RELIEF_PIECE) } else { line.to_vec() };
+        // Низ стен и створок — по земле: на рельефе стена стоит на склоне, над ямой — висит.
+        let base = |p: [f32; 2]| st.ground.wall_base(p);
+        let sole = |p: [f32; 2]| st.ground.wall_sole(p);
+        let piece = if st.ground.stand.is_some() { RELIEF_PIECE / 2.0 } else { RELIEF_PIECE };
+        let fine = |line: &[[f32; 2]]| if relief.is_some() { subdivide(line, piece) } else { line.to_vec() };
 
         // Стены, перемычки и подоконники — одна сетка этажа.
         let look = &st.look;
@@ -648,20 +676,21 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         };
         // Верх стен под крышей — ровно на её свесе (над полом этажа), прочих — по земле.
         let cap = |p: [f32; 2]| st.caps.iter().filter(|c| c.covers(p)).map(|c| y0 + c.eave).reduce(f32::max);
-        let top = WallTop { y: y1, cap: &cap };
+        let top = WallTop { cap: &cap, ..y1.into() };
+        let rooted = |top| WallTop { sole: &sole, ..top };
         let mut walls = Shell::default();
         let secrets: Vec<Segment> = st.openings.iter().filter(|o| o.kind == PortalKind::Secret).map(|o| o.seg).collect();
         let (lines, starts) = through_secrets(&st.walls, &secrets);
         for (line, from) in &lines {
-            extrude(&mut walls, &fine(line), half, y0, top, Tiling { from: *from, ..tiling }, &base);
+            extrude(&mut walls, &fine(line), half, y0, rooted(top), Tiling { from: *from, ..tiling }, &base);
         }
         let mut starts = starts.into_iter();
         for line in &st.low {
-            extrude(&mut walls, &fine(line), half, y0, (y0 + LOW).into(), tiling, &base);
+            extrude(&mut walls, &fine(line), half, y0, rooted((y0 + LOW).into()), tiling, &base);
         }
         let mut irons = Shell::default();
         for s in st.bars.iter().flat_map(|l| l.windows(2)) {
-            grate(&mut irons, (s[0], s[1]), y0, y1, tiling, &base);
+            grate(&mut irons, (s[0], s[1]), y0, rooted(y1.into()), tiling, &base);
         }
         for g in &st.gaps {
             if dist(g.0, g.1) <= LINTEL_MAX {
@@ -681,9 +710,13 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
             let foot = |p: [f32; 2]| y0 + base(p);
             // Над дверью — перемычка, в решётке — те же прутья.
             match o.kind {
-                PortalKind::Door | PortalKind::DoubleDoor if o.caged => grate(&mut irons, (a, b), y0 + DOOR, y1, tiling, &base),
+                PortalKind::Door | PortalKind::DoubleDoor if o.caged => grate(&mut irons, (a, b), y0 + DOOR, y1.into(), tiling, &base),
                 PortalKind::Door | PortalKind::DoubleDoor => extrude(&mut walls, &fine(&[a, b]), half, y0 + DOOR, top, tiling, &base),
                 _ => {}
+            }
+            // Под дверью над ямой — порог на том же фундаменте.
+            if matches!(o.kind, PortalKind::Door | PortalKind::DoubleDoor) && [a, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], b].iter().any(|&p| sole(p).0 > 0.0) {
+                extrude(&mut walls, &fine(&[a, b]), half, y0, rooted((y0 + THRESHOLD).into()), tiling, &base);
             }
             match o.kind {
                 PortalKind::Door => {
@@ -705,13 +738,15 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
                     let mut m = Shell::default();
                     let tall = cap(a).map_or(STOREY, |c| (c - foot(a)).max(0.05));
                     let from = starts.next().unwrap_or(0.0);
-                    extrude(&mut m, &[[0.0, 0.0], [dist(a, b), 0.0]], half, 0.0, tall.into(), Tiling { from, ..tiling }, &|_| 0.0);
+                    let len = dist(a, b);
+                    let along = |p: [f32; 2]| sole([a[0] + (b[0] - a[0]) * p[0] / len.max(1e-6), a[1] + (b[1] - a[1]) * p[0] / len.max(1e-6)]);
+                    extrude(&mut m, &fine(&[[0.0, 0.0], [len, 0.0]]), half, 0.0, WallTop { sole: &along, ..tall.into() }, Tiling { from, ..tiling }, &|_| 0.0);
                     let prims = if side_mat == wall_mat { vec![(wall_mat, m.into_one())] } else { vec![(wall_mat, m.top), (side_mat, m.side)] };
                     let yaw = (a[1] - b[1]).atan2(b[0] - a[0]);
                     s.nodes.push(Node { name: format!("secret_{}_{}", k + 1, i + 1), part: Part::Door, storey: k, at: [a[0], foot(a), a[1]], yaw, prims, door: Some(Door { id: o.id.clone(), swing: SWING }) });
                 }
                 PortalKind::Window => {
-                    extrude(&mut walls, &[a, b], half, y0, (y0 + SILL).into(), tiling, &base);
+                    extrude(&mut walls, &fine(&[a, b]), half, y0, rooted((y0 + SILL).into()), tiling, &base);
                     extrude(&mut walls, &fine(&[a, b]), half, y0 + DOOR, top, tiling, &base);
                     let look = crate::windows3d::look_of(o.art.as_deref());
                     // Малое окно — посередине проёма, по бокам — стена.
@@ -1094,7 +1129,7 @@ fn leaf(s: &mut Scene3d, name: String, storey: usize, (hinge, to): Segment, hang
     // Чуть короче проёма и ниже притолоки: не трётся о косяк, когда поворачивается.
     let (x0, x1, top) = (0.02, len - hang.free, tall - 0.02);
     let mat = if let Leaf::Bars = look {
-        grate(&mut m, ([x0, 0.0], [x1, 0.0]), 0.0, top, tiling, &|_| 0.0);
+        grate(&mut m, ([x0, 0.0], [x1, 0.0]), 0.0, top.into(), tiling, &|_| 0.0);
         for x in [x0, x1 - STILE] {
             extrude(&mut m, &[[x, 0.0], [x + STILE, 0.0]], STILE / 2.0, 0.0, top.into(), tiling, &|_| 0.0);
         }
@@ -1194,20 +1229,26 @@ fn through_secrets(walls: &[Vec<[f32; 2]>], secrets: &[Segment]) -> (Vec<(Vec<[f
 /// свободных концов; на изломах — скос (углы без щелей и нахлёстов). Замкнутая — если первая
 /// точка совпадает с последней. `base` поднимает стену в точке оси (земля на рельефе).
 /// Верх выдавливаемой стены над полом: `y` (поверх земли в точке) или, где `cap` даёт высоту, —
-/// ровно она (стена под крышей).
+/// ровно она (стена под крышей). `sole` — на сколько низ уходит под `y0` и пусто ли под ним
+/// ([`Ground::wall_sole`]).
 #[derive(Clone, Copy)]
 struct WallTop<'a> {
     y: f32,
     cap: &'a dyn Fn([f32; 2]) -> Option<f32>,
+    sole: &'a dyn Fn([f32; 2]) -> (f32, bool),
 }
 
 fn no_cap(_: [f32; 2]) -> Option<f32> {
     None
 }
 
+fn no_sole(_: [f32; 2]) -> (f32, bool) {
+    (0.0, false)
+}
+
 impl From<f32> for WallTop<'static> {
     fn from(y: f32) -> Self {
-        WallTop { y, cap: &no_cap }
+        WallTop { y, cap: &no_cap, sole: &no_sole }
     }
 }
 
@@ -1258,7 +1299,12 @@ fn extrude(m: &mut Shell, line: &[[f32; 2]], half: f32, y0: f32, top: WallTop, t
     let lift: Vec<f32> = pts.iter().map(|&p| base(p)).collect();
     // Верх в точке оси: под крышей — её свес (не ниже низа стены), иначе — над землёй.
     let tops: Vec<Option<f32>> = pts.iter().enumerate().map(|(i, &p)| (top.cap)(p).map(|e| e.max(y0 + lift[i] + 0.05))).collect();
-    let at = |p: [f32; 2], i: usize, y: f32| [p[0], if y == y1 && let Some(c) = tops[i] { c } else { y + lift[i] }, p[1]];
+    let soles: Vec<(f32, bool)> = pts.iter().map(|&p| (top.sole)(p)).collect();
+    let at = |p: [f32; 2], i: usize, y: f32| {
+        let h = if y == y1 && let Some(c) = tops[i] { c } else { y + lift[i] };
+        [p[0], if y == y0 { h - soles[i].0 } else { h }, p[1]]
+    };
+    let deep = |i: usize| (y1 - y0 + soles[i].0) / t.side_v;
     let segs = if closed { n } else { n - 1 };
     let mut run = t.from;
     for s in 0..segs {
@@ -1269,19 +1315,25 @@ fn extrude(m: &mut Shell, line: &[[f32; 2]], half: f32, y0: f32, top: WallTop, t
         let (u0, u1) = (run, run + len);
         run = u1;
         let (su0, su1) = (u0 / t.side_u, u1 / t.side_u);
-        let (sv0, sv1) = ((y1 - y0) / t.side_v, 0.0);
-        quad(&mut m.side, [at(l(i), i, y0), at(l(j), j, y0), at(l(j), j, y1), at(l(i), i, y1)], [nl[0], 0.0, nl[1]], [[su0, sv0], [su1, sv0], [su1, sv1], [su0, sv1]]);
-        quad(&mut m.side, [at(r(j), j, y0), at(r(i), i, y0), at(r(i), i, y1), at(r(j), j, y1)], [-nl[0], 0.0, -nl[1]], [[su1, sv0], [su0, sv0], [su0, sv1], [su1, sv1]]);
+        let (vi, vj) = (deep(i), deep(j));
+        quad(&mut m.side, [at(l(i), i, y0), at(l(j), j, y0), at(l(j), j, y1), at(l(i), i, y1)], [nl[0], 0.0, nl[1]], [[su0, vi], [su1, vj], [su1, 0.0], [su0, 0.0]]);
+        quad(&mut m.side, [at(r(j), j, y0), at(r(i), i, y0), at(r(i), i, y1), at(r(j), j, y1)], [-nl[0], 0.0, -nl[1]], [[su1, vj], [su0, vi], [su0, 0.0], [su1, 0.0]]);
+        // Подошва видна только там, где под стеной пусто.
+        if soles[i].1 || soles[j].1 {
+            let across = 2.0 * half / t.side_v;
+            quad(&mut m.side, [at(l(i), i, y0), at(l(j), j, y0), at(r(j), j, y0), at(r(i), i, y0)], [0.0, -1.0, 0.0], [[su0, 0.0], [su1, 0.0], [su1, across], [su0, across]]);
+        }
         let (tu0, tu1) = (u0 / t.top, u1 / t.top);
         quad(&mut m.top, [at(l(i), i, y1), at(l(j), j, y1), at(r(j), j, y1), at(r(i), i, y1)], [0.0, 1.0, 0.0], [[tu0, 0.0], [tu1, 0.0], [tu1, 1.0], [tu0, 1.0]]);
     }
     if !closed {
-        let h = (y1 - y0) / t.side_v;
         let w = 2.0 * half / t.side_u;
+        let h = deep(0);
         let d0 = dir(0, 1);
         quad(&mut m.side, [at(r(0), 0, y0), at(l(0), 0, y0), at(l(0), 0, y1), at(r(0), 0, y1)], [-d0[0], 0.0, -d0[1]], [[0.0, h], [w, h], [w, 0.0], [0.0, 0.0]]);
         let d1 = dir(n - 2, n - 1);
         let e = n - 1;
+        let h = deep(e);
         quad(&mut m.side, [at(l(e), e, y0), at(r(e), e, y0), at(r(e), e, y1), at(l(e), e, y1)], [d1[0], 0.0, d1[1]], [[0.0, h], [w, h], [w, 0.0], [0.0, 0.0]]);
     }
 }
@@ -1289,8 +1341,8 @@ fn extrude(m: &mut Shell, line: &[[f32; 2]], half: f32, y0: f32, top: WallTop, t
 /// Толщина стойки решётчатой створки.
 const STILE: f32 = 0.07;
 
-/// Решётка на отрезке: прутья через четверть клетки от `y0` до `y1`, снизу и сверху поперечины.
-fn grate(m: &mut Shell, (a, b): Segment, y0: f32, y1: f32, t: Tiling, base: &dyn Fn([f32; 2]) -> f32) {
+/// Решётка на отрезке: прутья через четверть клетки от `y0` до `top`, снизу и сверху поперечины.
+fn grate(m: &mut Shell, (a, b): Segment, y0: f32, top: WallTop, t: Tiling, base: &dyn Fn([f32; 2]) -> f32) {
     const ROD: f32 = 0.028;
     let len = dist(a, b);
     if len < 0.05 {
@@ -1300,9 +1352,9 @@ fn grate(m: &mut Shell, (a, b): Segment, y0: f32, y1: f32, t: Tiling, base: &dyn
     let at = |d: f32| [a[0] + (b[0] - a[0]) * d / len, a[1] + (b[1] - a[1]) * d / len];
     for k in 0..n {
         let d = (k as f32 + 0.5) * len / n as f32;
-        extrude(m, &[at((d - ROD).max(0.0)), at((d + ROD).min(len))], ROD, y0, y1.into(), t, base);
+        extrude(m, &[at((d - ROD).max(0.0)), at((d + ROD).min(len))], ROD, y0, top, t, base);
     }
-    for y in [y0 + 0.1, y1 - 0.2] {
+    for y in [y0 + 0.1, top.y - 0.2] {
         extrude(m, &[a, b], ROD * 1.4, y, (y + 0.07).into(), t, base);
     }
 }
@@ -1731,6 +1783,35 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_over_a_deep_pit_hangs_with_a_sole() {
+        // Яма в клетку глубиной посередине стены 0..8; фундамент — 0,4 клетки.
+        let field = |f: &dyn Fn(f32) -> f32| Field { w: 17, h: 9, step: 0.5, data: (0..17 * 9).map(|k| f((k % 17) as f32 * 0.5)).collect() };
+        let pit = |x: f32| if (3.0..=5.0).contains(&x) { 1.0 } else { 0.0 };
+        let mut st = storey(vec![vec![[0.0, 2.0], [8.0, 2.0]]], Vec::new());
+        st.ground.relief = Some(field(&|x| -pit(x)));
+        st.ground.stand = Some(Stand { base: field(&|_| 0.0), sole: field(&|x| pit(x) * 0.4) });
+        let faces = |st: &Storey| {
+            let s = build([8.0, 4.0], std::slice::from_ref(st));
+            let mut all = Mesh::default();
+            for (_, m) in &s.nodes.iter().find(|n| n.part == Part::Wall).unwrap().prims {
+                assert!(faces_follow_normals(m));
+                append(&mut all, m.clone());
+            }
+            all
+        };
+        let m = faces(&st);
+        let ys = |x: f32| m.v.iter().filter(|v| (v.p[0] - x).abs() < 1e-4).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.p[1]), hi.max(v.p[1])));
+        assert_eq!(ys(1.0), (0.0, STOREY));
+        assert_eq!(ys(4.0), (-0.4, STOREY), "верх ровный, низ — на фундаменте");
+        let sole: Vec<f32> = m.v.iter().filter(|v| v.n[1] < -0.5).map(|v| v.p[0]).collect();
+        assert!(!sole.is_empty() && sole.iter().all(|x| (2.5..=5.5).contains(x)), "подошва — только над ямой: {sole:?}");
+        // Мелкая яма: стена достаёт до дна, снизу её не видно.
+        st.ground.relief = Some(field(&|x| -pit(x) * 0.3));
+        st.ground.stand = Some(Stand { base: field(&|_| 0.0), sole: field(&|x| pit(x) * 0.3) });
+        assert!(faces(&st).v.iter().all(|v| v.n[1] > -0.5));
+    }
+
+    #[test]
     fn on_relief_the_floor_follows_the_ground_and_walls_stand_on_it() {
         // Земля поднимается к востоку на четверть клетки на клетку.
         let f = Field { w: 5, h: 5, step: 1.0, data: (0..25).map(|k| (k % 5) as f32 * 0.25).collect() };
@@ -1744,7 +1825,7 @@ mod tests {
         let span = |x: f32| walls.v.iter().filter(|v| (v.p[0] - x).abs() < 1e-4).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.p[1]), hi.max(v.p[1])));
         assert_eq!(span(0.0), (0.0, STOREY));
         assert_eq!(span(4.0), (1.0, 1.0 + STOREY));
-        assert!((Ground { relief: s_field(), blocks: Vec::new(), cliff: None }.at([2.0, 1.0]) - 0.5).abs() < 1e-6);
+        assert!((Ground { relief: s_field(), blocks: Vec::new(), cliff: None, stand: None }.at([2.0, 1.0]) - 0.5).abs() < 1e-6);
     }
 
     fn s_field() -> Option<Field> {

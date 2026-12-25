@@ -45,6 +45,29 @@ pub struct Material {
     /// Поворот узора, градусы по часовой: паркет и плитка вдоль скошенной стены.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rot: f32,
+    /// Ложится ли по рисунку того пола, что под ним: мох и снег — сперва в швы.
+    #[serde(default, skip_serializing_if = "Seep::is_off")]
+    pub seep: Seep,
+}
+
+/// Как слой пола ложится на нижние. Доля слоя в точке ([`coat_alpha`]) у обычного — его
+/// непрозрачность, а у такого — сколько рисунка нижнего пола он закрыл: треть — одни швы,
+/// половина — швы и низкие места камней, вся — сплошь ([`crate::seams`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Seep {
+    /// Обычный мягкий край.
+    #[default]
+    Off,
+    /// Сперва в низкое: швы, щели, выбоины.
+    Low,
+    /// Наоборот, сперва на высокое — на сами камни.
+    High,
+}
+
+impl Seep {
+    pub fn is_off(&self) -> bool {
+        *self == Seep::Off
+    }
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -236,7 +259,7 @@ impl Default for WallStyle {
 pub fn builtin_materials() -> Vec<Material> {
     crate::library::BUILTIN_TEXTURES
         .iter()
-        .map(|t| Material { name: t.1.into(), paint: Paint::Texture(format!("{}{}", crate::library::BUILTIN, t.0)), vary: t.2, live: Live::Auto, rot: 0.0 })
+        .map(|t| Material { name: t.1.into(), paint: Paint::Texture(format!("{}{}", crate::library::BUILTIN, t.0)), vary: t.2, live: Live::Auto, rot: 0.0, seep: Default::default() })
         .collect()
 }
 
@@ -2665,6 +2688,49 @@ fn lay(coats: &mut Vec<Coat>, material: u8, template: &Mask, weights: &[(usize, 
     }
 }
 
+/// Как [`lay`], но нижний пол под слоем остаётся, хотя бы следом: слой лежит на нём, и
+/// стёртый ([`lift`]) должен открыть его, а не дыру.
+fn lay_over(coats: &mut Vec<Coat>, material: u8, template: &Mask, weights: &[(usize, f32)]) {
+    lay(coats, material, template, &[]);
+    let Some(k) = coats.iter().position(|c| c.material == material) else { return };
+    for &(i, v) in weights {
+        let mut rest = 0u32;
+        for (_, c) in coats.iter_mut().enumerate().filter(|(n, _)| *n != k) {
+            let x = c.mask.at(i);
+            if x > 0 {
+                let left = ((x as f32 * (1.0 - v)).round() as u8).max(1);
+                c.mask.put(i, left);
+                rest += left as u32;
+            }
+        }
+        let x = coats[k].mask.at(i) as f32;
+        coats[k].mask.put(i, ((x + v * (255.0 - x)).round() as u32).min(255u32.saturating_sub(rest)) as u8);
+    }
+}
+
+/// Снять слой, что лежит на нижнем полу: его доля возвращается тем, кто под ним.
+fn lift(coats: &mut [Coat], material: usize, weights: &[(usize, f32)]) {
+    let Some(k) = coats.iter().position(|c| c.material as usize == material) else { return };
+    for &(i, v) in weights {
+        let x = coats[k].mask.at(i);
+        let left = (x as f32 * (1.0 - v)).round() as u8;
+        if left == x {
+            continue;
+        }
+        coats[k].mask.put(i, left);
+        let (mut free, mut under) = ((x - left) as u32, coats.iter().enumerate().filter(|(n, _)| *n != k).map(|(_, c)| c.mask.at(i) as u32).sum::<u32>());
+        for (_, c) in coats.iter_mut().enumerate().filter(|(n, _)| *n != k) {
+            let share = c.mask.at(i) as u32;
+            if share > 0 {
+                // Остаток делится по остатку долей — в сумме возвращается ровно снятое.
+                let add = (free * share + under / 2) / under;
+                c.mask.put(i, (share + add).min(255) as u8);
+                (free, under) = (free - add, under - share);
+            }
+        }
+    }
+}
+
 fn fade(mask: &mut Mask, weights: &[(usize, f32)]) {
     for &(i, v) in weights {
         mask.put(i, (mask.at(i) as f32 * (1.0 - v)).round() as u8);
@@ -2686,7 +2752,7 @@ pub fn coat_alpha(share: u8, above: u32) -> u8 {
 
 /// Слой, чья доля в точке больше всех (доли слоёв в сумме не больше 255 —
 /// [`coat_alpha`]); из равных — верхний.
-fn visible_coat(coats: &[Coat], i: isize, j: isize) -> Option<usize> {
+pub fn visible_coat(coats: &[Coat], i: isize, j: isize) -> Option<usize> {
     let mut best: Option<(usize, u8)> = None;
     for c in coats.iter().rev() {
         let v = c.mask.get(i, j);
@@ -2770,6 +2836,7 @@ impl Map {
                 }
             }
         }
+        self.seeping_last();
     }
 
     /// Стирание: слабеет всё — и местность, и комнаты.
@@ -2781,8 +2848,14 @@ impl Map {
     }
 
     /// Стереть один материал местности (кисть пола с Alt): слабеет только его слой.
+    /// Слой, что лежит по рисунку нижнего пола, снимается с него — и в комнатах тоже.
     pub fn fade_material(&mut self, material: usize, weights: &[(usize, f32)]) {
-        if let Some(c) = self.terrain.iter_mut().find(|c| c.material as usize == material) {
+        if self.seeps(material) {
+            lift(&mut self.terrain, material, weights);
+            lift(&mut self.room_floor, material, weights);
+            return;
+        }
+        for c in self.terrain.iter_mut().filter(|c| c.material as usize == material) {
             fade(&mut c.mask, weights);
         }
     }
@@ -2920,7 +2993,7 @@ impl Map {
     /// Номер материала в палитре карты; новый дописывается в конец. Та же картинка под именем
     /// другой воды («Купель» и «Мелководье») — другой материал: в Foundry они живут по-разному.
     pub fn material_index(&mut self, m: Material) -> Option<usize> {
-        if let Some(i) = self.materials.iter().position(|x| x.paint == m.paint && x.rot == m.rot && x.temper() == m.temper()) {
+        if let Some(i) = self.materials.iter().position(|x| x.paint == m.paint && x.rot == m.rot && x.seep == m.seep && x.temper() == m.temper()) {
             return Some(i);
         }
         if self.materials.len() >= 255 {
@@ -2950,7 +3023,7 @@ impl Map {
         if base.live == live {
             return Some(m);
         }
-        if let Some(i) = self.materials.iter().position(|x| x.paint == base.paint && x.rot == base.rot && x.live == live && x.temper() == base.temper()) {
+        if let Some(i) = self.materials.iter().position(|x| x.paint == base.paint && x.rot == base.rot && x.live == live && x.seep == base.seep && x.temper() == base.temper()) {
             return Some(i);
         }
         if self.materials.len() >= 255 {
@@ -2958,6 +3031,54 @@ impl Map {
         }
         self.materials.push(Material { live, ..base });
         Some(self.materials.len() - 1)
+    }
+
+    /// Тот же материал, что `m`, но ложащийся как `seep`, — отдельным номером: уже
+    /// нарисованное обычным от этого не меняется.
+    pub fn material_with_seep(&mut self, m: usize, seep: Seep) -> Option<usize> {
+        let base = self.materials.get(m)?.clone();
+        if base.seep == seep {
+            return Some(m);
+        }
+        if let Some(i) = self.materials.iter().position(|x| *x == Material { seep, ..base.clone() }) {
+            return Some(i);
+        }
+        if self.materials.len() >= 255 {
+            return None;
+        }
+        self.materials.push(Material { seep, ..base });
+        Some(self.materials.len() - 1)
+    }
+
+    /// Ложится ли материал по рисунку нижнего пола.
+    pub fn seeps(&self, material: usize) -> bool {
+        self.materials.get(material).is_some_and(|m| !m.seep.is_off())
+    }
+
+    /// Слои по рисунку — поверх обычных: они ложатся на то, что под ними. Новый обычный пол
+    /// иначе лёг бы на мох, а не под него.
+    pub fn seeping_last(&mut self) {
+        let seeps: Vec<bool> = self.materials.iter().map(|m| !m.seep.is_off()).collect();
+        let late = |c: &Coat| seeps.get(c.material as usize).copied().unwrap_or(false);
+        for coats in [&mut self.terrain, &mut self.room_floor] {
+            if !coats.is_sorted_by_key(late) {
+                coats.sort_by_key(late);
+            }
+        }
+    }
+
+    /// Мазок слоем, что ложится по рисунку: на тот пол, который в точке виден, — в комнате на
+    /// пол комнаты, снаружи на местность. Сами комнаты от него не растут.
+    pub fn paint_seeping(&mut self, material: usize, weights: &[(usize, f32)]) {
+        let template = self.rooms.blank_like();
+        let (inside, outside): (Vec<_>, Vec<_>) = (weights.iter().copied().filter(|w| self.rooms.at(w.0) > 0).collect(), weights.iter().copied().filter(|w| self.rooms.at(w.0) < 255).collect());
+        if !inside.is_empty() {
+            lay_over(&mut self.room_floor, material as u8, &template, &inside);
+        }
+        if !outside.is_empty() {
+            lay_over(&mut self.terrain, material as u8, &template, &outside);
+        }
+        self.seeping_last();
     }
 
     /// Выгнуть стену комнаты: край `a`–`b` становится дугой с прогибом `h`
@@ -3587,10 +3708,63 @@ mod tests {
     }
 
     #[test]
+    fn a_seeping_floor_is_another_floor_and_survives_the_file() {
+        let mut m = Map::new(6, 6);
+        let moss = m.materials.iter().position(|x| x.paint == Paint::Texture("builtin:moss".into())).unwrap();
+        let count = m.materials.len();
+        let low = m.material_with_seep(moss, Seep::Low).unwrap();
+        assert_eq!((low, m.materials.len()), (count, count + 1));
+        assert_eq!(m.material_with_seep(moss, Seep::Low), Some(low), "второй раз — тот же");
+        assert_eq!(m.material_with_seep(low, Seep::Off), Some(moss), "обратно — к обычному");
+        assert!(m.seeps(low) && !m.seeps(moss) && !m.seeps(9999));
+        m.paint_seeping(low, &[(0, 0.4)]);
+        let text = m.to_json();
+        assert_eq!(text.matches("\"seep\"").count(), 1, "у обычных полов поля нет: {}", text.matches("\"seep\"").count());
+        let back = Map::from_json(&text).unwrap();
+        assert_eq!(back.materials[low].seep, Seep::Low);
+        assert_eq!(back.to_json(), text);
+    }
+
+    #[test]
+    fn a_seeping_stroke_lies_on_the_seen_floor_and_above_plain_ones() {
+        let mut m = Map::new(10, 10);
+        let (stone, grass) = (0, 3);
+        let all: Vec<(usize, f32)> = (0..m.rooms.w * m.rooms.h).map(|k| (k, 1.0)).collect();
+        m.paint(Layer::Floor, stone, &all);
+        m.paint(Layer::Rooms, stone, &mask::cells(m.rooms.w, m.rooms.h, (2, 2), (5, 5)));
+        let rooms = m.rooms.clone();
+        let snow = m.material_with_seep(m.materials.iter().position(|x| x.paint == Paint::Texture("builtin:snow".into())).unwrap(), Seep::Low).unwrap();
+        m.paint_seeping(snow, &all.iter().map(|w| (w.0, 0.5)).collect::<Vec<_>>());
+        assert!(m.rooms == rooms, "комната не выросла");
+        let at = |m: &Map, coats: &[Coat], c: [f32; 2]| {
+            let k = (c[1] * mask::RES as f32) as usize * m.rooms.w + (c[0] * mask::RES as f32) as usize;
+            coats.iter().find(|c| c.material as usize == snow).map_or(0, |c| c.mask.at(k))
+        };
+        assert!(at(&m, &m.room_floor, [3.5, 3.5]) > 100 && at(&m, &m.terrain, [3.5, 3.5]) == 0, "в комнате — на полу комнаты");
+        assert!(at(&m, &m.terrain, [8.5, 8.5]) > 100 && at(&m, &m.room_floor, [8.5, 8.5]) == 0, "снаружи — на земле");
+        // Новый обычный пол — под снегом в швах, а не поверх.
+        m.paint(Layer::Floor, grass, &all.iter().map(|w| (w.0, 0.5)).collect::<Vec<_>>());
+        assert_eq!(m.terrain.last().map(|c| c.material as usize), Some(snow));
+        // Даже сплошной снег пола не съедает: стёртый — в комнате тоже — открывает плиты, а не дыру.
+        for _ in 0..20 {
+            m.paint_seeping(snow, &all);
+        }
+        assert!(at(&m, &m.room_floor, [3.5, 3.5]) >= 250);
+        m.fade_material(snow, &all.iter().map(|w| (w.0, 0.4)).collect::<Vec<_>>());
+        m.fade_material(snow, &all);
+        for coats in [&m.terrain, &m.room_floor] {
+            let k = all.iter().map(|w| w.0).find(|&k| coats.iter().map(|c| c.mask.at(k) as u32).sum::<u32>() < 253 && (std::ptr::eq(coats, &m.terrain) || m.rooms.at(k) == 255));
+            assert_eq!(k, None, "дыра в полу");
+        }
+        assert!(at(&m, &m.room_floor, [3.5, 3.5]) == 0 && at(&m, &m.terrain, [8.5, 8.5]) == 0);
+        assert!(m.rooms == rooms);
+    }
+
+    #[test]
     fn water_of_another_temper_gets_its_own_place() {
         // Палитра переходит от карты к карте: река после храма не должна стать купелью.
         let mut m = Map::new(4, 4);
-        let water = |name: &str| Material { name: name.into(), paint: Paint::Texture("пак:вода".into()), vary: false, live: Live::Water, rot: 0.0 };
+        let water = |name: &str| Material { name: name.into(), paint: Paint::Texture("пак:вода".into()), vary: false, live: Live::Water, rot: 0.0, seep: Default::default() };
         let font = m.material_index(water("Купель")).unwrap();
         let river = m.material_index(water("Вода")).unwrap();
         assert_ne!(font, river);
@@ -3604,7 +3778,7 @@ mod tests {
     fn a_full_palette_makes_room_for_a_new_map() {
         let mut m = Map::new(4, 4);
         let base = m.materials.len();
-        let own = |k: usize| Material { name: format!("пол {k}"), paint: Paint::Texture(format!("пак:пол {k}")), vary: false, live: Live::Auto, rot: 0.0 };
+        let own = |k: usize| Material { name: format!("пол {k}"), paint: Paint::Texture(format!("пак:пол {k}")), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() };
         let few = m.material_index(own(0)).unwrap();
         assert_eq!((m.trim_materials(few), m.materials.len()), (few, base + 1), "до предела палитра не меняется");
         let last = (1..).map_while(|k| m.material_index(own(k))).last().unwrap();
@@ -4022,7 +4196,7 @@ mod tests {
     fn water_under_a_floor_is_not_water() {
         let mut m = Map::new(12, 12);
         let at = |mask: &Mask, x: f32, y: f32| mask.get((x * mask::RES as f32) as isize, (y * mask::RES as f32) as isize);
-        let water = m.material_index(Material { name: "Мелководье".into(), paint: Paint::Texture("builtin:water_shallow".into()), vary: true, live: Live::Auto, rot: 0.0 }).unwrap();
+        let water = m.material_index(Material { name: "Мелководье".into(), paint: Paint::Texture("builtin:water_shallow".into()), vary: true, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap();
         let cells = |m: &Map, a, b| crate::mask::cells(m.rooms.w, m.rooms.h, a, b);
         m.paint(Layer::Floor, water, &cells(&m, (0, 0), (11, 11)));
         // Снег поверх моря, как пишут его готовые карты: вода под ним не стёрта.
@@ -4198,7 +4372,7 @@ mod tests {
         assert_eq!(Glow::Arcane.params().map(|p| p.2), Some("#78b8ff"));
         // Пол киберпанка без неона — свой материал рядом с неоновым, повторно — тот же.
         let mut m = Map::new(4, 4);
-        let grid = m.material_index(Material { name: "Floor_Alloy_Grid_A".into(), paint: Paint::Texture("set:cyberpunk/floors/Floor_Alloy_Grid_A.webp".into()), vary: false, live: Live::Auto, rot: 0.0 }).unwrap();
+        let grid = m.material_index(Material { name: "Floor_Alloy_Grid_A".into(), paint: Paint::Texture("set:cyberpunk/floors/Floor_Alloy_Grid_A.webp".into()), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap();
         assert_eq!(m.materials[grid].live(), Live::Neon);
         let still = m.material_with_live(grid, Live::Off).unwrap();
         assert_ne!(still, grid);
@@ -4391,10 +4565,10 @@ mod tests {
         let mut m = Map::new(6, 4);
         m.paint_rect(Layer::Floor, (1, 1), (2, 2), Some(2));
         m.paint_rect(Layer::Rooms, (3, 0), (4, 1), Some(0));
-        let i = m.material_index(Material { name: "Плитка".into(), paint: Paint::Texture("C:/t/tile.png".into()), vary: false, live: Live::Auto, rot: 0.0 }).unwrap();
+        let i = m.material_index(Material { name: "Плитка".into(), paint: Paint::Texture("C:/t/tile.png".into()), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap();
         let n = builtin_materials().len();
         assert_eq!(i, n);
-        assert_eq!(m.material_index(Material { name: "другое имя".into(), paint: Paint::Texture("C:/t/tile.png".into()), vary: false, live: Live::Auto, rot: 0.0 }), Some(n));
+        assert_eq!(m.material_index(Material { name: "другое имя".into(), paint: Paint::Texture("C:/t/tile.png".into()), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }), Some(n));
         m.walls.push(Wall { points: vec![[1.0, 1.0], [3.0, 1.0]], closed: false, bends: Vec::new(), low: false, style: None });
         assert_eq!(Map::from_json(&m.to_json()).unwrap(), m);
         let broken = m.to_json().replace("\"width\": 6", "\"width\": 7");

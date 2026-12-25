@@ -201,7 +201,9 @@ fn tools() -> Value {
             "target": {"type": "string", "enum": ["terrain", "room"], "description": "Default terrain"},
             "feather": num("0..1, default 0: soft edge — the share of the way from the edge to the middle over which the paint fades. About 0.35 for lawns, mud and shores. With target room it fades only over floor that is already a room (gravel, sand or moss patches on a cave floor); where the brush adds new room the edge stays hard and the walls follow it"),
             "angle": num("Turn the floor pattern, degrees clockwise (45 for parquet along a diagonal wall). Without it a library key lies straight and a material index keeps its own angle (map_info shows it)"),
-            "live": {"type": "string", "enum": ["auto", "off", "water", "lava", "swamp", "neon"], "description": "What this paint comes alive as in Foundry (Wild Canvas); default auto — by the picture's name (water, lava, swamp, cyberpunk grid floor → neon). off keeps a floor still: a sci-fi grid floor without running neon, a decorative pool"}
+            "live": {"type": "string", "enum": ["auto", "off", "water", "lava", "swamp", "neon"], "description": "What this paint comes alive as in Foundry (Wild Canvas); default auto — by the picture's name (water, lava, swamp, cyberpunk grid floor → neon). off keeps a floor still: a sci-fi grid floor without running neon, a decorative pool"},
+            "seams": {"enum": [true, false, "raised"], "description": "true — this floor follows the drawing of the floor under it: moss, snow, dirt or sand fills the seams between stones first and covers the stones themselves only where it is thick. Lies on whatever floor is seen there, rooms included, and never grows a room. \"raised\" — the other way round: dust or frost on top of the stones, seams stay open. Far better than a soft patch for overgrown ruins, snowy streets, dirty dungeons"},
+            "strength": num("With seams: 0..1, default 0.35 — how much of the floor below one call covers. 0.2 thin lines in the seams, 0.35 seams filled, 0.6 only tops of stones show, 1 solid. Repeated calls add up; use feather 0.6–1 so it thins out towards the edge")
         }), &["material"]),
         tool("erase", "Erase floor and rooms over a rectangle, oval or polygon, exact to a quarter cell.", json!({
             "area": area, "shape": {"type": "string", "enum": ["rect", "oval", "poly"]}, "points": points,
@@ -444,6 +446,7 @@ mod tests {
         for k in ["asset", "frame", "a", "b", "width"] {
             assert!(props("add_door").get(k).is_some(), "add_door {k}");
         }
+        assert!(props("paint").get("seams").is_some() && props("paint").get("strength").is_some());
         assert!(props("paint").get("feather").is_some() && props("paint")["shape"]["enum"].as_array().unwrap().iter().any(|v| v == "poly"));
         assert!(props("set_scene").get("shadows").is_some() && props("set_scene").get("own_light").is_some());
         for k in ["mode", "height", "feather", "face", "points", "natural"] {

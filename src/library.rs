@@ -467,6 +467,16 @@ fn tinted(img: &mut image::RgbaImage, rgb: [u8; 3]) {
 }
 /// Во сколько раз плитка с разнообразием больше исходной по каждой стороне.
 pub const VARY_TIMES: u32 = 3;
+/// Высота пола по его картинке (`height:<ключ пола>`): по ней второй слой ложится сперва в
+/// швы ([`crate::seams`]).
+pub const HEIGHT: &str = "height:";
+/// Встроенные полы, у которых шов светлее камня: раствор в кирпиче, прожилки льда и лавы. У
+/// прочих картинок шов — тёмное: так нарисованы и FA, и фотографии кладки, а угадывать по
+/// самой картинке ненадёжно (светлая крошка в земле похожа на светлые швы).
+const LIGHT_SEAMS: [&str; 3] = ["brick_floor", "ice", "lava"];
+/// Сторона картинки высоты, точек, и её подробность, точек на клетку.
+const HEIGHT_SIDE: u32 = 1536;
+const HEIGHT_PPC: f32 = 128.0;
 /// Исходник для разнообразия не крупнее этого: большая плитка — втрое больше.
 const VARY_SIDE: u32 = 1024;
 /// Плитки, сшитые `tools/quilt.py` и разложенные `tools/masonry.py`: уже большие и без
@@ -1117,6 +1127,11 @@ pub struct Textures {
 
 /// Раскрыть заказанную картинку: тень, разнообразный пол или обычная.
 fn load_job(job: &Job, sources: &Sources) -> Result<(ColorImage, [u32; 2]), String> {
+    if let Some(floor) = job.key.strip_prefix(HEIGHT) {
+        let (img, size) = load_job(&Job { key: floor.to_owned(), level: FULL }, sources)?;
+        let id = untint(floor.strip_prefix(VARY).unwrap_or(floor)).1.strip_prefix(BUILTIN);
+        return Ok((height_image(&img, size[0] as f32 / PX_PER_CELL, id.is_some_and(|id| LIGHT_SEAMS.contains(&id))), size));
+    }
     let shadow = job.key.strip_prefix(SHADOW).and_then(|rest| rest.split_once(':'));
     if let Some((blur, inner)) = shadow {
         let blur = blur.parse::<f32>().unwrap_or(3.0) / 10.0;
@@ -1375,6 +1390,11 @@ impl Textures {
         }
     }
 
+    /// Высота пола `key` ([`HEIGHT`]) — одного размера на все масштабы.
+    pub fn height(&mut self, key: &str) -> Option<(egui::TextureId, [u32; 2])> {
+        self.get_level(&format!("{HEIGHT}{key}"), FULL).map(|(t, size)| (t.id(), size))
+    }
+
     /// Сколько картинок в памяти: миниатюр, полных и сколько мегабайт полные.
     pub fn stats(&self) -> serde_json::Value {
         let (mut thumbs, mut full, mut bytes) = (0usize, 0usize, 0usize);
@@ -1560,6 +1580,96 @@ fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, rows: bo
             }
         }
     }
+}
+
+/// Размытие тремя проходами ящика по картинке, у которой края сходятся (плитка).
+fn blur_round(a: &mut Vec<f32>, w: usize, h: usize, r: usize) {
+    let mut out = vec![0f32; a.len()];
+    for pass in 0..6 {
+        let rows = pass % 2 == 0;
+        let (n, lines) = if rows { (w, h) } else { (h, w) };
+        let r = r.min((n - 1) / 2);
+        let at = |line: usize, k: usize| if rows { line * w + k } else { k * w + line };
+        let norm = 1.0 / (2 * r + 1) as f32;
+        for line in 0..lines {
+            let mut sum: f32 = (0..=2 * r).map(|k| a[at(line, (k + n - r) % n)]).sum();
+            for k in 0..n {
+                out[at(line, k)] = sum * norm;
+                sum += a[at(line, (k + r + 1) % n)] - a[at(line, (k + n - r) % n)];
+            }
+        }
+        std::mem::swap(a, &mut out);
+    }
+}
+
+/// Высота пола по его картинке: шов — чёрный, верх камня — белый, а промежуточных поровну
+/// (доля точек темнее `v` и есть `v`). У земли FA высота записана в прозрачности, у прочих
+/// берётся светлота против окрестности: шов темнее камня рядом (`light` — светлее). `cells` —
+/// ширина плитки в клетках.
+pub fn height_image(img: &ColorImage, cells: f32, light: bool) -> ColorImage {
+    let (w, h) = (img.size[0], img.size[1]);
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    // Уменьшить средним: подробности мельче шва только рябят.
+    let ppc = w as f32 / cells.max(1e-3);
+    let k = (ppc / HEIGHT_PPC).max(w.max(h) as f32 / HEIGHT_SIDE as f32).max(1.0);
+    let (nw, nh) = (((w as f32 / k).round() as usize).max(1), ((h as f32 / k).round() as usize).max(1));
+    let (mut lum, mut alpha, mut count) = (vec![0f32; nw * nh], vec![0f32; nw * nh], vec![0f32; nw * nh]);
+    for (y, row) in img.pixels.chunks_exact(w).enumerate() {
+        let line = (y * nh / h) * nw;
+        for (x, p) in row.iter().enumerate() {
+            let o = line + x * nw / w;
+            // Цвет в картинке уже умножен на прозрачность.
+            let a = p.a() as f32;
+            let c = 0.3 * p.r() as f32 + 0.59 * p.g() as f32 + 0.11 * p.b() as f32;
+            lum[o] += if a > 0.0 { c * 255.0 / a } else { 0.0 };
+            alpha[o] += a;
+            count[o] += 1.0;
+        }
+    }
+    for (o, n) in count.iter().enumerate() {
+        lum[o] /= n.max(1.0) * 255.0;
+        alpha[o] /= n.max(1.0) * 255.0;
+    }
+    let spread = |v: &[f32]| {
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        (v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32).sqrt()
+    };
+    let ppc = nw as f32 / cells.max(1e-3);
+    let radius = |cells: f32| ((cells * ppc).round() as usize).max(1);
+    // Две окрестности: по узкой виден тонкий шов, по широкой середина большой плиты не
+    // оказывается ниже её краёв.
+    let (mut wide, mut far) = (lum.clone(), lum.clone());
+    blur_round(&mut lum, nw, nh, radius(0.018));
+    blur_round(&mut wide, nw, nh, radius(0.22));
+    blur_round(&mut far, nw, nh, radius(0.7));
+    wide.iter_mut().zip(&far).for_each(|(w, f)| *w = (*w + f) / 2.0);
+    let mut near: Vec<f32> = lum.iter().zip(&wide).map(|(a, b)| if light { b - a } else { a - b }).collect();
+    if spread(&alpha) > 0.03 {
+        // Верх камней у FA срезан ровно: светлота решает, который из них выше.
+        let even = 0.15 * spread(&alpha) / spread(&near).max(1e-4);
+        blur_round(&mut alpha, nw, nh, radius(0.008));
+        near.iter_mut().zip(&alpha).for_each(|(n, a)| *n = *n * even + a);
+    }
+    let (lo, hi) = near.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+    const BINS: usize = 4096;
+    if hi - lo < 1e-5 {
+        return ColorImage::filled([nw, nh], egui::Color32::from_gray(128));
+    }
+    let bin = |v: f32| (((v - lo) / (hi - lo) * (BINS - 1) as f32) as usize).min(BINS - 1);
+    let mut hist = vec![0u32; BINS];
+    near.iter().for_each(|&v| hist[bin(v)] += 1);
+    let (mut sum, total) = (0f32, near.len() as f32);
+    let rank: Vec<u8> = hist
+        .iter()
+        .map(|&n| {
+            let mid = (sum + n as f32 / 2.0) / total;
+            sum += n as f32;
+            (mid * 255.0).round() as u8
+        })
+        .collect();
+    ColorImage::new([nw, nh], near.iter().map(|&v| egui::Color32::from_gray(rank[bin(v)])).collect())
 }
 
 fn to_color_image(rgba: &image::RgbaImage) -> ColorImage {
@@ -1876,6 +1986,44 @@ mod search_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// Плитка 256×256 в две клетки: камни по 64 точки, швы между ними по 8.
+    fn masonry(stone: [u8; 4], seam: [u8; 4]) -> ColorImage {
+        let px = |k: usize| if k % 64 < 8 { seam } else { stone };
+        ColorImage::from_rgba_unmultiplied([256, 256], &(0..256 * 256).flat_map(|k| if (k / 256) % 64 < 8 { seam } else { px(k % 256) }).collect::<Vec<u8>>())
+    }
+
+    /// Высота в середине шва и в середине камня.
+    fn seam_and_stone(img: &ColorImage) -> (u8, u8) {
+        let at = |x: usize, y: usize| img.pixels[(y * img.size[1] / 256) * img.size[0] + x * img.size[0] / 256].r();
+        (at(68, 100), at(100, 100))
+    }
+
+    #[test]
+    fn the_seam_is_low_whatever_the_picture_calls_it() {
+        // Темнее камня — низко; у встроенных со светлым швом — наоборот, по просьбе.
+        let (seam, stone) = seam_and_stone(&height_image(&masonry([150, 150, 145, 255], [60, 58, 52, 255]), 2.0, false));
+        assert!(seam < 70 && stone > 120, "тёмный шов: {seam} и {stone}");
+        let (seam, stone) = seam_and_stone(&height_image(&masonry([120, 60, 50, 255], [190, 185, 180, 255]), 2.0, true));
+        assert!(seam < 70 && stone > 120, "светлый шов: {seam} и {stone}");
+        // У земли FA высота — в прозрачности, а цвет у шва и камня один.
+        let (seam, stone) = seam_and_stone(&height_image(&masonry([150, 150, 145, 255], [150, 150, 145, 90]), 2.0, false));
+        assert!(seam < 70 && stone > 120, "прозрачность: {seam} и {stone}");
+        // Доля точек ниже `v` — сама `v`: полсилы слоя закрывают полкартины.
+        let img = height_image(&vary_like(), 2.0, false);
+        let low = img.pixels.iter().filter(|p| p.r() < 128).count() as f32 / img.pixels.len() as f32;
+        assert!((low - 0.5).abs() < 0.03, "ниже середины {low}");
+        // Одноцветному полу взять высоту неоткуда — ровная середина, без деления на ноль.
+        let flat = height_image(&ColorImage::filled([64, 64], egui::Color32::from_gray(90)), 1.0, false);
+        assert!(flat.pixels.iter().all(|p| p.r() == 128));
+        assert_eq!(height_image(&ColorImage::new([0, 0], Vec::new()), 1.0, false).pixels.len(), 0);
+    }
+
+    /// Пёстрый пол без повторов яркости.
+    fn vary_like() -> ColorImage {
+        let v = |x: usize, y: usize| (128.0 + 60.0 * ((x as f32 * 0.31).sin() + (y as f32 * 0.17).cos() * (x as f32 * 0.05).sin())).clamp(0.0, 255.0) as u8;
+        ColorImage::new([256, 256], (0..256 * 256).map(|k| egui::Color32::from_gray(v(k % 256, k / 256))).collect())
+    }
 
     /// Кирпич FA серый — перекрашенный, сам кирпич цвета тега, швы светлее, но
     /// не обрезаны о 255.

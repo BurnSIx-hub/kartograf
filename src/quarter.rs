@@ -1526,7 +1526,7 @@ pub(super) fn quarter_in(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<St
         }
     }
     let weights = blobs(m, &worn, 0.1, 0.65);
-    m.paint(Layer::Floor, dirt, &weights);
+    stain(m, dirt, &weights);
     // Бордюр — по краю проезжей части и переулков.
     let curb = rect_mask(m, &roads);
     curbs(m, &curb);
@@ -1751,7 +1751,7 @@ fn patches_in(m: &mut Map, rng: &mut Rng, rects: &[Room], name: &str, part: f32)
     }
     let material = mat(m, name);
     let weights = blobs(m, &spots, 0.2, 0.6);
-    m.paint(Layer::Floor, material, &weights);
+    stain(m, material, &weights);
 }
 
 #[cfg(test)]

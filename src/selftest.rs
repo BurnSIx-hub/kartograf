@@ -2245,10 +2245,10 @@ impl SelfTest {
                 self.check("вид земли туда и обратно воду не спускает", (back.0 - was.0).abs() < 1e-3 && (back.1 - was.1).abs() < 0.05, &format!("{was:?} → {back:?}"));
                 // Пруд другой картинкой: щелчок без выбранной картинки его только выбирает.
                 let (map, dirty) = (app.map.clone(), app.undo_len());
-                let other = crate::map::Material { name: "Озеро".into(), paint: Paint::Texture("builtin:water_deep".into()), vary: false, live: crate::map::Live::Water, rot: 0.0 };
+                let other = crate::map::Material { name: "Озеро".into(), paint: Paint::Texture("builtin:water_deep".into()), vary: false, live: crate::map::Live::Water, rot: 0.0, seep: Default::default() };
                 if let (Some(m), Some(d)) = (app.map.material_index(other), &mut app.map.dents) {
                     d.pools[0].material = m as u8;
-                    let shallow = crate::map::Material { name: "Вода".into(), paint: Paint::Texture("builtin:water_shallow".into()), vary: false, live: crate::map::Live::Auto, rot: 0.0 };
+                    let shallow = crate::map::Material { name: "Вода".into(), paint: Paint::Texture("builtin:water_shallow".into()), vary: false, live: crate::map::Live::Auto, rot: 0.0, seep: Default::default() };
                     app.map.material_index(shallow);
                     let chosen = app.pour_into([7.5, 6.0], false);
                     let kept = app.map.dents.as_ref().is_some_and(|d| d.pools[0].material == m as u8);

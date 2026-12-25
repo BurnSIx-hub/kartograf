@@ -7,6 +7,7 @@
 //! и плитки выгрузки сходятся без шва.
 
 use crate::dents::{Dents, Ground, Kind, Layer, Look, PER};
+use crate::map::{Segment, segment_distance};
 use crate::mask::{CHUNK, Mask};
 use eframe::egui;
 use eframe::egui_glow;
@@ -39,7 +40,8 @@ const FIELD_MAX: usize = 2048;
 /// Размеры рабочих текстур — кратно этому: уровни размытия ложатся на карту одинаково.
 const ALIGN: i32 = 64;
 
-const VERSION: &str = if cfg!(target_arch = "wasm32") { "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp usampler2D;\n" } else { "#version 330 core\n" };
+/// Первая строка шейдеров: в браузере — GLSL ES.
+pub const VERSION: &str = if cfg!(target_arch = "wasm32") { "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp usampler2D;\n" } else { "#version 330 core\n" };
 
 const VERTEX: &str = "void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
 
@@ -517,6 +519,85 @@ void main() {
 }
 "#;
 
+/// Пустота под стеной, что висит над ямой ([`crate::dents::FOOTING`]), — поверх готовой земли и
+/// воды, затемнением: рисунок дна остаётся. Всё — от глубины: у кромки ямы темноты нет, к середине
+/// она уходит всё дальше под стену, а тень самой стены ложится на дно тем дальше, чем оно ниже.
+/// `u_soil` здесь — сколько клеток до стены (внутри — меньше нуля).
+const HOLLOW: &str = r#"
+uniform highp usampler2D u_h;
+uniform sampler2D u_soil;
+uniform vec2 u_shift, u_sun;
+uniform ivec2 u_h_size;
+uniform float u_wave;
+out vec4 o;
+// Глубина под землёй вокруг.
+float low(vec2 q) { return float(texelFetch(u_h, clamp(ivec2(floor(q - u_shift)), ivec2(0), u_h_size - 1), 0).g) / 65535.0 * (2.0 * u_range) - u_range; }
+float wall(vec2 p) { return texture(u_soil, (p - u_land_at.xy) * u_land_at.zw).r; }
+void main() {
+    vec2 q = gl_FragCoord.xy, p = cell(q);
+    float s = wall(p);
+    if (s > 1.9) discard;
+    vec4 land = land_at(u_land, p);
+    float cover = smoothstep(0.0, 0.5, max(land.r, land.a)) * smoothstep(0.96, 1.0, land.b), deep = max(low(q), 0.0);
+    if (cover <= 0.0 || deep <= 0.0) discard;
+    // Насколько пусто под стеной в ближайшем её месте. По нескольким точкам: камешек или комок
+    // под кромкой не рвёт темноту.
+    vec2 e = vec2(0.09, 0.0), n = vec2(wall(p + e.xy) - wall(p - e.xy), wall(p + e.yx) - wall(p - e.yx));
+    n = length(n) > 1e-4 ? normalize(n) : vec2(0.0);
+    vec2 under = p - n * (max(s, 0.0) + 0.06), along = vec2(-n.y, n.x);
+    float gap = 0.0;
+    for (int k = -2; k <= 2; k++) {
+        vec2 at = under + along * float(k) * 0.11 - n * (k % 2 == 0 ? 0.0 : 0.1);
+        gap += low(q + (at - p) * vec2(u_ppc, -u_ppc)) / 5.0;
+    }
+    gap -= FOOTING;
+    // Темнота из-под стены: вглубь — гуще и шире, край — живой, а не по линейке.
+    float open = smoothstep(-0.03, 0.55, gap), own = smoothstep(0.05, 0.7, deep);
+    float reach = (0.12 + 0.42 * clamp(gap, 0.0, 1.2)) * (1.0 + 0.45 * fbm(p / 0.5, 501));
+    float x = max(s, 0.0) / reach;
+    float dark = open * own * exp(-x * (0.55 + x));
+    // Тень стены на дне: дальше — мягче.
+    float thrown = 0.0, far = max(deep - 0.1, 0.0) * 0.85;
+    vec2 sun = vec2(u_sun.x, -u_sun.y);
+    for (int k = 1; k <= 12; k++) {
+        float t = far * float(k) / 12.0, w = 0.05 + 0.3 * t;
+        thrown = max(thrown, smoothstep(w, -w * 0.5, wall(p + sun * t)) * (1.0 - smoothstep(0.35, 1.0, float(k) / 12.0)));
+    }
+    // Тень и темнота не складываются: под стеной и так темно.
+    float lost = 0.88 * dark, sunless = thrown * u_wave * smoothstep(0.1, 0.4, deep);
+    lost = max(lost, sunless) + 0.35 * min(lost, sunless) * (1.0 - max(lost, sunless));
+    // Не чёрная краска, а тёмная земля: в тени остаётся капля тёплого.
+    o = vec4(vec3(0.016, 0.009, 0.004) * lost, lost);
+    o *= cover;
+}
+"#;
+
+/// До стольких клеток от стены известно расстояние до неё.
+const BESIDE: f32 = 2.0;
+/// Точек на клетку в текстуре расстояний до висящих стен.
+const HUNG_PER: usize = 8;
+
+/// Сколько клеток от точек сетки до края ближайшей стены: внутри стены — меньше нуля, дальше
+/// [`BESIDE`] — ровно столько. `at` — угол сетки, `per` — точек на клетку.
+fn beside(walls: &[(Segment, f32)], at: [f32; 2], [w, h]: [usize; 2], per: f32) -> Vec<f32> {
+    let mut out = vec![BESIDE; w * h];
+    for &((a, b), half) in walls {
+        let far = half + BESIDE;
+        let span = |k: usize, n: usize| {
+            let to = |v: f32| ((v - at[k]) * per).clamp(0.0, n as f32) as usize;
+            to(a[k].min(b[k]) - far)..to(a[k].max(b[k]) + far + 1.0 / per)
+        };
+        for y in span(1, h) {
+            for x in span(0, w) {
+                let p = [at[0] + (x as f32 + 0.5) / per, at[1] + (y as f32 + 0.5) / per];
+                let d = &mut out[y * w + x];
+                *d = d.min(segment_distance(p, a, b) - half);
+            }
+        }
+    }
+    out
+}
+
 /// Кусок поля под окном: какие куски масок в нём и что из них уже у видеокарты.
 #[derive(Default)]
 struct Window {
@@ -540,6 +621,12 @@ struct Window {
     /// Поле, чей вид у его точек с номерами слоёв, сами слои и земля у края ям.
     field: Option<[glow::Texture; 4]>,
     lands: Option<[glow::Texture; 2]>,
+    /// Висящие стены: отпечаток, рамка на карте (нет стен — нет и её), новые расстояния до них
+    /// ([`beside`]) со сторонами и сама текстура.
+    hung_key: u64,
+    hung_rect: Option<[f32; 4]>,
+    hung: Option<([usize; 2], Vec<f32>)>,
+    beside: Option<glow::Texture>,
 }
 
 /// Новое содержимое прямоугольника одной из текстур.
@@ -582,6 +669,8 @@ struct Frame {
     /// Лужи для видеокарты (см. `LIQUID`) и картинки жидкостей: где на карте и клеток на плитку.
     pools: Vec<[f32; 4]>,
     liquids: Vec<Liquid>,
+    /// Насколько темна тень стены на дне ямы под ней.
+    cast: f32,
 }
 
 /// Картинка налитой жидкости: клеток на плитку и прямоугольник карты, где она есть.
@@ -610,6 +699,8 @@ struct Gpu {
     light: Program,
     /// Собирается с первой лужей; `None` — ещё не нужен.
     liquid: Option<Program>,
+    /// То же с первой стеной над ямой.
+    hollow: Option<Program>,
     pools: glow::Texture,
     vao: glow::VertexArray,
     fbo: glow::Framebuffer,
@@ -690,7 +781,7 @@ impl Gpu {
             let looks = texture(gl, glow::NEAREST, glow::NEAREST)?;
             let pools = texture(gl, glow::NEAREST, glow::NEAREST)?;
             let most = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(2048) / ALIGN * ALIGN;
-            Ok(Self { height, light, liquid: None, pools, vao: gl.create_vertex_array()?, fbo: gl.create_framebuffer()?, copy, h, looks, most })
+            Ok(Self { height, light, liquid: None, hollow: None, pools, vao: gl.create_vertex_array()?, fbo: gl.create_framebuffer()?, copy, h, looks, most })
         }
     }
 
@@ -850,6 +941,25 @@ impl Gpu {
                 }
             }
 
+            // Пустота под стенами — последней: темно и над водой.
+            if let (Some(hollow), Some(r), Some(t)) = (&self.hollow, win.hung_rect, win.beside) {
+                let (rx0, rx1) = ((to(r[0], base[0]).floor() as i32).max(x0), (to(r[2], base[0]).ceil() as i32).min(x1));
+                let (ry0, ry1) = (((-to(r[3], base[1])).floor() as i32).max(y0), ((-to(r[1], base[1])).ceil() as i32).min(y1));
+                if rx1 > rx0 && ry1 > ry0 {
+                    gl.scissor(rx0, ry0, rx1 - rx0, ry1 - ry0);
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
+                    gl.active_texture(glow::TEXTURE4);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    same(hollow);
+                    hollow.f(gl, "u_wave", &[frame.cast]);
+                    hollow.f(gl, "u_sun", &[frame.sun[0], -frame.sun[1]]);
+                    gl.uniform_2_i32(hollow.at.get("u_h_size"), hsize[0], hsize[1]);
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
+            }
+
             // Свои текстуры не остаются привязанными: egui пользуется только нулевой.
             gl.active_texture(glow::TEXTURE9);
             gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
@@ -866,7 +976,7 @@ impl Window {
     /// Вернуть видеокарте память; понадобится снова — соберётся заново.
     unsafe fn free(&mut self, gl: &glow::Context) {
         let was = std::mem::take(self);
-        was.field.into_iter().flatten().chain(was.lands.into_iter().flatten()).for_each(|t| unsafe { gl.delete_texture(t) });
+        was.field.into_iter().flatten().chain(was.lands.into_iter().flatten()).chain(was.beside).for_each(|t| unsafe { gl.delete_texture(t) });
     }
 
     /// Отдать видеокарте накопленное.
@@ -926,6 +1036,15 @@ impl Window {
                 }
             }
             gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+            if let Some(([w, h], v)) = self.hung.take() {
+                let t = match self.beside {
+                    Some(t) => t,
+                    None => texture(gl, glow::LINEAR, glow::LINEAR)?,
+                };
+                self.beside = Some(t);
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R16F as i32, w as i32, h as i32, 0, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(Some(floats(&v))));
+            }
             if let Some(g) = self.land.take() {
                 let ts = match self.lands {
                     Some(t) => t,
@@ -1209,6 +1328,10 @@ pub struct Scene<'a> {
     /// Налитое: по две строки на лужу — сперва первые строки всех, потом вторые (см. `LIQUID`).
     pub pools: Vec<[f32; 4]>,
     pub liquids: Vec<Liquid>,
+    /// Стены над глубокими ямами ([`Dents::undermined`]), их отпечаток и сила их тени на дне.
+    pub hung: &'a [(Segment, f32)],
+    pub hung_key: u64,
+    pub cast: f32,
 }
 
 /// Рисование мелкого рельефа: программы видеокарты общие, а кусок поля — свой у каждого
@@ -1219,6 +1342,8 @@ pub struct Painter {
     broken: Arc<AtomicBool>,
     /// Не собралась только вода.
     dry: Arc<AtomicBool>,
+    /// Не собралась только пустота под стенами.
+    bare: Arc<AtomicBool>,
     shown: Arc<AtomicUsize>,
     windows: HashMap<usize, (u64, Arc<Mutex<Window>>)>,
 }
@@ -1234,6 +1359,10 @@ impl Painter {
 
     pub fn dry(&self) -> bool {
         self.dry.load(Ordering::Relaxed)
+    }
+
+    pub fn bare(&self) -> bool {
+        self.bare.load(Ordering::Relaxed)
     }
 
     pub fn shown(&self) -> usize {
@@ -1268,8 +1397,8 @@ impl Painter {
         let all: Vec<Look> = std::iter::once(&d.look).chain(d.styles.iter().map(|s| &s.look)).map(|l| l.clamped()).collect();
         let slot = |k: usize| scene.slots.get(k).copied().unwrap_or(0) as f32;
         let looks = all.iter().map(|l| [l.slope, l.rag, l.bare, l.stones]).chain(all.iter().enumerate().map(|(k, l)| [l.lip, l.shade, slot(k), 0.0])).collect();
-        let frame = Frame { looks, wave: all[0].wave, layers: d.over.len(), tall: d.tall(), range: range(d), reach: reach(d), origin: scene.origin, scale: scene.scale, rect, sun: scene.sun, soils: scene.soils, pools: scene.pools, liquids: scene.liquids };
-        let (gpu, broken, dry, shown) = (self.gpu.clone(), self.broken.clone(), self.dry.clone(), self.shown.clone());
+        let frame = Frame { looks, wave: all[0].wave, layers: d.over.len(), tall: d.tall(), range: range(d), reach: reach(d), origin: scene.origin, scale: scene.scale, rect, sun: scene.sun, soils: scene.soils, pools: scene.pools, liquids: scene.liquids, cast: scene.cast };
+        let (gpu, broken, dry, bare, shown) = (self.gpu.clone(), self.broken.clone(), self.dry.clone(), self.bare.clone(), self.shown.clone());
         let callback = egui_glow::CallbackFn::new(move |info, gl_painter| {
             let gl = gl_painter.gl();
             let (Ok(mut gpu), Ok(mut win)) = (gpu.lock(), window.lock()) else { return };
@@ -1296,6 +1425,16 @@ impl Painter {
                     Err(e) => {
                         eprintln!("вода в ямах не рисуется: {e}");
                         dry.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if g.hollow.is_none() && win.hung_rect.is_some() && !bare.load(Ordering::Relaxed) {
+                match unsafe { program(gl, &HOLLOW.replace("FOOTING", &format!("{:.3}", crate::dents::FOOTING))) } {
+                    Ok(p) => g.hollow = Some(p),
+                    // Без неё яма просто проходит под стеной.
+                    Err(e) => {
+                        eprintln!("пустота под стенами не рисуется: {e}");
+                        bare.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -1333,6 +1472,7 @@ impl Window {
             self.pending.clear();
             self.fresh = true;
             self.land_key = 0;
+            self.hung_key = 0;
         }
         if self.sheets < need {
             self.sheets = crate::dents::LAYERS.div_ceil(2);
@@ -1345,6 +1485,23 @@ impl Window {
             self.land_key = key;
             let n = (CHUNK / crate::dents::FINE / step).max(1);
             self.land = Some((scene.ground)([cx0 * CHUNK / crate::dents::FINE, cy0 * CHUNK / crate::dents::FINE], [w * n, h * n], CHUNK / crate::dents::FINE / n));
+        }
+        let key = scene.hung_key | 1;
+        if self.hung_key != key {
+            self.hung_key = key;
+            let corner = [cx0 as f32 * CHUNK_CELLS, cy0 as f32 * CHUNK_CELLS];
+            let span = [w as f32 * CHUNK_CELLS, h as f32 * CHUNK_CELLS];
+            let near = |s: &(Segment, f32)| {
+                let far = s.1 + BESIDE;
+                (0..2).all(|k| s.0.0[k].max(s.0.1[k]) + far > corner[k] && s.0.0[k].min(s.0.1[k]) - far < corner[k] + span[k])
+            };
+            let walls: Vec<(Segment, f32)> = scene.hung.iter().copied().filter(near).collect();
+            self.hung_rect = walls.iter().map(|&((a, b), half)| [a[0].min(b[0]) - half - BESIDE, a[1].min(b[1]) - half - BESIDE, a[0].max(b[0]) + half + BESIDE, a[1].max(b[1]) + half + BESIDE]).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+            self.hung = self.hung_rect.map(|_| {
+                let per = HUNG_PER.min((PER / step).max(1));
+                let size = [w, h].map(|n| n * CHUNK / PER * per);
+                (size, beside(&walls, corner, size, per as f32))
+            });
         }
     }
 }
@@ -1481,7 +1638,7 @@ mod tests {
         let ground = |_: [usize; 2], [w, h]: [usize; 2], _: usize| Ground { w, h, land: vec![255; w * h * 4], kinds: vec![0; w * h * 4] };
         let id = egui::TextureId::default();
         let soil = Soil { soil: (id, [1.0; 2]), frost: (id, [1.0; 2]), own: false };
-        w.follow(d, &Scene { dents: d, ground_key: 7, ground: &ground, origin: [0.0; 2], scale, view, sun: [0.0, 1.0], soils: vec![soil], slots: vec![0], pools: Vec::new(), liquids: Vec::new() }, view);
+        w.follow(d, &Scene { dents: d, ground_key: 7, ground: &ground, origin: [0.0; 2], scale, view, sun: [0.0, 1.0], soils: vec![soil], slots: vec![0], pools: Vec::new(), liquids: Vec::new(), hung: &[], hung_key: 0, cast: 0.0 }, view);
     }
 
     /// Текстуры, какими они стали бы у видеокарты.
@@ -1519,6 +1676,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn how_far_a_hanging_wall_is() {
+        let walls = [(([2.0, 2.0], [4.0, 2.0]), 0.25), (([3.0, 2.0], [3.0, 4.0]), 0.25)];
+        let at = [1.0, 0.0];
+        let v = beside(&walls, at, [48, 64], 8.0);
+        let of = |x: f32, y: f32| v[((y - at[1]) * 8.0) as usize * 48 + ((x - at[0]) * 8.0) as usize];
+        assert!((of(2.5, 2.0) + 0.25).abs() < 0.08, "середина стены: {}", of(2.5, 2.0));
+        assert!((of(2.5, 1.0) - 0.75).abs() < 0.08, "клетка от оси: {}", of(2.5, 1.0));
+        assert!((of(4.0, 3.5) - 0.75).abs() < 0.08, "ближе вторая: {}", of(4.0, 3.5));
+        assert_eq!(of(6.9, 7.9), BESIDE, "далеко");
     }
 
     #[test]

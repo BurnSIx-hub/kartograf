@@ -332,7 +332,7 @@ impl Site<'_> {
             return k;
         }
         let key = PALETTE.with(|p| p.borrow().as_ref().map_or_else(|| Palette::builtin_pick(slot).key, |p| p.ground_toned(slot, tone)));
-        let k = self.m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0 }).unwrap_or(0);
+        let k = self.m.material_index(Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() }).unwrap_or(0);
         self.mats.insert((slot, tone), k);
         k
     }

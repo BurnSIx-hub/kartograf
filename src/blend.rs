@@ -12,8 +12,7 @@ use eframe::glow::{self, HasContext};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const VERTEX: &str = r#"#version 330 core
-uniform vec2 u_screen;
+const VERTEX: &str = r#"uniform vec2 u_screen;
 uniform vec2 u_origin;
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_tc;
@@ -31,8 +30,7 @@ void main() {
 // `textureLod` с пятого уровня — средняя светлота вокруг точки. Мелкая рябь не считается:
 // волны песка иначе рвут край полосами. Сдвиг сильнее всего на середине силы и сходит
 // на нет к 0 и 1: сплошная заливка остаётся сплошной.
-const FRAGMENT: &str = r#"#version 330 core
-uniform sampler2D u_tex;
+const FRAGMENT: &str = r#"uniform sampler2D u_tex;
 in vec2 v_tc;
 in float v_alpha;
 out vec4 f_color;
@@ -56,10 +54,11 @@ struct Gpu {
     origin: Option<glow::UniformLocation>,
 }
 
-unsafe fn shader(gl: &glow::Context, kind: u32, text: &str) -> Result<glow::Shader, String> {
+/// Собрать шейдер; первую строку (версию) ставит сама.
+pub unsafe fn shader(gl: &glow::Context, kind: u32, text: &str) -> Result<glow::Shader, String> {
     unsafe {
         let s = gl.create_shader(kind)?;
-        gl.shader_source(s, text);
+        gl.shader_source(s, &format!("{}{text}", crate::dents_gl::VERSION));
         gl.compile_shader(s);
         if gl.get_shader_compile_status(s) { Ok(s) } else { Err(gl.get_shader_info_log(s)) }
     }

@@ -93,7 +93,7 @@ fn hundredths(ui: &mut egui::Ui, v: &mut f32, text: &str) -> (bool, egui::Respon
 
 /// Картинка пола материалом, как он ложится с полки.
 fn plain(key: &str) -> Material {
-    Material { name: library::label(key), paint: Paint::Texture(key.to_owned()), vary: false, live: map::Live::Auto, rot: 0.0 }
+    Material { name: library::label(key), paint: Paint::Texture(key.to_owned()), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() }
 }
 
 impl App {
@@ -396,6 +396,9 @@ impl App {
     }
 
     fn dents_failure(&self, ui: &mut egui::Ui) {
+        if self.dents_gl.bare() {
+            ui.colored_label(Color32::from_rgb(255, 150, 120), "Видеокарта не смогла нарисовать пустоту под стенами. Поможет свежий драйвер.");
+        }
         if self.dents_gl.dry() {
             ui.colored_label(Color32::from_rgb(255, 150, 120), "Видеокарта не смогла нарисовать воду в ямах. Поможет свежий драйвер.");
         }
@@ -662,6 +665,9 @@ impl App {
             .collect();
         let Some(pictures) = pictures.into_iter().collect::<Option<Vec<_>>>() else { return };
         let ground_key = dents::ground_print(&self.map);
+        let (hung_key, hung) = self.hung_walls();
+        // Тень стен на карте выключена — нет её и на дне ямы.
+        let cast = if self.map.shadows.on { (self.map.shadows.opacity * 0.9).min(0.7) } else { 0.0 };
         let origin = self.cam.to_world(canvas, Pos2::ZERO);
         let map = &self.map;
         let Some(d) = &map.dents else { return };
@@ -681,6 +687,9 @@ impl App {
                 slots,
                 pools: d.pool_table(&map.materials, &poured),
                 liquids,
+                hung: &hung,
+                hung_key,
+                cast,
             },
         );
     }
@@ -732,7 +741,7 @@ fn auto_soils(map: &Map, assets: &[library::Asset]) -> [String; 2] {
     };
     let word = |name: &str| ["dirt", "soil", "earth", "mud", "земл", "почв", "гряз"].iter().any(|w| name.to_lowercase().starts_with(w));
     let used = map.terrain.iter().chain(&map.room_floor).filter(|c| !c.mask.is_empty()).map(|c| c.material as usize).chain(map.paths.iter().map(|p| p.material));
-    let laid = used.filter_map(texture).find(|k| word(&library::label(k)) && dents::kind(&Material { name: String::new(), paint: Paint::Texture(k.clone()), vary: false, live: map::Live::Auto, rot: 0.0 }).is_some());
+    let laid = used.filter_map(texture).find(|k| word(&library::label(k)) && dents::kind(&Material { name: String::new(), paint: Paint::Texture(k.clone()), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() }).is_some());
     let main = dents_gl::main_material(map).and_then(texture);
     let soil = laid.or_else(|| {
         let (pack, _) = main.as_deref()?.split_once('|').filter(|(p, _)| p.starts_with("pack:"))?;
@@ -753,7 +762,7 @@ mod tests {
     use crate::map::{Layer, Map};
 
     fn floor(m: &mut Map, key: &str, a: (i32, i32), b: (i32, i32)) {
-        let i = m.material_index(Material { name: String::new(), paint: Paint::Texture(key.into()), vary: false, live: map::Live::Auto, rot: 0.0 });
+        let i = m.material_index(Material { name: String::new(), paint: Paint::Texture(key.into()), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() });
         m.paint_rect(Layer::Floor, a, b, i);
     }
 

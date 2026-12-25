@@ -49,6 +49,7 @@ mod roof3d;
 mod render3d;
 mod roofs;
 mod scene3d;
+mod seams;
 mod selftest;
 mod shotcache;
 mod skeleton;

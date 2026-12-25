@@ -16,6 +16,7 @@ pub(super) struct UnderCache {
     outline_last: std::collections::HashMap<usize, u64>,
     roof_jobs: std::collections::HashMap<u64, super::draw_ground::RoofJob>,
     wall_lines: Option<(u64, std::rc::Rc<WallLines>)>,
+    hung: Option<(u64, std::rc::Rc<Vec<(Segment, f32)>>)>,
     props_index: super::prop_index::PropIndex,
 }
 
@@ -136,6 +137,7 @@ impl App {
             std::mem::swap(&mut self.outline_last, &mut c.outline_last);
             std::mem::swap(&mut self.roof_jobs, &mut c.roof_jobs);
             std::mem::swap(&mut self.wall_lines, &mut c.wall_lines);
+            std::mem::swap(&mut self.hung, &mut c.hung);
             self.swap_props_index(&mut c.props_index);
             self.edges_dirty = false;
             let keep = (self.map.roofs.clone(), self.map.outline_roofs.clone());
@@ -156,6 +158,7 @@ impl App {
             std::mem::swap(&mut self.outline_last, &mut c.outline_last);
             std::mem::swap(&mut self.roof_jobs, &mut c.roof_jobs);
             std::mem::swap(&mut self.wall_lines, &mut c.wall_lines);
+            std::mem::swap(&mut self.hung, &mut c.hung);
             self.swap_props_index(&mut c.props_index);
             self.under.insert(j, c);
             std::mem::swap(&mut self.map, &mut self.levels[j]);
@@ -275,6 +278,38 @@ impl App {
         rc
     }
 
+    /// Стены над глубокими ямами (под ними пусто) и отпечаток того, из чего они собраны: раз на
+    /// правку стен или рельефа.
+    pub(super) fn hung_walls(&mut self) -> (u64, std::rc::Rc<Vec<(Segment, f32)>>) {
+        use std::hash::{Hash, Hasher};
+        let rooms = self.full_wall_lines();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.wall_lines.as_ref().map(|w| w.0).hash(&mut h);
+        let style = self.map.wall_style.width;
+        for w in &self.map.walls {
+            (w.points.len(), w.closed, w.style.as_ref().map_or(style, |s| s.width).to_bits()).hash(&mut h);
+            w.points.iter().for_each(|p| p.map(f32::to_bits).hash(&mut h));
+            w.bends.iter().for_each(|b| b.to_bits().hash(&mut h));
+        }
+        if let Some(d) = &self.map.dents {
+            d.masks().for_each(|(k, m)| (k, m.stamp()).hash(&mut h));
+        }
+        let key = h.finish();
+        if let Some((k, walls)) = &self.hung
+            && *k == key
+        {
+            return (key, walls.clone());
+        }
+        let mut walls: Vec<(Segment, f32)> = rooms.iter().flat_map(|(st, lines)| lines.iter().flat_map(|(_, l)| l.windows(2).map(|p| ((p[0], p[1]), st.width / 2.0)))).collect();
+        for w in &self.map.walls {
+            let width = w.style.as_ref().map_or(style, |s| s.width);
+            walls.extend(self.cut_drawn(&w.segments().collect::<Vec<_>>(), &[], width).into_iter().map(|s| (s, width / 2.0)));
+        }
+        let walls = std::rc::Rc::new(self.map.dents.as_ref().map_or_else(Vec::new, |d| d.undermined(walls)));
+        self.hung = Some((key, walls.clone()));
+        (key, walls)
+    }
+
     pub(super) fn draw(&mut self, painter: &egui::Painter, canvas: Rect) {
         let cam = self.cam;
         let s = cam.scale;
@@ -316,11 +351,11 @@ impl App {
         let terrain = std::mem::take(&mut self.map.terrain);
         let room_floor = std::mem::take(&mut self.map.room_floor);
         for (k, coat) in terrain.iter().enumerate() {
-            self.draw_coat(painter, canvas, coat, &terrain[k + 1..], None, view, 0x1000 + k as u64);
+            self.draw_coat(painter, canvas, coat, &terrain[k + 1..], &terrain[..k], None, view, 0x1000 + k as u64);
         }
         let rooms = std::mem::replace(&mut self.map.rooms, Mask::new(0, 0));
         for (k, coat) in room_floor.iter().enumerate() {
-            self.draw_coat(painter, canvas, coat, &room_floor[k + 1..], Some(&rooms), view, 0x2000 + k as u64);
+            self.draw_coat(painter, canvas, coat, &room_floor[k + 1..], &room_floor[..k], Some(&rooms), view, 0x2000 + k as u64);
         }
         self.map.terrain = terrain;
         self.map.room_floor = room_floor;
@@ -352,8 +387,8 @@ impl App {
 
         // Затемнение ярусов и их тени — поверх пола и дорог.
         if let Some(look) = &relief {
-            let black = Material { name: String::new(), paint: Paint::Color([10, 14, 26]), vary: false, live: map::Live::Auto, rot: 0.0 };
-            self.draw_mask(painter, canvas, &black, &look.dark, &[], None, view, 0x3000);
+            let black = Material { name: String::new(), paint: Paint::Color([10, 14, 26]), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() };
+            self.draw_mask(painter, canvas, &black, &look.dark, &[], &[], None, view, 0x3000);
         }
 
         // По кромкам ярусов полосы — осыпь под обрывом, гребни уступов, стенки
@@ -387,14 +422,14 @@ impl App {
         // Нарисованная тень — поверх пола и дорог.
         let t = crate::plat::Instant::now();
         if let Some(shade) = self.map.shade.take() {
-            let black = Material { name: String::new(), paint: Paint::Color([0, 0, 0]), vary: false, live: map::Live::Auto, rot: 0.0 };
-            self.draw_mask(painter, canvas, &black, &shade, &[], None, view, 0x4000);
+            let black = Material { name: String::new(), paint: Paint::Color([0, 0, 0]), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() };
+            self.draw_mask(painter, canvas, &black, &shade, &[], &[], None, view, 0x4000);
             self.map.shade = Some(shade);
         }
         // Тени крон — там же: на полу, под предметами и стенами.
         if let Some(trees) = self.tree_shade() {
-            let black = Material { name: String::new(), paint: Paint::Color([0, 0, 0]), vary: false, live: map::Live::Auto, rot: 0.0 };
-            self.draw_mask(painter, canvas, &black, &trees, &[], None, view, 0x5000);
+            let black = Material { name: String::new(), paint: Paint::Color([0, 0, 0]), vary: false, live: map::Live::Auto, rot: 0.0, seep: Default::default() };
+            self.draw_mask(painter, canvas, &black, &trees, &[], &[], None, view, 0x5000);
         }
         self.prof.add("shade", t);
 
