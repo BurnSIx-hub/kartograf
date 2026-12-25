@@ -482,17 +482,16 @@ impl App {
             self.set_dents_soil(key.to_owned());
             return;
         }
-        if !self.map.materials.iter().any(|x| x.paint == m.paint) {
-            self.checkpoint();
-        }
-        match self.map.material_index(m) {
+        // «Сперва в швы» — выбор кисти: другой пол с полки ложится так же.
+        let seep = self.map.materials.get(self.material).filter(|_| self.tool == Tool::Floor).map(|m| m.seep).unwrap_or_default();
+        let mut probe = self.map.clone();
+        match probe.material_index(m).and_then(|i| if seep.is_off() { Some(i) } else { probe.material_with_seep(i, seep) }) {
             Some(i) => {
-                // «Сперва в швы» — выбор кисти: другой пол с полки ложится так же.
-                let seep = self.map.materials.get(self.material).map(|m| m.seep).unwrap_or_default();
-                self.material = i;
-                if self.tool == Tool::Floor && !seep.is_off() {
-                    self.set_seep(seep);
+                if probe.materials.len() != self.map.materials.len() {
+                    self.checkpoint();
+                    self.map = probe;
                 }
+                self.material = i;
             }
             None => self.error = Some("В карте уже 255 материалов — больше не помещается.".into()),
         }

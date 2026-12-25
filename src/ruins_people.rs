@@ -467,7 +467,7 @@ impl Site<'_> {
                 let line = vec![from, d.by(mix(from, k, 0.5), 0.5), k];
                 if line.windows(2).all(|w| self.spots.iter().all(|s| seg(s.at, w[0], w[1]) > 0.8)) {
                     let mat = self.mat("ruin_sand_b", "");
-                    self.strip(line.clone(), mat, 1.1, 0.85, 0.7);
+                    self.track(line.clone(), mat, 1.1, 0.85, 0.7);
                     self.lane(&line[..2], 0.6);
                 }
             }

@@ -98,7 +98,8 @@ pub fn ground(map: &Map, high: bool, upper: Option<&Cover>, picture: &dyn Fn(&st
 }
 
 /// Рельеф карты сеткой высот — ярусы вместе с ямами и кочками; ровный — нет. Второе — как стены
-/// стоят над его ямами.
+/// стоят над его ямами: те, что на дне ([`crate::dents::Dents::sunken`]), — на рельефе, прочие
+/// держатся земли вокруг.
 fn field(map: &Map, high: bool) -> (Option<Field>, Option<Stand>) {
     let tiers = map.relief.as_ref().filter(|r| !r.is_flat());
     let dents = map.dents.as_ref().filter(|d| d.layers().any(|l| !l.power.is_empty()));
@@ -141,9 +142,24 @@ fn field(map: &Map, high: bool) -> (Option<Field>, Option<Stand>) {
     let grid = |f: &dyn Fn(usize) -> f32| Field { w: nw, h: nh, step, data: (0..nw * nh).map(f).collect() };
     let tier = |k: usize| tiers.map_or(0.0, |r| r.at(spot(k)));
     let relief = grid(&|k| (tier(k) + small.as_ref().map_or(0.0, |s| s[k][0])).max(least));
-    let stand = small.filter(|s| s.iter().any(|v| v[1] <= -crate::dents::RISE_3D)).map(|s| Stand {
-        base: grid(&|k| (tier(k) + s[k][1].max(0.0)).max(least)),
-        sole: grid(&|k| (-s[k][1]).clamp(0.0, crate::dents::FOOTING)),
+    let stand = small.filter(|s| s.iter().any(|v| v[1] <= -crate::dents::RISE_3D)).zip(dents).map(|(s, d)| {
+        let walls: Vec<_> = map.walls_by_dents(&map.room_edges()).into_iter().map(|w| w.0).collect();
+        let mut held = vec![false; nw * nh];
+        for (&((a, b), _), _) in walls.iter().zip(d.sunken(&walls)).filter(|(_, sunk)| !sunk) {
+            // Узлы, между которыми лежит ось стены: высота в точке — по четырём соседним.
+            let reach = step * 1.5;
+            let r = crate::grid::grow(crate::grid::bounds(&[a, b]), reach);
+            let span = |lo: f32, hi: f32, n: usize| ((lo / step).ceil().max(0.0) as usize)..(((hi / step).floor().max(-1.0) + 1.0) as usize).min(n);
+            for j in span(r[1], r[3], nh) {
+                for i in span(r[0], r[2], nw) {
+                    held[j * nw + i] |= crate::map::segment_distance([i as f32 * step, j as f32 * step], a, b) <= reach;
+                }
+            }
+        }
+        Stand {
+            base: grid(&|k| if held[k] { (tier(k) + s[k][1].max(0.0)).max(least) } else { relief.data[k] }),
+            sole: grid(&|k| if held[k] { (-s[k][1]).clamp(0.0, crate::dents::FOOTING) } else { 0.0 }),
+        }
     });
     (Some(relief), stand)
 }
@@ -387,6 +403,8 @@ mod tests {
         dig(Dig::Pit, 1.5, 10.0);
         dig(Dig::Hump, 2.0, 16.0);
         m.dents = Some(d);
+        // Через ямы — стена, ещё одна — вся на дне глубокой.
+        m.walls.push(crate::map::Wall { points: vec![[0.5, 6.0], [19.5, 6.0]], closed: false, bends: Vec::new(), low: false, style: None });
         let g = ground(&m, false, None, &none, &no).0;
         let stand = g.stand.as_ref().expect("есть ямы");
         let at = |x: f32| (g.at([x, 6.0]), stand.base.at([x, 6.0]), stand.sole.at([x, 6.0]));
@@ -394,6 +412,18 @@ mod tests {
         assert!(deep.0 < -1.0 && deep.1 == 0.0 && deep.2 == FOOTING, "над глубокой — висит: {deep:?}");
         assert!(shallow.0 < -0.2 && shallow.1 == 0.0 && (shallow.1 - shallow.2 - shallow.0).abs() < 1e-4, "в мелкой — до дна: {shallow:?}");
         assert!(hump.0 > 0.2 && hump.1 == hump.0 && hump.2 == 0.0, "на кочке — на ней: {hump:?}");
+        // Держаться не на чем — стена стоит на дне, и крыша над ней там же.
+        m.walls[0].points = vec![[3.5, 6.0], [4.5, 6.0]];
+        let g = ground(&m, false, None, &none, &no).0;
+        let stand = g.stand.as_ref().unwrap();
+        let bottom = g.at([4.0, 6.0]);
+        assert!(bottom < -1.0 && stand.base.at([4.0, 6.0]) == bottom && stand.sole.at([4.0, 6.0]) == 0.0);
+        let roof = [[3.6, 5.6], [4.4, 5.6], [4.4, 6.4], [3.6, 6.4]];
+        assert!(crate::scene3d::eave_over(&g, &roof) < STOREY - 0.9);
+        // А над висящей — на её высоте, хоть под всей крышей яма.
+        m.walls[0].points = vec![[0.5, 6.0], [19.5, 6.0]];
+        let g = ground(&m, false, None, &none, &no).0;
+        assert!((crate::scene3d::eave_over(&g, &roof) - STOREY).abs() < 1e-4);
     }
 
     #[test]

@@ -207,9 +207,9 @@ impl Site<'_> {
         for hit in self.hits.clone() {
             self.blob(d, dirt, add(hit.at, hit.to, 1.0), hit.rad * 1.15, 1.0, 0.85);
         }
-        self.strip(self.road.clone(), dirt, 1.7, 0.8, 0.6);
+        self.track(self.road.clone(), dirt, 1.7, 0.8, 0.6);
         for t in self.trails.clone() {
-            self.strip(t, dirt, 1.1, 0.85, 0.7);
+            self.track(t, dirt, 1.1, 0.85, 0.7);
         }
     }
 
@@ -283,9 +283,9 @@ impl Site<'_> {
         for hit in self.hits.clone() {
             self.blob(d, rocky, add(hit.at, hit.to, 1.0), hit.rad * 1.15, 1.0, 0.85);
         }
-        self.strip(self.road.clone(), trod, 2.1, 0.8, 0.6);
+        self.track(self.road.clone(), trod, 2.1, 0.8, 0.6);
         for t in self.trails.clone() {
-            self.strip(t, trod, 1.2, 0.85, 0.6);
+            self.track(t, trod, 1.2, 0.85, 0.6);
         }
         if let Some((c, rad)) = self.pond {
             let shore = blob(d, c, [rad, rad * 1.12], 36, 0.2);
@@ -310,8 +310,8 @@ impl Site<'_> {
         let stone = self.mat(paved.0, paved.1);
         // Мостовая перед входом уходит под песок.
         let road = self.road.clone();
-        self.strip(road.clone(), s1, 1.6, 0.85, 0.7);
-        self.strip(road.iter().take(4).copied().collect(), stone, 2.6, 0.35, 0.6);
+        self.track(road.clone(), s1, 1.6, 0.85, 0.7);
+        self.track(road.iter().take(4).copied().collect(), stone, 2.6, 0.35, 0.6);
         for q in road.iter().take(5).copied().collect::<Vec<_>>() {
             for _ in 0..2 {
                 let (at, wide, a) = (d.by(q, 0.8), d.f(0.6, 1.2), d.f(-0.6, 0.6) + self.look.wind[1].atan2(self.look.wind[0]));

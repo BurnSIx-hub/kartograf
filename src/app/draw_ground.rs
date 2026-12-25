@@ -110,7 +110,7 @@ impl App {
         let base = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (tex, tile[0].to_bits(), tile[1].to_bits(), tint, material.rot.to_bits(), step, detail, m.w, m.h, above.len(), clip.is_some(), &drawn).hash(&mut h);
+            (tex, tile[0].to_bits(), tile[1].to_bits(), tint, material.rot.to_bits(), step, detail, m.w, m.h, above.len(), (clip.is_some(), seeps), &drawn).hash(&mut h);
             h.finish()
         };
         // Кэшируется кусками: чем мельче дробление вблизи, тем мельче кусок — вершин в куске
@@ -220,7 +220,7 @@ impl App {
                     let base_v = verts.len() as u32;
                     verts.extend(piece.verts.iter().zip(&piece.under).map(|(v, u)| {
                         let at = [v.pos.x, v.pos.y];
-                        seams::Vertex { pos: cam.to_screen(canvas, at).into(), uv: v.uv.into(), at, share: v.color.a() as f32 / 255.0, under: *u }
+                        seams::Vertex { pos: cam.to_screen(canvas, at).into(), uv: v.uv.into(), at, share: map::seep_cover(v.color.a() as f32 / 255.0), under: *u }
                     }));
                     idx.extend(piece.idx.iter().map(|&i| i + base_v));
                     continue;

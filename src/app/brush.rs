@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Пол новой комнаты в палитре карты `map`: под ним рисунка нет, и ложиться «в швы» ему не во что.
+pub(super) fn plain_floor(map: &mut Map, material: usize) -> usize {
+    map.material_with_seep(material, map::Seep::Off).unwrap_or(material)
+}
+
 impl App {
     /// Кисти «Клетки» и «Овал»: прямоугольник клеток или овал в нём.
     pub fn paint(&mut self, a: (i32, i32), b: (i32, i32)) {
@@ -66,7 +71,8 @@ impl App {
         }
         let (layer, material) = match self.tool {
             Tool::Erase => (Layer::Floor, None),
-            Tool::Dungeon => (Layer::Rooms, Some(self.room_material())),
+            // Пол комнаты — в палитре той карты, на которой рисуется.
+            Tool::Dungeon => (Layer::Rooms, Some(plain_floor(&mut probe, self.material))),
             _ => (Layer::Floor, Some(self.material)),
         };
         let changed = if self.brush.shape == Tip::Oval {
@@ -95,11 +101,6 @@ impl App {
         };
         self.checkpoint();
         self.map.materials[self.material].seep = seep;
-    }
-
-    /// Пол новой комнаты: под ним рисунка нет, и ложиться «в швы» ему не во что.
-    fn room_material(&mut self) -> usize {
-        self.map.material_with_seep(self.material, map::Seep::Off).unwrap_or(self.material)
     }
 
     /// Класть выбранный пол сперва в швы нижнего (или наоборот) либо обычным краем. Уже
@@ -136,7 +137,8 @@ impl App {
         if self.tool == Tool::Shade {
             brush.hardness = 1.0 - self.shade_soft;
         }
-        if self.seeping() {
+        // И кладёт такой слой, и стирает его один ползунок.
+        if self.tool == Tool::Floor && self.map.seeps(self.material) {
             brush.flow = self.seep_flow;
         }
         let mut weights = mask::dab(self.map.rooms.w, self.map.rooms.h, &brush, w, self.dabs);
@@ -185,7 +187,7 @@ impl App {
             Tool::Floor if self.brush_erase => self.map.fade_material(self.material, &weights),
             Tool::Dungeon if self.brush_erase => self.map.erase_rooms(&weights),
             Tool::Dungeon => {
-                let m = self.room_material();
+                let m = plain_floor(&mut self.map, self.material);
                 self.map.paint(Layer::Rooms, m, &weights);
             }
             _ if self.seeping() => self.map.paint_seeping(self.material, &weights),

@@ -2979,6 +2979,10 @@ pub fn has_room(p: &Plan, size: [u32; 2]) -> Result<(), String> {
 /// `palette` — свои ассеты из библиотеки; в деле только когда план просит
 /// `assets: library`, иначе всё встроенное.
 pub fn build(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result<Report, String> {
+    build_marked(m, p, material, palette).map(|r| r.0)
+}
+
+fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result<(Report, wear::Marks), String> {
     p.validate([m.width, m.height])?;
     if let Some(size) = p.size
         && size != [m.width, m.height]
@@ -2996,6 +3000,7 @@ pub fn build(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result
         }
     }
     let mut rng = Rng::new(&format!("{}/{:?}", p.seed, p.kind));
+    let mut marks = wear::Marks::default();
     clear(m);
     let count = match p.kind {
         // Связи между комнатами задал план — комнаты ставятся под них; иначе подземелье
@@ -3010,12 +3015,12 @@ pub fn build(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Result
         Kind::Church => church::church(m, p, &mut rng, &mut warnings),
         Kind::Walls => walls::town_wall(m, p, &mut rng, &mut warnings),
         Kind::Jarl => jarl::jarl(m, p, &mut rng, &mut warnings),
-        Kind::Ruins => ruins::ruins(m, p, &mut warnings),
+        Kind::Ruins => ruins::ruins(m, p, &mut marks, &mut warnings),
     };
     wall_up_secrets(m);
-    wear::wear(m, p);
+    wear::wear(m, p, &marks);
     mood(m, p);
-    Ok(Report { count, warnings })
+    Ok((Report { count, warnings }, marks))
 }
 
 /// Тайный ход прячет стена, а у подземелья её в устье коридора нет: комнаты и коридоры —
@@ -3334,6 +3339,96 @@ mod tests {
         assert!(washed * 2 >= all, "подмытые стены есть только на {washed} из {all}");
     }
 
+    /// Руины и из камней: ими из библиотеки выложена сама стена.
+    fn stone_library() -> Palette {
+        use crate::library::{Asset, Kind as K};
+        let a = |path: &str, kind: K| Asset::new(format!("pack:fa.dungeondraft_pack|textures/x/{path}"), &format!("FA/{path}"), kind);
+        let assets = vec![
+            a("Rubble/Rubble_Brick_Stone_A1_1x1.webp", K::Object),
+            a("Rubble/Rubble_Brick_Stone_A2_1x1.webp", K::Object),
+            a("Rubble/Rubble_Stone_A3_1x1.webp", K::Object),
+            a("Walls/Wall_Stone_Blocks_A.webp", K::Wall),
+        ];
+        Palette::from_library(&assets, Box::new(|k| Some(if k.contains("Brick") { [76, 128] } else { [48, 48] })))
+    }
+
+    #[test]
+    fn relief_leaves_doors_and_things_level() {
+        use crate::plan::{DungeonKind, RuinKind, RuinPlace};
+        const FT: f32 = 0.2;
+        let (mut hung, mut ruins, mut relief) = ([0; 2], [0; 2], 0);
+        let check = |m: &Map, marks: &wear::Marks, what: &str| {
+            let Some(d) = &m.dents else { return 0 };
+            let at = |p: [f32; 2]| d.lift_at(p).abs();
+            // Трава, щебень и куст на склоне — обычное дело, но над подкопом они не висят.
+            let loose = |q: &map::Prop| q.ground || map::name_traits(&q.asset).bush;
+            for q in m.props.iter().filter(|q| loose(q)) {
+                assert!(d.lift_at(q.pos) >= -crate::dents::FOOTING, "{what}: «{}» висит над ямой у {:?}", q.asset, q.pos);
+            }
+            for q in m.props.iter().filter(|q| !q.is_canopy() && !loose(q) && !q.with_walls()) {
+                let most = q.corners().iter().map(|c| at([0, 1].map(|k| q.pos[k] + (c[k] - q.pos[k]) * 0.7))).fold(at(q.pos), f32::max);
+                assert!(most <= 0.7 * FT, "{what}: «{}» у {:?} перекошен на {:.1} фута", q.asset, q.pos, most / FT);
+            }
+            for q in &m.portals {
+                let most = [0.0, 0.5, 1.0].map(|t| at([0, 1].map(|k| q.a[k] + (q.b[k] - q.a[k]) * t))).into_iter().fold(0.0, f32::max);
+                assert!(most <= 0.4 * FT, "{what}: {:?} у {:?} на {:.1} фута", q.kind, q.a, most / FT);
+            }
+            for g in &marks.gaps {
+                assert!(at(g.0) <= 0.4 * FT, "{what}: проём у {:?} на {:.1} фута", g.0, at(g.0) / FT);
+            }
+            for q in &m.platforms {
+                let (lo, hi) = q.bounds();
+                let steps = |k: usize| (0..((hi[k] - lo[k]) * 4.0) as usize).map(move |i| lo[k] + (i as f32 + 0.5) / 4.0);
+                let spots = steps(1).flat_map(|y| steps(0).map(move |x| [x, y])).filter(|p| crate::platform::contains(&q.points, *p));
+                assert!(spots.into_iter().all(|p| at(p) <= 0.05 * FT), "{what}: яма под помостом у {:?}", q.points[0]);
+            }
+            for r in m.paths.iter().filter(|r| crate::dents::kind(&m.materials[r.material]).is_none()) {
+                let c = r.curve().into_iter().find(|c| at(*c) > 0.4 * FT);
+                assert!(c.is_none(), "{what}: рельеф на ручье у {c:?}");
+            }
+            // Колеи — только на дорогах, а не на языках снега и песка.
+            if let Some(roads) = &marks.roads {
+                let lines: Vec<_> = roads.iter().map(|&k| (m.paths[k].curve(), m.paths[k].width)).collect();
+                d.worn.for_each_nonzero(|i, j, _| {
+                    let p = [i as f32 + 0.5, j as f32 + 0.5].map(|v| v / crate::dents::PER as f32);
+                    assert!(lines.iter().any(|(l, w)| l.windows(2).any(|s| map::segment_distance(p, s[0], s[1]) < *w)), "{what}: колея вне дороги у {p:?}");
+                });
+            }
+            let walls: Vec<_> = m.walls_by_dents(&m.room_edges()).into_iter().map(|w| w.0).collect();
+            d.undermined(walls).len()
+        };
+        for kind in Kind::ALL {
+            for (seed, mood) in [("а", Mood::default()), ("б", Mood::Abandoned)] {
+                let size = [44, 34];
+                let mut plan = Plan::random(&opt(kind, seed), size);
+                plan.mood = mood;
+                if kind == Kind::Ruins {
+                    for (n, own) in [false, true].into_iter().enumerate() {
+                        for (place, form) in RuinPlace::ALL.into_iter().flat_map(|p| RuinKind::ALL.into_iter().map(move |k| (p, k))) {
+                            (plan.options.ruin_place, plan.options.ruin) = (place, form);
+                            plan.assets = if own { Assets::Library } else { Assets::Builtin };
+                            let mut m = Map::new(44, 34);
+                            let marks = build_marked(&mut m, &plan, 0, if own { stone_library() } else { Palette::builtin() }).unwrap().1;
+                            assert!(!own || m.props.iter().any(|q| q.with_walls()), "стена не из камней");
+                            hung[n] += (check(&m, &marks, &format!("{place:?} {form:?} «{seed}»")) > 0) as usize;
+                            ruins[n] += 1;
+                        }
+                    }
+                    continue;
+                }
+                for dungeon in DungeonKind::ALL.into_iter().take(if kind == Kind::Dungeon { 9 } else { 1 }).filter(|k| *k != DungeonKind::Cyber) {
+                    plan.options.dungeon = dungeon;
+                    let mut m = Map::new(44, 34);
+                    let marks = build_marked(&mut m, &plan, 0, Palette::builtin()).unwrap().1;
+                    assert_eq!(check(&m, &marks, &format!("{kind:?} {dungeon:?} «{seed}»")), 0);
+                    relief += m.dents.is_some() as usize;
+                }
+            }
+        }
+        assert!(hung[0] * 2 > ruins[0] && hung[1] * 3 > ruins[1], "подмытых стен мало: {hung:?} из {ruins:?}");
+        assert!(relief >= 14, "рельеф только у {relief}");
+    }
+
     #[test]
     fn wear_touches_only_the_ground() {
         let mut touched = 0;
@@ -3342,7 +3437,7 @@ mod tests {
                 let mut m = Map::new(40, 30);
                 let mut plan = Plan::random(&opt(kind, seed), [40, 30]);
                 plan.mood = mood;
-                build(&mut m, &plan, 0, Palette::builtin()).unwrap();
+                let marks = build_marked(&mut m, &plan, 0, Palette::builtin()).unwrap().1;
                 touched += (m.dents.is_some() || m.terrain.iter().chain(&m.room_floor).any(|c| m.seeps(c.material as usize))) as usize;
                 // Снова состарить уже чистую: ни одна вещь, стена, дверь и дорога не шелохнулись.
                 let seeps: Vec<bool> = (0..m.materials.len()).map(|k| m.seeps(k)).collect();
@@ -3350,7 +3445,7 @@ mod tests {
                 m.terrain.retain(|c| !seeps[c.material as usize]);
                 m.room_floor.retain(|c| !seeps[c.material as usize]);
                 let clean = m.clone();
-                wear::wear(&mut m, &plan);
+                wear::wear(&mut m, &plan, &marks);
                 let what = format!("{kind:?} «{seed}»");
                 assert!(m.rooms == clean.rooms, "{what}: комнаты");
                 let bare = |x: &Map| {

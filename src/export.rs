@@ -330,25 +330,12 @@ fn scene_flags(map: &Map) -> Value {
 /// пола комнаты, пол комнаты поверх местности.
 pub fn surfaces(map: &Map) -> Option<Value> {
     let (w, h) = (map.width as usize, map.height as usize);
-    let res = mask::RES as isize;
     let mut cells = vec!['.'; w * h];
     let mut known = false;
-    let at = |m: &mask::Mask, x: usize, y: usize| m.get(x as isize * res + res / 2, y as isize * res + res / 2);
     for y in 0..h {
         for x in 0..w {
-            let mut top: Option<usize> = None;
-            for c in &map.terrain {
-                if at(&c.mask, x, y) > 127 {
-                    top = Some(c.material as usize);
-                }
-            }
-            if at(&map.rooms, x, y) > 127 {
-                for c in &map.room_floor {
-                    if at(&c.mask, x, y) > 127 {
-                        top = Some(c.material as usize);
-                    }
-                }
-            }
+            let (cx, cy) = (x as i32, y as i32);
+            let top = [map.room_at(cx, cy), map.floor_at(cx, cy)].into_iter().find(|&m| m > 0).map(|m| m as usize - 1);
             if let Some(s) = top.and_then(|m| map.materials.get(m)).and_then(|m| m.surface()) {
                 cells[y * w + x] = s;
                 known = true;

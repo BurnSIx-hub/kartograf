@@ -126,7 +126,8 @@ void main() {
     float wide = smoothstep(h - SOFT - 0.1, h + SOFT - 0.1, e);
     float near = smoothstep(u_scale.y, u_scale.z, u_scale.x) * drawn;
     k = mix(t, k, near);
-    float shade = max(wide - k, 0.0) * 0.5 * near;
+    // Нет слоя — нет и тени от него.
+    float shade = max(wide - k, 0.0) * 0.5 * near * smoothstep(0.0, 0.05, a);
     // Просвечивающая плитка (у FA прозрачность — высота) в швах — как на тёмной земле, а не
     // стеклом; к сплошному слою сходит к обычному виду.
     float cover = mix(1.0, c.a, smoothstep(0.6, 1.0, a));

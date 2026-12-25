@@ -32,6 +32,12 @@ fn seen(m: &Material) -> Seen {
     }
 }
 
+/// Вода, лава и лёд: ни ям, ни кочек на них нет.
+fn level(m: &Material) -> bool {
+    let ice = |k: &str| k.to_lowercase().rsplit(['/', ':']).next().unwrap_or("").split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "ice" | "лёд" | "лед"));
+    dents::kind(m).is_none() || matches!(&m.paint, Paint::Texture(k) if ice(k))
+}
+
 /// Гладкий случай по месту, 0–1, около 0,5: два слоя узлов через `size` клеток.
 struct Noise(u32);
 
@@ -73,6 +79,8 @@ struct Land {
     h: usize,
     seen: Vec<Seen>,
     inside: Vec<bool>,
+    /// Вода, лава, лёд: земля под ними ровная.
+    wet: Vec<bool>,
     /// До края своего куска кладки, клетки: у стены комнаты, у кромки мостовой — 0.
     edge: Vec<f32>,
 }
@@ -85,12 +93,9 @@ impl Land {
         // Грязь в швах мостовую не прерывает: смотрим на пол под ней.
         let plain = |coats: &[map::Coat]| -> Vec<map::Coat> { coats.iter().filter(|c| !m.seeps(c.material as usize)).cloned().collect() };
         let (rooms, terrain) = (plain(&m.room_floor), plain(&m.terrain));
-        let seen: Vec<Seen> = (0..w * h)
-            .map(|k| {
-                let coats = if inside[k] { &rooms } else { &terrain };
-                map::visible_coat(coats, (k % w) as isize, (k / w) as isize).and_then(|c| kinds.get(c).copied()).unwrap_or(Seen::None)
-            })
-            .collect();
+        let top: Vec<Option<usize>> = (0..w * h).map(|k| map::visible_coat(if inside[k] { &rooms } else { &terrain }, (k % w) as isize, (k / w) as isize)).collect();
+        let seen: Vec<Seen> = top.iter().map(|c| c.and_then(|c| kinds.get(c).copied()).unwrap_or(Seen::None)).collect();
+        let wet = top.iter().map(|c| c.and_then(|c| m.materials.get(c)).is_some_and(level)).collect();
         // Расстояние двумя проходами: шаг прямо — 1, наискось — 1,4. Край карты — не край кладки.
         let solid = |k: usize| inside[k] || seen[k] == Seen::Masonry;
         let mut edge: Vec<f32> = (0..w * h).map(|k| if solid(k) { f32::MAX } else { 0.0 }).collect();
@@ -114,7 +119,7 @@ impl Land {
         pass(&mut (0..w * h), false);
         pass(&mut (0..w * h).rev(), true);
         edge.iter_mut().for_each(|e| *e /= mask::RES as f32);
-        Self { w, h, seen, inside, edge }
+        Self { w, h, seen, inside, wet, edge }
     }
 
     fn at(&self, p: [f32; 2]) -> Option<usize> {
@@ -158,12 +163,20 @@ pub(super) fn mat_below(m: &mut Map, slot: &str) -> usize {
 fn seep(m: &mut Map, slot: &str, below: bool) -> Option<usize> {
     // На мостовую вокруг арены песок выносят с её же поля.
     let field = map::visible_coat(&m.terrain, m.rooms.w as isize / 2, m.rooms.h as isize / 2).filter(|_| slot == "arena_sand");
+    let known = m.materials.len();
     let plain = match field {
         Some(t) => t,
         None if below => mat_below(m, slot),
         None => mat(m, slot),
     };
-    m.material_with_seep(plain, map::Seep::Low)
+    let t = m.material_with_seep(plain, map::Seep::Low)?;
+    // Обычный пол заводился ради образца: на карте его нет, и в палитре он ни к чему.
+    if t < known {
+        m.materials.truncate(known);
+        return Some(t);
+    }
+    m.materials.drain(known..t);
+    Some(known)
 }
 
 /// Разложить слой по кладке: внутри комнат или под открытым небом.
@@ -217,6 +230,85 @@ fn doorsteps(m: &mut Map, land: &Land, slot: &str, share: f32) {
     }
 }
 
+/// Что про карту знает только её генератор: по готовой этого не разобрать.
+#[derive(Default)]
+pub(super) struct Marks {
+    /// Проёмы в стенах руин, середина и ширина: дверей там нет, стена просто прервана.
+    pub gaps: Vec<([f32; 2], f32)>,
+    /// Какие из `Map::paths` — дороги и тропы: прочие полосы — наносы и берега. `None` — все.
+    pub roads: Option<Vec<usize>>,
+}
+
+/// Где земля остаётся ровной — под вещами, в дверях, у стен, на дорогах и помостах: насколько, в
+/// клетках, ей там можно подняться или просесть. По точкам маски.
+#[derive(Clone)]
+struct Even {
+    w: usize,
+    h: usize,
+    most: Vec<f32>,
+}
+
+/// До полуфута вещь стоит как стояла; дверь, стена и дорога требуют ровнее.
+const UNDER_THING: f32 = 0.09;
+const UNDER_WALL: f32 = 0.05;
+
+impl Even {
+    /// Точки в охвате `corners`, про которые `inside` скажет «да».
+    fn hold(&mut self, corners: &[[f32; 2]], most: f32, inside: impl Fn([f32; 2]) -> bool) {
+        for (i, j) in self.span(corners, 0.0) {
+            let at = j * self.w + i;
+            if most < self.most[at] && inside(mask::sample_pos(i as isize, j as isize)) {
+                self.most[at] = most;
+            }
+        }
+    }
+
+    fn disc(&mut self, c: [f32; 2], r: f32, most: f32) {
+        self.line(c, c, r, most);
+    }
+
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], r: f32, most: f32) {
+        let ends = [[a[0].min(b[0]) - r, a[1].min(b[1]) - r], [a[0].max(b[0]) + r, a[1].max(b[1]) + r]];
+        self.hold(&ends, most, |p| map::segment_distance(p, a, b) <= r);
+    }
+
+    fn poly(&mut self, points: &[[f32; 2]], most: f32) {
+        self.hold(points, most, |p| crate::platform::contains(points, p));
+    }
+
+    /// Точки маски в охвате `points` с запасом `more`.
+    fn span(&self, points: &[[f32; 2]], more: f32) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let side = |k: usize, n: usize| {
+            let (lo, hi) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+            let at = |v: f32| ((v * mask::RES as f32).max(0.0) as usize).min(n);
+            at(lo - more)..(at(hi + more) + 1).min(n)
+        };
+        let (xs, ys) = (side(0, self.w), side(1, self.h));
+        ys.flat_map(move |j| xs.clone().map(move |i| (i, j)))
+    }
+
+    /// На помосте рельефа нет вовсе: он выше земли.
+    fn bare(&self, p: [f32; 2]) -> bool {
+        let [i, j] = p.map(|v| (v * mask::RES as f32).max(0.0) as usize);
+        i >= self.w || j >= self.h || self.most[j * self.w + i] > 0.0
+    }
+
+    /// Мазок, если всё ровное после него ровным и осталось: край у ямы свой, рваный, и заранее
+    /// его не угадать.
+    fn draw(&self, d: &mut Dents, spade: Spade, own: Option<&Style>, line: &[[f32; 2]]) -> bool {
+        let mut next = d.clone();
+        next.draw(spade, own, line);
+        let fine = self.span(line, spade.size * 1.4).all(|(i, j)| {
+            let most = self.most[j * self.w + i];
+            most == f32::MAX || next.lift_at(mask::sample_pos(i as isize, j as isize)).abs() <= most
+        });
+        if fine {
+            *d = next;
+        }
+        fine
+    }
+}
+
 /// Мелкий рельеф вида: сколько его и какой.
 struct Bumps {
     look: Look,
@@ -258,7 +350,7 @@ fn bumps(p: &Plan) -> Option<Bumps> {
 /// Не больше стольких мазков каждого вида: на огромной карте мелочь не видна, а время уходит.
 const STROKES: usize = 260;
 
-fn relief(m: &mut Map, p: &Plan, land: &Land) {
+fn relief(m: &mut Map, p: &Plan, land: &Land, marks: &Marks) {
     let Some(b) = bumps(p) else { return };
     let mut rng = Rng::new(&format!("{}/рельеф", p.seed));
     let mut d = Dents::for_cells(m.width, m.height, b.look, String::new());
@@ -266,18 +358,58 @@ fn relief(m: &mut Map, p: &Plan, land: &Land) {
     let roads: Vec<(Vec<[f32; 2]>, f32, bool)> = m
         .paths
         .iter()
-        .map(|r| {
+        .enumerate()
+        .filter(|(k, _)| marks.roads.as_ref().is_none_or(|r| r.contains(k)))
+        .map(|(_, r)| {
             let soil = m.materials.get(r.material).is_some_and(|x| seen(x) == Seen::Soil && dents::kind(x).is_some_and(|k| k.0 != dents::Kind::Stone));
             (r.curve(), r.width, soil && !r.along && r.width >= 1.4)
         })
         .collect();
     let walls: Vec<([f32; 2], [f32; 2])> = m.walls.iter().filter(|w| !w.is_decor()).flat_map(|w| w.segments()).collect();
-    // Вещь стоит ровно: ямы и кочки её обходят. Дерево на кочке — обычное дело.
-    let things: Vec<([f32; 2], f32)> = m.props.iter().filter(|q| !q.is_canopy() && !q.ground).map(|q| (q.pos, q.size[0].max(q.size[1]) * q.scale / 2.0)).collect();
+    // Вещь стоит ровно: ямы и кочки её обходят. Дерево на кочке — обычное дело. Камни, которыми
+    // выложена сама стена, — не вещи.
+    let bush = |q: &map::Prop| map::name_traits(&q.asset).bush;
+    let things: Vec<&map::Prop> = m.props.iter().filter(|q| !q.is_canopy() && !q.ground && !q.with_walls()).collect();
+    let (w, h) = (land.w, land.h);
+    let mut even = Even { w, h, most: vec![f32::MAX; w * h] };
+    // С запасом в полшага маски, а камешек бывает и мельче неё.
+    let lying = |even: &mut Even, q: &map::Prop| {
+        let half = (q.size[0].hypot(q.size[1]) * q.scale / 2.0).max(0.01);
+        even.poly(&q.corners().map(|c| [0, 1].map(|k| q.pos[k] + (c[k] - q.pos[k]) * (1.0 + 0.17 / half))), UNDER_THING);
+        even.disc(q.pos, 0.3, UNDER_THING);
+    };
+    things.iter().filter(|q| !bush(q)).for_each(|q| lying(&mut even, q));
+    m.portals.iter().for_each(|q| even.line(q.a, q.b, 0.5, UNDER_WALL));
+    marks.gaps.iter().for_each(|g| even.disc(g.0, g.1 / 2.0 + 0.3, UNDER_WALL));
+    roads.iter().for_each(|(line, w, _)| line.windows(2).for_each(|s| even.line(s[0], s[1], w * 0.4, UNDER_WALL)));
+    // Берег ручья и пруда яма не рвёт: на воде её не видно, и край вышел бы обрубленным.
+    let shore = 0.4;
+    for r in m.paths.iter().filter(|r| m.materials.get(r.material).is_some_and(level)) {
+        r.curve().windows(2).for_each(|s| even.line(s[0], s[1], r.width / 2.0 + shore, UNDER_WALL));
+    }
+    for k in (0..w * h).filter(|&k| land.wet[k]) {
+        even.disc(mask::sample_pos((k % w) as isize, (k / w) as isize), shore, UNDER_WALL);
+    }
+    for q in &m.platforms {
+        even.poly(&q.points, 0.0);
+        q.stairs.iter().filter_map(|s| crate::platform::stair_geo(&q.points, s)).for_each(|g| even.poly(&g.outline(), 0.0));
+    }
+    // Подкоп идёт под стену, прочий рельеф — нет. Куст ему не помеха: уйдёт вместе с землёй. Дерево
+    // не уйдёт: яма слишком глубока, чтобы ему над ней стоять.
+    let mut under = even.clone();
+    m.props.iter().filter(|q| q.is_canopy()).for_each(|q| under.disc(q.pos, 0.6, UNDER_THING));
+    things.iter().filter(|q| bush(q)).for_each(|q| lying(&mut even, q));
+    // Скале ровная земля не нужна: лишь бы ямы под ней не стали подкопом.
+    let foot = if p.kind == Kind::Cave { 0.3 } else { UNDER_WALL };
+    m.room_edges().iter().for_each(|s| even.line(s.0, s.1, 0.3, foot));
+    walls.iter().for_each(|s| even.line(s.0, s.1, 0.3, UNDER_WALL));
+    let round = |q: &&map::Prop| (q.pos, q.size[0].max(q.size[1]) * q.scale / 2.0);
+    let solid: Vec<([f32; 2], f32)> = things.iter().filter(|q| !bush(q)).map(round).collect();
+    let things: Vec<([f32; 2], f32)> = things.iter().map(round).collect();
     let ground = |s: Seen| s == Seen::Soil || (s == Seen::Masonry && matches!(p.kind, Kind::Town | Kind::Dungeon | Kind::Walls));
     let fits = |c: [f32; 2], r: f32, whole: bool| {
         let round = [[0.0, 0.0], [r, 0.0], [-r, 0.0], [0.0, r], [0.0, -r]];
-        round.iter().all(|o| land.open([c[0] + o[0], c[1] + o[1]], ground, b.inside))
+        round.iter().map(|o| [c[0] + o[0], c[1] + o[1]]).all(|q| land.open(q, ground, b.inside) && even.bare(q))
             && (!whole || things.iter().all(|(q, s)| (q[0] - c[0]).hypot(q[1] - c[1]) > r * 0.8 + s * 0.8))
             && walls.iter().all(|s| map::segment_distance(c, s.0, s.1) > r)
             && roads.iter().all(|(line, w, _)| line.windows(2).all(|s| map::segment_distance(c, s[0], s[1]) > r * 0.7 + w / 2.0))
@@ -302,19 +434,23 @@ fn relief(m: &mut Map, p: &Plan, land: &Land) {
                 let l = size * (0.2 + 0.5 * rng.random() as f32);
                 let line = [c, [c[0] + a.cos() * l, c[1] + a.sin() * l], [c[0] + (a + 0.7).cos() * l * 1.6, c[1] + (a + 0.7).sin() * l * 1.6]];
                 let n = line.iter().take_while(|q| fits(**q, size * 0.4, dig != Dig::Rough)).count();
-                d.draw(Spade { dig, size, depth, add: false }, None, &line[..n.max(1)]);
-                break;
+                if even.draw(&mut d, Spade { dig, size, depth, add: false }, None, &line[..n.max(1)]) {
+                    break;
+                }
             }
         }
     }
     if p.kind == Kind::Ruins {
         let clear = |c: [f32; 2], r: f32| {
-            things.iter().all(|(q, s)| (q[0] - c[0]).hypot(q[1] - c[1]) > r + s + 0.35)
-                && m.portals.iter().all(|q| map::segment_distance(c, q.a, q.b) > r + 0.5)
+            solid.iter().all(|(q, s)| (q[0] - c[0]).hypot(q[1] - c[1]) > r + s + 0.35)
+                && marks.gaps.iter().all(|g| (g.0[0] - c[0]).hypot(g.0[1] - c[1]) > r + g.1 / 2.0)
                 && roads.iter().all(|(line, w, _)| line.windows(2).all(|s| map::segment_distance(c, s[0], s[1]) > r + w / 2.0))
         };
-        undermine(&mut d, &p.seed, &walls, &|c, r| land.at(c).is_some_and(|k| matches!(land.seen[k], Seen::Soil | Seen::Masonry)) && clear(c, r));
+        undermine(&mut d, &p.seed, &walls, &under, &|c, r| land.at(c).is_some_and(|k| matches!(land.seen[k], Seen::Soil | Seen::Masonry)) && clear(c, r));
     }
+    // Что росло и лежало на земле — трава, куст, намёт, щебень, — ушло вместе с ней.
+    let washed = |q: &map::Prop| q.corners().iter().map(|c| [0, 1].map(|k| q.pos[k] + (c[k] - q.pos[k]) * 0.6)).chain([q.pos]).any(|c| d.lift_at(c) < -dents::FOOTING);
+    m.props.retain(|q| !(q.ground || bush(q)) || !washed(q));
     for (line, w, _) in roads.iter().filter(|r| r.2) {
         // Колея рвётся там, где дорога уходит с земли: на мосту, в воде, в доме.
         let on = |c: [f32; 2]| land.at(c).is_some_and(|k| !land.inside[k] && land.seen[k] != Seen::None);
@@ -342,7 +478,7 @@ const WASHED: f32 = 45.0;
 /// Подмытые стены руин: изредка яма уходит под кладку, и та висит над пустотой. `clear(точка,
 /// радиус)` — там земля или плиты, а вещи, проёмы и дороги в стороне. Случай свой: прочий рельеф
 /// остаётся прежним. И вид свой: под снегом и песком на дне — голая земля и камни, а не ровная тень.
-fn undermine(d: &mut Dents, seed: &str, walls: &[([f32; 2], [f32; 2])], clear: &dyn Fn([f32; 2], f32) -> bool) {
+fn undermine(d: &mut Dents, seed: &str, walls: &[([f32; 2], [f32; 2])], even: &Even, clear: &dyn Fn([f32; 2], f32) -> bool) {
     let mut rng = Rng::new(&format!("{seed}/подкоп"));
     let long: Vec<_> = walls.iter().map(|&(a, b)| (a, b, (b[0] - a[0]).hypot(b[1] - a[1]))).filter(|w| w.2 >= 3.0).collect();
     let all: f32 = long.iter().map(|w| w.2).sum();
@@ -352,7 +488,7 @@ fn undermine(d: &mut Dents, seed: &str, walls: &[([f32; 2], [f32; 2])], clear: &
     let own = Style::new(look(0.82, 0.55, 0.32, 0.28, 0.0, 0.5), String::new());
     let mut done: Vec<[f32; 2]> = Vec::new();
     let want = (all / WASHED).round().clamp(1.0, 5.0) as usize;
-    for _ in 0..200 * want {
+    for _ in 0..300 * want {
         if done.len() == want {
             break;
         }
@@ -368,10 +504,17 @@ fn undermine(d: &mut Dents, seed: &str, walls: &[([f32; 2], [f32; 2])], clear: &
         // Не у самого конца стены: там не видно, что она висит.
         let t = (len + along).clamp(1.2, len - 1.2) / len;
         let (u, c) = ([(b[0] - a[0]) / len, (b[1] - a[1]) / len], [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        if done.iter().any(|q| (q[0] - c[0]).hypot(q[1] - c[1]) <= 6.0) {
+            continue;
+        }
         let at = |s: f32| [c[0] - u[1] * s * side + u[0] * s * slant, c[1] + u[0] * s * side + u[1] * s * slant];
-        let line = [at(-0.5), at(0.1), at(size * 0.45)];
-        if line.iter().all(|&q| clear(q, size * 0.5)) && done.iter().all(|q| (q[0] - c[0]).hypot(q[1] - c[1]) > 6.0) {
-            d.draw(Spade { dig: Dig::Pit, size, depth, add: false }, Some(&own), &line);
+        // Не вошла яма — войдёт поменьше.
+        let dug = [1.0, 0.85, 0.7].into_iter().any(|k| {
+            let size = size * k;
+            let line = [at(-0.5 * k), at(0.1), at(size * 0.45)];
+            line.iter().all(|&q| clear(q, size * 0.5)) && even.draw(d, Spade { dig: Dig::Pit, size, depth: depth * k, add: false }, Some(&own), &line)
+        });
+        if dug {
             done.push(c);
         }
     }
@@ -384,7 +527,7 @@ fn rut(d: &mut Dents, line: &[[f32; 2]], width: f32) {
 }
 
 /// Состарить готовую карту.
-pub(super) fn wear(m: &mut Map, p: &Plan) {
+pub(super) fn wear(m: &mut Map, p: &Plan, marks: &Marks) {
     let o = &p.options;
     let winter = o.season == Season::Winter;
     let abandoned = p.mood == Mood::Abandoned;
@@ -427,5 +570,5 @@ pub(super) fn wear(m: &mut Map, p: &Plan) {
     for f in outside {
         spread(m, &land, seed, &aged(f), false, 0.4, false);
     }
-    relief(m, p, &land);
+    relief(m, p, &land, marks);
 }

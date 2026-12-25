@@ -279,15 +279,17 @@ impl App {
     }
 
     /// Стены над глубокими ямами (под ними пусто) и отпечаток того, из чего они собраны: раз на
-    /// правку стен или рельефа.
+    /// правку стен или рельефа. Рвут их только проёмы и выходы с лестниц: у двери есть порог, у
+    /// окна — подоконник.
     pub(super) fn hung_walls(&mut self) -> (u64, std::rc::Rc<Vec<(Segment, f32)>>) {
         use std::hash::{Hash, Hasher};
-        let rooms = self.full_wall_lines();
+        // В её отпечатке — комнаты, проёмы, выходы и толщины.
+        self.full_wall_lines();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.wall_lines.as_ref().map(|w| w.0).hash(&mut h);
         let style = self.map.wall_style.width;
         for w in &self.map.walls {
-            (w.points.len(), w.closed, w.style.as_ref().map_or(style, |s| s.width).to_bits()).hash(&mut h);
+            (w.points.len(), w.closed, w.low, w.is_decor(), w.style.as_ref().map_or(style, |s| s.width).to_bits()).hash(&mut h);
             w.points.iter().for_each(|p| p.map(f32::to_bits).hash(&mut h));
             w.bends.iter().for_each(|b| b.to_bits().hash(&mut h));
         }
@@ -300,12 +302,22 @@ impl App {
         {
             return (key, walls.clone());
         }
-        let mut walls: Vec<(Segment, f32)> = rooms.iter().flat_map(|(st, lines)| lines.iter().flat_map(|(_, l)| l.windows(2).map(|p| ((p[0], p[1]), st.width / 2.0)))).collect();
-        for w in &self.map.walls {
-            let width = w.style.as_ref().map_or(style, |s| s.width);
-            walls.extend(self.cut_drawn(&w.segments().collect::<Vec<_>>(), &[], width).into_iter().map(|s| (s, width / 2.0)));
-        }
-        let walls = std::rc::Rc::new(self.map.dents.as_ref().map_or_else(Vec::new, |d| d.undermined(walls)));
+        self.room_edges();
+        let exits = self.flight_exits();
+        let walls = self.map.walls_by_dents(&self.edges);
+        let walls = std::rc::Rc::new(self.map.dents.as_ref().map_or_else(Vec::new, |d| {
+            let sunk = d.sunken(&walls.iter().map(|w| w.0).collect::<Vec<_>>());
+            let openings: Vec<map::Portal> = self.map.portals.iter().filter(|p| p.kind == PortalKind::Opening).cloned().collect();
+            let (openings, exits) = (&openings, &exits);
+            let hung = |low: bool| {
+                let these = walls.iter().zip(&sunk).filter(move |(w, sunk)| w.1 == low && !**sunk).map(|(w, _)| w.0);
+                d.undermined(these).into_iter().flat_map(move |(s, half)| {
+                    let cut = map::cut_portals_wide(&[s], openings, half);
+                    (if low { cut } else { map::cut_portals_wide(&cut, exits, half) }).into_iter().map(move |s| (s, half)).collect::<Vec<_>>()
+                })
+            };
+            hung(false).chain(hung(true)).map(|(s, half)| (s, self.map.wall_face(s, half))).collect::<Vec<_>>()
+        }));
         self.hung = Some((key, walls.clone()));
         (key, walls)
     }

@@ -572,6 +572,27 @@ impl SelfTest {
                 self.check("спрей лёг травой с мягкими краями", soft, &format!("слоёв местности {}", app.map.terrain.len()));
                 self.check("мазок — одна правка: Ctrl+Z его снимет", { app.undo(); let gone = !app.map.terrain.iter().any(|c| c.material == 3); app.redo(); gone }, "отмена не сняла спрей");
                 // Ластик кругом поперёк капсулы.
+                // «Сперва в швы» и «Разнообразие» вместе: обычного такого пола в палитре нет.
+                let (map, chosen, steps) = (app.map.clone(), app.material, app.undo_len());
+                if let Some(k) = app.map.material_with_seep(chosen, crate::map::Seep::Low) {
+                    app.map.materials[k].vary = !app.map.materials[k].vary;
+                    app.material = k;
+                    app.set_tool(Tool::Dungeon);
+                    app.paint((1, 1), (3, 3));
+                    let known = app.map.room_floor.iter().all(|c| (c.material as usize) < app.map.materials.len());
+                    let back = crate::map::Map::from_json(&app.map.to_json());
+                    self.check("комната полом «в швы» — обычным полом, и карта открывается", known && app.map.room_at(2, 2) > 0 && back.is_ok(), &format!("материал в палитре: {known}, {:?}", back.err()));
+                    app.set_tool(Tool::Floor);
+                    app.material = k;
+                    let before = app.undo_len();
+                    app.use_floor_texture("builtin:marble_проба");
+                    let seeps = app.map.materials[app.material].seep == crate::map::Seep::Low;
+                    self.check("новый пол с полки ложится так же и одним шагом отмены", seeps && app.undo_len() == before + 1, &format!("в швы {seeps}, шагов {}", app.undo_len() - before));
+                }
+                while app.undo_len() > steps {
+                    app.undo();
+                }
+                (app.map, app.material) = (map, chosen);
                 app.set_tool(Tool::Erase);
                 app.brush = Brush { shape: Tip::Circle, radius: 0.75, hardness: 1.0, flow: 1.0 };
                 self.scale = app.map.rooms.area();

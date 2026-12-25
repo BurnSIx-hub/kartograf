@@ -423,6 +423,42 @@ impl Dents {
         self.lift(i, j)
     }
 
+    /// Могут ли в прямоугольнике карты быть ямы или кочки: по кускам масок, с запасом.
+    pub fn touched(&self, r: crate::grid::Rect) -> bool {
+        let (w, h) = (self.base.power.w, self.base.power.h);
+        let span = |lo: f32, hi: f32, n: usize| {
+            let at = |v: f32| ((v * PER as f32).max(0.0) as usize).min(n.saturating_sub(1)) / mask::CHUNK;
+            at(lo)..=at(hi)
+        };
+        span(r[1], r[3], h).any(|cy| span(r[0], r[2], w).any(|cx| self.layers().any(|l| l.power.uniform_at(cx * mask::CHUNK, cy * mask::CHUNK) != Some(0))))
+    }
+
+    /// Какие из стен (отрезок и половина толщины) стоят на дне. Стена висит над ямой, пока ей
+    /// есть на чём держаться: хоть одним концом, своим или соседней стены, она на земле. Дом,
+    /// что весь в широкой яме, держаться не на чем — он стоит в ней.
+    pub fn sunken(&self, walls: &[(Segment, f32)]) -> Vec<bool> {
+        let deep = |&((a, b), _): &(Segment, f32)| {
+            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 0.2).ceil().max(1.0) as usize;
+            (0..=n).map(|k| k as f32 / n as f32).all(|t| self.lift_at([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]) < -FOOTING)
+        };
+        let mut sunk: Vec<bool> = walls.iter().map(deep).collect();
+        if !sunk.contains(&true) {
+            return sunk;
+        }
+        let boxes: Vec<crate::grid::Rect> = walls.iter().map(|&((a, b), half)| crate::grid::grow(crate::grid::bounds(&[a, b]), half + 0.01)).collect();
+        let grid = crate::grid::Grid::new(&boxes, 4.0);
+        let mut held: Vec<usize> = (0..walls.len()).filter(|&i| !sunk[i]).collect();
+        while let Some(i) = held.pop() {
+            for j in grid.near(boxes[i]).into_iter().map(|j| j as usize) {
+                if sunk[j] && crate::map::walls_meet(walls[i], walls[j]) {
+                    sunk[j] = false;
+                    held.push(j);
+                }
+            }
+        }
+        sunk
+    }
+
     /// Куски стен над ямами глубже [`FOOTING`]: под ними пусто. Стена — отрезок и половина её
     /// толщины. Кусок берётся с запасом: у края пустота сходит на нет сама, по глубине.
     pub fn undermined(&self, walls: impl IntoIterator<Item = (Segment, f32)>) -> Vec<(Segment, f32)> {
@@ -1180,6 +1216,55 @@ mod tests {
         // Засыпали — стена снова на земле.
         d.draw(Brush { dig: Dig::Level, size: 5.0, depth: 1.0, add: false }, None, &[[8.0, 5.0], [12.0, 5.0]]);
         assert!(d.undermined([wall(0.0, 40.0)]).is_empty());
+    }
+
+    /// Замер: стены над ямами собираются на каждый кадр мазка — город домов рядом не тормозит.
+    #[test]
+    #[ignore]
+    fn hung_walls_of_a_town_cost() {
+        let mut m = Map::new(330, 330);
+        for k in 0..3000 {
+            let (x, y) = ((k % 55) as f32 * 6.0 + 1.0, (k / 55) as f32 * 6.0 + 1.0);
+            let points = vec![[x, y], [x + 4.0, y], [x + 4.0, y + 4.0], [x, y + 4.0]];
+            m.walls.push(crate::map::Wall { points, closed: true, bends: Vec::new(), low: false, style: None });
+        }
+        for whole in [false, true] {
+            let mut d = Dents::for_cells(330, 330, Look::default(), String::new());
+            let rows: Vec<[f32; 2]> = if whole { (0..66).flat_map(|k| [[2.0, 5.0 * k as f32], [328.0, 5.0 * k as f32]]).collect() } else { vec![[20.0, 21.0], [60.0, 21.0]] };
+            d.draw(Brush { depth: 5.0, ..pit(4.0) }, None, &rows);
+            m.dents = Some(d);
+            let t = std::time::Instant::now();
+            let walls = m.walls_by_dents(&[]);
+            let near = t.elapsed();
+            let d = m.dents.as_ref().unwrap();
+            let all: Vec<_> = walls.iter().map(|w| w.0).collect();
+            let sunk = d.sunken(&all);
+            let hung = d.undermined(all.iter().zip(&sunk).filter(|w| !w.1).map(|w| *w.0));
+            println!("ямы на весь город: {whole}: возле ям {} стен за {near:?}, висит кусков {}, всего {:?}", walls.len(), hung.len(), t.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_house_on_the_bottom_of_a_wide_pit_does_not_hang() {
+        let mut d = Dents::for_cells(40, 30, Look::default(), String::new());
+        // Котлован 16×16 змейкой самой широкой кисти.
+        let rows: Vec<[f32; 2]> = (0..7).flat_map(|k| [[6.0, 9.0 + 2.0 * k as f32], [18.0, 9.0 + 2.0 * k as f32]]).collect();
+        d.draw(Brush { depth: 6.0, ..pit(5.0) }, None, &rows);
+        let ring = |x: f32, y: f32, s: f32| {
+            let p = [[x, y], [x + s, y], [x + s, y + s], [x, y + s], [x, y]];
+            p.windows(2).map(|w| ((w[0], w[1]), 0.125)).collect::<Vec<(Segment, f32)>>()
+        };
+        let house = ring(10.0, 13.0, 4.0);
+        assert_eq!(d.sunken(&house), [true; 4]);
+        // Забор от его угла до берега: теперь всё держится.
+        let mut with = house.clone();
+        with.push((([14.1, 15.0], [30.0, 15.0]), 0.125));
+        assert_eq!(d.sunken(&with), [false; 5]);
+        // Дом на краю ямы держится той стеной, что на земле; дом в стороне ни при чём.
+        let mut edge = ring(16.0, 13.0, 8.0);
+        edge.extend(house);
+        assert_eq!(d.sunken(&edge), [false, false, false, false, true, true, true, true]);
+        assert!(d.touched([10.0, 10.0, 11.0, 11.0]) && !d.touched([33.0, 1.0, 39.0, 20.0]));
     }
 
     #[test]

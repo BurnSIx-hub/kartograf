@@ -181,10 +181,9 @@ impl App {
         let material = [0.3f32, -0.3]
             .iter()
             .map(|k| [mid[0] + dy / len * k, mid[1] - dx / len * k])
-            .map(|p| self.map.room_at(p[0].floor() as i32, p[1].floor() as i32))
-            .find(|&m| m > 0)
-            .map_or(self.material, |m| m as usize - 1);
+            .find_map(|p| self.map.plain_room_floor(p[0].floor() as i32, p[1].floor() as i32));
         self.checkpoint();
+        let material = material.unwrap_or_else(|| super::brush::plain_floor(&mut self.map, self.material));
         // Выгнутая стена остаётся какой была, а не берёт вид новых стен.
         let run = self.edges.iter().min_by(|x, y| map::segment_distance(mid, x.0, x.1).total_cmp(&map::segment_distance(mid, y.0, y.1))).copied();
         let keep = run.map(|s| self.map.edge_look(map::edge_key(&s)));

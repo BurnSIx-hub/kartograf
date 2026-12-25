@@ -277,6 +277,8 @@ struct Site<'a> {
     /// Дорога от входа до края карты, тропы, ручей и пруд.
     road: Vec<P>,
     trails: Vec<Vec<P>>,
+    /// Их номера в `Map::paths` — среди наносов и берегов.
+    tracks: Vec<usize>,
     stream: Vec<P>,
     pond: Option<(P, f32)>,
     /// Вещи не из плана, которые помнят другие шаги.
@@ -415,6 +417,12 @@ impl Site<'_> {
     /// Полоса по земле: дорога, ручей, язык песка.
     fn strip(&mut self, points: Vec<P>, material: usize, width: f32, soft: f32, rough: f32) {
         self.m.paths.push(Path { points, material, width, soft, rough, along: false });
+    }
+
+    /// Дорога или тропа: по ней ездят и ходят, земля там ровная.
+    fn track(&mut self, points: Vec<P>, material: usize, width: f32, soft: f32, rough: f32) {
+        self.tracks.push(self.m.paths.len());
+        self.strip(points, material, width, soft, rough);
     }
 
     /// Язык снега или песка: полоса с рваным краем. Кистью мельче клетки вышли бы ступени.
@@ -1159,7 +1167,7 @@ fn choose(p: &Plan, size: [u32; 2], d: &mut Dice) -> Result<(Building, [f32; 4],
 
 /// Руины по плану: место и чем были — из настроек, `density` — насколько разрушено.
 /// Возвращает, сколько в постройке было помещений.
-pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
+pub(super) fn ruins(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn: &mut Vec<String>) -> usize {
     let place = p.options.ruin_place;
     let (w, h) = (m.width as f32, m.height as f32);
     m.shadows = Shadows { on: true, ..Shadows::default() };
@@ -1185,7 +1193,7 @@ pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
     let spots = runs.iter().flat_map(|r| (0..=(r.len() / 0.25) as usize).map(|i| { let (at, way) = r.at(i as f32 * 0.25); Spot { at, way, base: r.base, th: r.th } })).collect();
     let rooms = plan.rooms.len();
     let phase = [0; 4].map(|_| d.f(0.0, 9.0));
-    let mut s = Site { m, place, look: look(place), w, h, plan, frame, runs, spots, hits: Vec::new(), bury: Vec::new(), pit: Vec::new(), phase, siege: None, home: None, road: Vec::new(), trails: Vec::new(), stream: Vec::new(), pond: None, extra: Vec::new(), busy: Vec::new(), lanes: Vec::new(), ruin: p.options.density.clamp(0.0, 1.0), fams: HashMap::new(), mats: HashMap::new() };
+    let mut s = Site { m, place, look: look(place), w, h, plan, frame, runs, spots, hits: Vec::new(), bury: Vec::new(), pit: Vec::new(), phase, siege: None, home: None, road: Vec::new(), trails: Vec::new(), tracks: Vec::new(), stream: Vec::new(), pond: None, extra: Vec::new(), busy: Vec::new(), lanes: Vec::new(), ruin: p.options.density.clamp(0.0, 1.0), fams: HashMap::new(), mats: HashMap::new() };
 
     let mut d = Dice::new(&p.seed, "обвал");
     s.siege = s.breach(&mut d, spare);
@@ -1208,6 +1216,7 @@ pub(super) fn ruins(m: &mut Map, p: &Plan, warn: &mut Vec<String>) -> usize {
     s.nature(&mut Dice::new(&p.seed, "природа"), spare);
     s.tidy(&p.objects.iter().filter_map(|n| plan::object_id(n).map(key)).collect::<Vec<_>>());
     s.m.prune();
+    *marks = super::wear::Marks { gaps: s.plan.gaps, roads: Some(s.tracks) };
     rooms
 }
 

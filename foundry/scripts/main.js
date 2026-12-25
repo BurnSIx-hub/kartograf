@@ -1456,13 +1456,24 @@ Hooks.once("ready", () => pinChests().catch((err) => console.error(`${MODULE_ID}
 
 // «Видно ли сундук» Gridventory спрашивает с подставным предметом: `id` — «tile:…», а у документа нет `getFlag`.
 // SUtils ждёт настоящий документ и роняет проверку, Gridventory ошибку глотает — и щелчок по сундуку молчит.
-// Отдаём дальше сам тайл.
-export function seeRealTile(proto) {
-  const test = proto.testVisibility;
-  proto.testVisibility = function (points, options) {
+// Отдаём дальше сам тайл. С libWrapper — через него: иначе он жалуется Мастеру на конфликт с теми, кто
+// обернул проверку до нас (Boundless).
+const SEE = "CONFIG.Canvas.groups.visibility.groupClass.prototype.testVisibility";
+export function seeRealTile(proto, wrapper = globalThis.libWrapper) {
+  const real = (options) => {
     const o = options?.object;
     const tile = typeof o?.id === "string" && o.id.startsWith("tile:") && !o.document?.getFlag && canvas.tiles?.get(o.id.slice(5));
-    return test.call(this, points, tile ? { ...options, object: tile } : options);
+    return tile ? { ...options, object: tile } : options;
+  };
+  if (wrapper?.register) {
+    wrapper.register(MODULE_ID, SEE, function (wrapped, points, options) {
+      return wrapped(points, real(options));
+    }, "WRAPPER");
+    return;
+  }
+  const test = proto.testVisibility;
+  proto.testVisibility = function (points, options) {
+    return test.call(this, points, real(options));
   };
 }
 Hooks.once("ready", () => {

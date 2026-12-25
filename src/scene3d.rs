@@ -511,7 +511,8 @@ fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 }
 
 /// Высота свеса крыши с контуром `poly` над полом этажа: верх стен ([`STOREY`]) над самой высокой
-/// точкой рельефа под ней — ни одна стена под крышей не выйдет сквозь скат.
+/// точкой рельефа под ней — ни одна стена под крышей не выйдет сквозь скат. Стена над ямой стоит
+/// выше её дна — считается и она.
 pub fn eave_over(ground: &Ground, poly: &[[f32; 2]]) -> f32 {
     let Some(f) = ground.relief.as_ref().filter(|_| !poly.is_empty()) else { return STOREY };
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
@@ -519,14 +520,15 @@ pub fn eave_over(ground: &Ground, poly: &[[f32; 2]]) -> f32 {
         lo = [lo[0].min(p[0]), lo[1].min(p[1])];
         hi = [hi[0].max(p[0]), hi[1].max(p[1])];
     }
-    let mut top = poly.iter().map(|&p| f.at(p)).fold(f32::MIN, f32::max);
+    let at = |p: [f32; 2]| f.at(p).max(ground.wall_base(p));
+    let mut top = poly.iter().map(|&p| at(p)).fold(f32::MIN, f32::max);
     let step = 0.25;
     let (nx, ny) = (((hi[0] - lo[0]) / step).ceil() as usize, ((hi[1] - lo[1]) / step).ceil() as usize);
     for j in 0..=ny.min(4000) {
         for i in 0..=nx.min(4000) {
             let p = [(lo[0] + i as f32 * step).min(hi[0]), (lo[1] + j as f32 * step).min(hi[1])];
             if crate::platform::contains(poly, p) {
-                top = top.max(f.at(p));
+                top = top.max(at(p));
             }
         }
     }

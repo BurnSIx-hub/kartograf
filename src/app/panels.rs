@@ -514,7 +514,11 @@ impl App {
             for (i, m) in materials.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let resp = self.swatch(ui, &m.paint, 18.0);
-                    let name = if m.seep.is_off() { m.name.clone() } else { format!("{} · в швы", m.name) };
+                    let name = match m.seep {
+                        map::Seep::Off => m.name.clone(),
+                        map::Seep::Low => format!("{} · в швы", m.name),
+                        map::Seep::High => format!("{} · в швы, наоборот", m.name),
+                    };
                     let label = ui.selectable_label(self.material == i, name);
                     if resp.clicked() || label.clicked() {
                         self.material = i;

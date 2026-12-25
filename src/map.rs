@@ -395,6 +395,17 @@ pub fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt()
 }
 
+/// Касаются ли стены (отрезок и половина толщины): концом другой или накрест.
+pub fn walls_meet(((a, b), half): (Segment, f32), ((c, d), other): (Segment, f32)) -> bool {
+    let reach = half + other + 0.01;
+    let side = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    segment_distance(a, c, d) < reach
+        || segment_distance(b, c, d) < reach
+        || segment_distance(c, a, b) < reach
+        || segment_distance(d, a, b) < reach
+        || (side(a, b, c) > 0.0) != (side(a, b, d) > 0.0) && (side(c, d, a) > 0.0) != (side(c, d, b) > 0.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortalKind {
     /// Пустой проём: стены нет, двери тоже.
@@ -1082,9 +1093,9 @@ fn tree_name(label: &str) -> bool {
 /// Сила пола этажа `m` в точке (0–255): местность и пол комнат (в пределах комнат).
 pub fn floor_at(m: &Map, p: [f32; 2]) -> u8 {
     let (i, j) = ((p[0] * crate::mask::RES as f32).floor() as isize, (p[1] * crate::mask::RES as f32).floor() as isize);
-    let ground = m.terrain.iter().map(|c| c.mask.get(i, j)).max().unwrap_or(0);
-    let room = m.room_floor.iter().map(|c| c.mask.get(i, j)).max().unwrap_or(0).min(m.rooms.get(i, j));
-    ground.max(room)
+    // Слои делят точку между собой: пол там — все они вместе.
+    let whole = |coats: &[Coat]| coats.iter().map(|c| c.mask.get(i, j) as u32).sum::<u32>().min(255) as u8;
+    whole(&m.terrain).max(whole(&m.room_floor).min(m.rooms.get(i, j)))
 }
 
 /// Крыша этажа ниже (контур `ring`), больше чем наполовину накрытая полом этажей
@@ -2688,17 +2699,29 @@ fn lay(coats: &mut Vec<Coat>, material: u8, template: &Mask, weights: &[(usize, 
     }
 }
 
-/// Как [`lay`], но нижний пол под слоем остаётся, хотя бы следом: слой лежит на нём, и
-/// стёртый ([`lift`]) должен открыть его, а не дыру.
+/// Столько (из 255) остаётся нижним полам под сплошным слоем ([`lay_over`]) — на всех вместе.
+const UNDERLAY: f32 = 15.0;
+
+/// Насколько слой по рисунку закрывает нижний, если его доля в точке `share`: сплошной — тот,
+/// что оставил под собой только след ([`UNDERLAY`]).
+pub fn seep_cover(share: f32) -> f32 {
+    const FROM: f32 = 0.8;
+    if share <= FROM { share } else { (FROM + (share - FROM) * (1.0 - FROM) / (1.0 - UNDERLAY / 255.0 - FROM)).min(1.0) }
+}
+
+/// Как [`lay`], но нижние полы под слоем остаются следом, и в тех же долях между собой: слой
+/// лежит на них, и стёртый ([`lift`]) должен открыть их, а не дыру.
 fn lay_over(coats: &mut Vec<Coat>, material: u8, template: &Mask, weights: &[(usize, f32)]) {
     lay(coats, material, template, &[]);
     let Some(k) = coats.iter().position(|c| c.material == material) else { return };
     for &(i, v) in weights {
         let mut rest = 0u32;
+        let under = coats.iter().enumerate().filter(|(n, _)| *n != k).map(|(_, c)| c.mask.at(i) as u32).sum::<u32>() as f32;
+        let keep = if under > 0.0 { (1.0 - v).max(UNDERLAY.min(under) / under) } else { 1.0 };
         for (_, c) in coats.iter_mut().enumerate().filter(|(n, _)| *n != k) {
             let x = c.mask.at(i);
             if x > 0 {
-                let left = ((x as f32 * (1.0 - v)).round() as u8).max(1);
+                let left = ((x as f32 * keep).round() as u8).max(1);
                 c.mask.put(i, left);
                 rest += left as u32;
             }
@@ -2708,18 +2731,26 @@ fn lay_over(coats: &mut Vec<Coat>, material: u8, template: &Mask, weights: &[(us
     }
 }
 
-/// Снять слой, что лежит на нижнем полу: его доля возвращается тем, кто под ним.
+/// Снять слой, что лежит на нижнем полу: его доля возвращается тем, кто под ним, а лежащим
+/// поверх — только если ниже пусто.
 fn lift(coats: &mut [Coat], material: usize, weights: &[(usize, f32)]) {
     let Some(k) = coats.iter().position(|c| c.material as usize == material) else { return };
     for &(i, v) in weights {
         let x = coats[k].mask.at(i);
-        let left = (x as f32 * (1.0 - v)).round() as u8;
+        let mut left = (x as f32 * (1.0 - v)).round() as u8;
         if left == x {
-            continue;
+            // Последние крохи округление не отпускало бы, сколько ни води.
+            if x == 0 || x > 8 || v < 0.02 {
+                continue;
+            }
+            left -= 1;
         }
         coats[k].mask.put(i, left);
-        let (mut free, mut under) = ((x - left) as u32, coats.iter().enumerate().filter(|(n, _)| *n != k).map(|(_, c)| c.mask.at(i) as u32).sum::<u32>());
-        for (_, c) in coats.iter_mut().enumerate().filter(|(n, _)| *n != k) {
+        let share = |coats: &[Coat]| coats.iter().map(|c| c.mask.at(i) as u32).sum::<u32>();
+        let below = share(&coats[..k]);
+        let (from, to) = if below > 0 { (0, k) } else { (k + 1, coats.len()) };
+        let (mut free, mut under) = ((x - left) as u32, if below > 0 { below } else { share(&coats[k + 1..]) });
+        for c in &mut coats[from..to] {
             let share = c.mask.at(i) as u32;
             if share > 0 {
                 // Остаток делится по остатку долей — в сумме возвращается ровно снятое.
@@ -2763,8 +2794,13 @@ pub fn visible_coat(coats: &[Coat], i: isize, j: isize) -> Option<usize> {
     best.map(|b| b.0)
 }
 
+/// Материал (номер + 1), которого в точке больше всех, если пол там есть: слои вместе закрывают
+/// её хотя бы наполовину. Порознь половины может не набрать никто — плиты, грязь и мох.
 fn dominant(coats: &[Coat], i: isize, j: isize) -> u8 {
-    coats.iter().rev().map(|c| (c.material, c.mask.get(i, j))).filter(|(_, v)| *v >= 128).map(|(m, _)| m + 1).next().unwrap_or(0)
+    if coats.iter().map(|c| c.mask.get(i, j) as u32).sum::<u32>() < 128 {
+        return 0;
+    }
+    visible_coat(coats, i, j).map_or(0, |m| m as u8 + 1)
 }
 
 impl Map {
@@ -2979,6 +3015,15 @@ impl Map {
 
     pub fn room_at(&self, x: i32, y: i32) -> u8 {
         self.at(Layer::Rooms, x, y)
+    }
+
+    /// Сам пол комнаты в клетке — без слоёв, что лежат по его рисунку.
+    pub fn plain_room_floor(&self, x: i32, y: i32) -> Option<usize> {
+        if self.room_at(x, y) == 0 {
+            return None;
+        }
+        let at = |v: i32| v as isize * mask::RES as isize + (mask::RES / 2) as isize;
+        self.room_floor.iter().filter(|c| !self.seeps(c.material as usize)).map(|c| (c.mask.get(at(x), at(y)), c.material as usize)).filter(|c| c.0 > 0).max_by_key(|c| c.0).map(|c| c.1)
     }
 
     /// Сколько клеток закрашено (по середине клетки).
@@ -3555,6 +3600,41 @@ impl Map {
         mask::contour(&self.rooms)
     }
 
+    /// Стены возле ям и кочек: отрезок, половина толщины и низкая ли. `edges` — стены комнат
+    /// ([`Self::room_edges`]). Без проёмов — дверь и окно стену не прерывают; трубы не в счёт.
+    pub fn walls_by_dents(&self, edges: &[Segment]) -> Vec<((Segment, f32), bool)> {
+        let Some(d) = &self.dents else { return Vec::new() };
+        let near = |s: &Segment, half: f32| d.touched(crate::grid::grow(crate::grid::bounds(&[s.0, s.1]), half));
+        let width = |st: Option<&WallStyle>| st.unwrap_or(&self.wall_style).width / 2.0;
+        let look = |s: &Segment| width(self.edge_looks.get(&edge_key(s)).and_then(|&i| self.wall_looks.get(i as usize)));
+        let own = edges.iter().filter(|s| near(s, 1.0)).map(|s| ((*s, look(s)), false));
+        let set = self.walls.iter().filter(|w| !w.is_decor()).flat_map(|w| {
+            let half = width(w.style.as_ref());
+            w.segments().map(move |s| ((s, half), w.low))
+        });
+        own.chain(set.filter(|((s, half), _)| near(s, *half))).collect()
+    }
+
+    /// Половина толщины стены на вид: у кладки из камней слоя «над стенами» сама стена уже её и
+    /// лежит под камнями. Столбик-другой у стены её не утолщает.
+    pub fn wall_face(&self, (a, b): Segment, half: f32) -> f32 {
+        const MORE: f32 = 0.25;
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy).max(1e-3);
+        let (u, mut face, mut laid) = ([dx / len, dy / len], half, 0.0);
+        for q in self.props.iter().filter(|q| q.with_walls()) {
+            let d = [q.pos[0] - a[0], q.pos[1] - a[1]];
+            let (along, across) = (d[0] * u[0] + d[1] * u[1], (d[1] * u[0] - d[0] * u[1]).abs());
+            if along < 0.0 || along > len || across > half + 0.1 {
+                continue;
+            }
+            let of = |n: [f32; 2]| q.corners().iter().map(|c| ((c[0] - q.pos[0]) * n[0] + (c[1] - q.pos[1]) * n[1]).abs()).fold(0.0, f32::max);
+            laid += 2.0 * of(u);
+            face = face.max(across + of([-u[1], u[0]]));
+        }
+        if laid >= len * 0.6 { face.min(half + MORE) } else { half }
+    }
+
     fn look_id(&mut self, st: &WallStyle) -> u8 {
         match self.wall_looks.iter().position(|l| l == st) {
             Some(i) => i as u8,
@@ -3726,6 +3806,62 @@ mod tests {
     }
 
     #[test]
+    fn a_seeping_floor_comes_off_and_leaves_the_floors_as_they_were() {
+        let mut m = Map::new(2, 2);
+        let find = |m: &Map, t: &str| m.materials.iter().position(|x| x.paint == Paint::Texture(format!("builtin:{t}"))).unwrap();
+        let (grass, dirt) = (find(&m, "grass_green"), find(&m, "dirt"));
+        let (moss, snow) = (find(&m, "moss"), find(&m, "snow"));
+        let (moss, snow) = (m.material_with_seep(moss, Seep::Low).unwrap(), m.material_with_seep(snow, Seep::Low).unwrap());
+        let n = m.rooms.len();
+        let whole = |v: f32| (0..n).map(|i| (i, v)).collect::<Vec<_>>();
+        let (full, some, soft) = (whole(1.0), whole(0.35), whole(0.12));
+        let share = |m: &Map, k: usize| m.terrain.iter().find(|c| c.material as usize == k).map_or(0, |c| c.mask.at(0));
+        m.paint(Layer::Floor, grass, &full);
+        m.paint(Layer::Floor, dirt, &soft);
+        let was = share(&m, dirt) as f32 / share(&m, grass) as f32;
+        // Мох, поверх снег: стёртый мох открывает землю, а снега не прибавляет.
+        m.paint_seeping(moss, &some);
+        m.paint_seeping(snow, &some);
+        let lying = share(&m, snow);
+        for _ in 0..40 {
+            m.fade_material(moss, &whole(0.3));
+        }
+        assert_eq!((share(&m, moss), share(&m, snow)), (0, lying), "мох сошёл весь, снег прежний");
+        // Сплошной снег и обратно: переход травы в землю цел, а не «пополам».
+        for _ in 0..3 {
+            m.paint_seeping(snow, &full);
+        }
+        let covered = share(&m, snow);
+        assert!(covered >= 239 && seep_cover(covered as f32 / 255.0) > 0.999, "снег сплошной: {covered}");
+        assert_eq!((seep_cover(0.0), seep_cover(0.35)), (0.0, 0.35), "тонкий слой — как есть");
+        m.fade_material(snow, &full);
+        let now = share(&m, dirt) as f32 / share(&m, grass) as f32;
+        assert_eq!(share(&m, snow), 0);
+        assert!((now - was).abs() < 0.05 && share(&m, dirt) as u32 + share(&m, grass) as u32 >= 253, "земли к траве было {was}, стало {now}");
+    }
+
+    #[test]
+    fn three_floors_in_a_spot_are_a_floor_too() {
+        let mut m = Map::new(4, 4);
+        let find = |m: &Map, t: &str| m.materials.iter().position(|x| x.paint == Paint::Texture(format!("builtin:{t}"))).unwrap();
+        let (stone, moss, snow) = (0, find(&m, "moss"), find(&m, "snow"));
+        m.paint_rect(Layer::Rooms, (0, 0), (3, 3), Some(stone));
+        let n = m.rooms.len();
+        let some = |v: f32| (0..n).map(|i| (i, v)).collect::<Vec<_>>();
+        let (first, second) = (some(0.42), some(0.4));
+        let (moss, snow) = (m.material_with_seep(moss, Seep::Low).unwrap(), m.material_with_seep(snow, Seep::Low).unwrap());
+        m.paint_seeping(moss, &first);
+        m.paint_seeping(snow, &second);
+        assert!(m.room_floor.iter().all(|c| c.mask.at(0) < 128), "половины нет ни у кого");
+        let seen = m.material_under([1.5, 1.5]);
+        assert!(seen.is_some() && m.room_at(1, 1) as usize == seen.unwrap() + 1);
+        assert_eq!(floor_at(&m, [1.5, 1.5]), 255, "пол закрывает этаж ниже целиком");
+        assert_eq!(m.plain_room_floor(1, 1), Some(stone), "а сам пол комнаты — камень");
+        let steps = crate::export::surfaces(&m).expect("шаги слышны");
+        assert!(!steps.to_string().contains('.'), "{steps}");
+    }
+
+    #[test]
     fn a_seeping_stroke_lies_on_the_seen_floor_and_above_plain_ones() {
         let mut m = Map::new(10, 10);
         let (stone, grass) = (0, 3);
@@ -3749,7 +3885,7 @@ mod tests {
         for _ in 0..20 {
             m.paint_seeping(snow, &all);
         }
-        assert!(at(&m, &m.room_floor, [3.5, 3.5]) >= 250);
+        assert!(at(&m, &m.room_floor, [3.5, 3.5]) >= 239);
         m.fade_material(snow, &all.iter().map(|w| (w.0, 0.4)).collect::<Vec<_>>());
         m.fade_material(snow, &all);
         for coats in [&m.terrain, &m.room_floor] {
@@ -4158,6 +4294,22 @@ mod tests {
         let back = Map::from_json(&m.to_json()).unwrap();
         assert_eq!(back.edge_look(edge_key(&first[0])), brick);
         assert_eq!(back.edge_look(edge_key(&first[1])), stone);
+    }
+
+    #[test]
+    fn a_wall_under_its_stones_is_as_thick_as_the_stones() {
+        let mut m = Map::new(10, 6);
+        let stone = |x: f32, y: f32, layer| Prop { asset: "x".into(), pos: [x, y], size: [0.8, 0.3], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false };
+        let wall = ([1.0, 3.0], [5.0, 3.0]);
+        assert_eq!(m.wall_face(wall, 0.27), 0.27, "камней нет");
+        m.props.push(stone(2.0, 3.3, Some(ABOVE_WALLS)));
+        assert_eq!(m.wall_face(wall, 0.27), 0.27, "один камень — не кладка");
+        for k in 0..5 {
+            m.props.push(stone(1.4 + 0.8 * k as f32, 2.7, Some(ABOVE_WALLS)));
+            m.props.push(stone(1.4 + 0.8 * k as f32, 4.0, None));
+        }
+        assert!((m.wall_face(wall, 0.27) - 0.45).abs() < 0.01, "{}", m.wall_face(wall, 0.27));
+        assert_eq!(m.wall_face(([1.0, 5.5], [5.0, 5.5]), 0.27), 0.27, "кладка чужая");
     }
 
     #[test]

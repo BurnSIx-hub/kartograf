@@ -450,6 +450,14 @@ const cases = {
       assert.equal(proto.testVisibility({}, { tolerance: 5, object: fake }), tile);
       assert.equal(proto.testVisibility({}, { object: token }), token, "остальное — как было");
       assert.equal(proto.testVisibility({}), null);
+      // С libWrapper — через него, а не подменой в обход.
+      const own = proto.testVisibility, calls = [];
+      seeRealTile(proto, { register: (...a) => calls.push(a) });
+      assert.equal(proto.testVisibility, own, "метод не тронут");
+      const [[id, path, wrap, type]] = calls;
+      assert.deepEqual([id, path.split(".").at(-1), type], [OWN, "testVisibility", "WRAPPER"]);
+      assert.equal(wrap.call({}, (points, o) => [points, o.tolerance, o.object], 7, { tolerance: 5, object: fake })[2], tile);
+      assert.deepEqual(wrap.call({}, (...a) => a, 7, undefined), [7, undefined], "без предмета — как было");
     } finally { globalThis.canvas = was; }
   },
 };

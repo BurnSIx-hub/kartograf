@@ -922,16 +922,12 @@ impl App {
         let feather = f(a, "feather").unwrap_or(0.0).clamp(0.0, 1.0);
         let hard = if room && feather > 0.0 { weights.clone() } else { Vec::new() };
         mask::soften(mw, mh, &mut weights, feather);
-        if !hard.is_empty() {
-            let rooms = &self.map.rooms;
-            weights = room_patch(&hard, &weights, |i| rooms.at(i) > 200);
-        }
-        let cells = (weights.iter().map(|w| w.1).sum::<f32>() / (mask::RES * mask::RES) as f32 * 100.0).round() / 100.0;
+        let area = |weights: &[(usize, f32)]| (weights.iter().map(|w| w.1).sum::<f32>() / (mask::RES * mask::RES) as f32 * 100.0).round() / 100.0;
         if erase {
             self.checkpoint();
             self.map.erase(&weights);
             self.edges_dirty = true;
-            return Ok(json!({"erased_cells": cells, "feather": feather}));
+            return Ok(json!({"erased_cells": area(&weights), "feather": feather}));
         }
         let mut m = self.material_turned(&a["material"], f(a, "angle"))?;
         // Свой «живой» вид: тот же материал, но с выбранным эффектом (или без) — отдельным.
@@ -949,6 +945,12 @@ impl App {
         if let Some(seep) = seep {
             m = self.map.material_with_seep(m, seep).ok_or("в карте уже 255 материалов")?;
         }
+        // Слой по рисунку комнат не растит: край у него мягкий и за стеной.
+        if !hard.is_empty() && !self.map.seeps(m) {
+            let rooms = &self.map.rooms;
+            weights = room_patch(&hard, &weights, |i| rooms.at(i) > 200);
+        }
+        let cells = area(&weights);
         if self.map.seeps(m) {
             let strength = f(a, "strength").unwrap_or(0.35).clamp(0.0, 1.0);
             weights.iter_mut().for_each(|w| w.1 *= strength);
