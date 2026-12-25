@@ -125,6 +125,11 @@ impl App {
         }
     }
 
+    /// Идёт выгрузка: обычная или мир Boundless.
+    pub(crate) fn exporting(&self) -> bool {
+        self.export.is_some() || self.big.is_some()
+    }
+
     /// Ошибка, что правка положила в окно ошибки, — в ответ ИИ, а не на экран.
     fn take_error(&mut self) -> Result<(), String> {
         match self.error.take() {
@@ -161,7 +166,7 @@ impl App {
                 }
             }
             Some(Waiting::Export { reply }) => {
-                if self.export.is_some() || self.big.is_some() {
+                if self.exporting() {
                     self.control_wait = Some(Waiting::Export { reply });
                 } else {
                     let r = self.take_error().map(|_| json!({"done": self.notice.clone().unwrap_or_default(), "timing": self.export_timing.clone()}));

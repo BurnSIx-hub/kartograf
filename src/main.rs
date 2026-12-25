@@ -32,6 +32,7 @@ mod mcp;
 mod sheet;
 #[cfg(not(target_arch = "wasm32"))]
 mod lighting;
+mod lowland;
 mod palette;
 mod pck;
 mod place;

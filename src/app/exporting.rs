@@ -1054,6 +1054,13 @@ impl App {
             export::floor_lights(&mut scene, (0..n).map(|k| self.export_level(e, k)));
             export::mark_indoors(&mut scene, (0..n).map(|k| self.export_level(e, k)), &open.iter().map(|o| o.as_ref().is_none_or(|o| export::Solid::of(o).covers())).collect::<Vec<_>>());
         }
+        // Ямы, бугры и глубина налитого — числами: у мира Boundless их пишет [`Self::big_next`].
+        if !chunk {
+            let made = self.relief_files(n, e.district.as_ref().map_or([0, 0, self.map.width, self.map.height], |d| d.area), |k| e.dir.join(format!("{}_relief.webp", stem(k))));
+            export::relief_flag(&mut scene, &made.iter().map(|f| Some(export::foundry_src(&f.as_ref()?.0))).collect::<Vec<_>>(), self.level);
+            files.extend(made.into_iter().flatten());
+            laps.lap("relief");
+        }
         // Пути картинок — с меткой содержимого: Foundry не покажет прежнюю под тем же именем.
         let mut tags: std::collections::HashMap<String, String> = files.iter().map(|(p, b)| (export::foundry_src(p), export::content_tag(b))).collect();
         tags.extend(shelf.tags.clone());
@@ -2249,6 +2256,11 @@ impl App {
         if k == self.level || self.levels.is_empty() { &self.map } else { &self.levels[k] }
     }
 
+    /// Картинки рельефа этажей для «Wild Canvas» ([`crate::lowland`]) в рамке сцены `area`, клетки.
+    fn relief_files(&self, n: usize, area: [u32; 4], path: impl Fn(usize) -> PathBuf) -> Vec<Option<(PathBuf, Vec<u8>)>> {
+        (0..n).map(|k| Some((path(k), export::webp_numbers(&crate::lowland::picture(self.whole_level(k), area)?)))).collect()
+    }
+
     /// Живое Wild Canvas мира Boundless — по всей карте сразу: вода, звуки мест и потолки (области),
     /// флаги сцены, солнце, погода и этажи. `floors` — пол этажей, собранный из кусков; он же
     /// возвращается вторым.
@@ -2301,7 +2313,18 @@ impl App {
             return;
         }
         let Some(mut job) = self.big.take() else { return };
-        let (live, floors) = self.big_live(&job.name, job.px, std::mem::take(&mut job.floors));
+        let (mut live, floors) = self.big_live(&job.name, job.px, std::mem::take(&mut job.floors));
+        let base = export::ascii_name(&job.name);
+        // Сцена мира — весь его квадрат, а не карта в углу.
+        let cells = job.world.side / job.world.cell_px;
+        let made = self.relief_files(floors.len(), [0, 0, cells, cells], |k| job.dir.join(format!("{base}_boundless_relief{}.webp", if k == 0 { String::new() } else { format!("_{}", k + 1) })));
+        // Метка содержимого в адресе: иначе Foundry показал бы прежнюю картинку под тем же именем.
+        let srcs: Vec<_> = made.iter().map(|f| f.as_ref().map(|(p, bytes)| format!("{}?v={}", export::foundry_src(p), export::content_tag(bytes)))).collect();
+        export::relief_flag(&mut live, &srcs, self.level);
+        if let Some(err) = made.into_iter().flatten().find_map(|(p, bytes)| std::fs::write(&p, bytes).err().map(|x| format!("{}: {x}", p.display()))) {
+            self.error = Some(format!("Мир для Boundless не собрался: {err}"));
+            return;
+        }
         let under = crate::boundless::show_roofs_above(&mut job.gather, &live["levels"], |up, rect| floors[up].solid.as_ref().is_some_and(|s| s.share(rect) > 0.5));
         job.live = live;
         match Self::big_wings(&mut job, &floors, &under).and_then(|()| Self::big_finish(job)) {

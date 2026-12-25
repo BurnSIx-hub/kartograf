@@ -143,6 +143,27 @@ impl SelfTest {
         self.frames.push_back((Modifiers::NONE, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]));
     }
 
+    /// Выгрузка для Foundry в папку `foundry` рядом с отчётом.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send(&mut self, app: &mut App, mut args: serde_json::Value) {
+        args["dir"] = serde_json::json!(self.dir.join("foundry"));
+        args["px"] = serde_json::json!(50);
+        if let crate::app::tools::Out::Done(Err(err)) = app.run_tool("export_foundry", &args) {
+            self.check("выгрузка началась", false, &err);
+        }
+    }
+
+    /// Выгрузка ещё идёт: `true` — шаг сценария повторится.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sent(&mut self, app: &App, now: f64) -> bool {
+        let wait = app.exporting() && now < self.deadline;
+        if wait {
+            self.step -= 1;
+            self.resume_at = now + 0.1;
+        }
+        wait
+    }
+
     /// Окно 3D; пропало посреди сценария — это провал, а не конец сценария.
     #[cfg(not(target_arch = "wasm32"))]
     fn window3d(&mut self, app: &App) -> Option<crate::app::Probe3d> {
@@ -2381,6 +2402,41 @@ impl SelfTest {
                 let own = run(app, serde_json::json!({"points": [[5.0, 5.0]], "only_new": true, "look": {"bare": 0.9}}));
                 self.check("only_new на ровном этаже вида этажа не задаёт", own.is_ok() && app.dents_look() == was, &format!("{own:?}; {was:?} → {:?}", app.dents_look()));
             }
+            // Рельеф уходит с картой в Foundry: карта целиком, район и мир Boundless — в одну папку.
+            #[cfg(not(target_arch = "wasm32"))]
+            235 => {
+                app.new_map(20, 12);
+                let grass = app.map.materials.iter().position(|m| texture_key(&m.paint) == "builtin:grass_green");
+                app.map.paint_rect(crate::map::Layer::Floor, (0, 0), (19, 11), grass);
+                dig_at(app, [6.0, 5.0]);
+                self.deadline = now + 90.0;
+                self.send(app, serde_json::json!({}));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            236 => {
+                if !self.sent(app, now) {
+                    app.add_level(true);
+                    let grass = app.map.materials.iter().position(|m| texture_key(&m.paint) == "builtin:grass_green");
+                    app.map.paint_rect(crate::map::Layer::Floor, (0, 0), (19, 11), grass);
+                    dig_at(app, [14.0, 7.0]);
+                    self.send(app, serde_json::json!({"area": [3, 2, 17, 10]}));
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            237 => {
+                if !self.sent(app, now) {
+                    self.send(app, serde_json::json!({"boundless": true}));
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            238 => {
+                if !self.sent(app, now) {
+                    let got = reliefs(&self.dir.join("foundry"));
+                    // Начало рамки и размер — в клетках карты: у района своя, у мира Boundless — весь его квадрат.
+                    let want = ["мир: 1 и 2, ямы 6 5 и 14 7", "район: 1 и 2, ямы 3 3 и 11 5", "сцена: одна, яма 6 5"];
+                    self.check("рельеф в выгрузке: свой файл у карты, района и мира, ямы на своих клетках", got == want, &format!("{got:?}, ошибка: {:?}", app.error));
+                }
+            }
             _ => {
                 // Дыра в номерах шагов или лишний выход оборвали бы сценарий молча.
                 if cfg!(not(target_arch = "wasm32")) {
@@ -2457,6 +2513,36 @@ impl SelfTest {
     }
 }
 
+/// Яма с серединой в точке `p`.
+#[cfg(not(target_arch = "wasm32"))]
+fn dig_at(app: &mut App, p: [f32; 2]) {
+    app.run_tool("small_relief", &serde_json::json!({"points": [p], "size": 3.0, "depth": 6.0}));
+}
+
+/// Рельеф каждой сцены из папки выгрузки: чья она, какие этажи и где на них яма (клетки).
+#[cfg(not(target_arch = "wasm32"))]
+fn reliefs(dir: &std::path::Path) -> Vec<String> {
+    // Середина самых низких точек; картинки рельефа — по восемь точек на клетку.
+    let pit = |src: &serde_json::Value| {
+        let name = src.as_str()?.split('?').next()?.rsplit('/').next()?;
+        let img = image::open(dir.join(name)).ok()?.to_rgb8();
+        let low = img.pixels().map(|p| p.0[0]).min()?;
+        let (sum, n) = img.enumerate_pixels().filter(|(.., p)| p.0[0] <= low + 6).fold(([0.0, 0.0], 0.0), |(s, n), (x, y, _)| ([s[0] + x as f32 + 0.5, s[1] + y as f32 + 0.5], n + 1.0));
+        Some(format!("{:.0} {:.0}", sum[0] / n / 8.0, sum[1] / n / 8.0))
+    };
+    let mut out: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "json")).filter_map(|f| {
+        let scene: serde_json::Value = serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok()?;
+        let flags = &scene["flags"];
+        let relief = flags[crate::export::LIVE_MODULE].get("relief")?;
+        let who = if flags["boundless"].is_object() { "мир" } else if flags[crate::export::OWN_MODULE].get("district").is_some() { "район" } else { "сцена" };
+        let Some(levels) = relief["levels"].as_object() else { return Some(format!("{who}: одна, яма {}", pit(&relief["src"])?)) };
+        let pits: Vec<_> = scene["levels"].as_array()?.iter().filter_map(|l| pit(&levels.get(l["_id"].as_str()?)?["src"])).collect();
+        Some(format!("{who}: 1 и 2, ямы {}", pits.join(" и ")))
+    }).collect();
+    out.sort();
+    out
+}
+
 /// Уровни налитого.
 #[cfg(not(target_arch = "wasm32"))]
 fn pools_of(app: &App) -> Vec<f32> {
@@ -2472,7 +2558,7 @@ fn pour_slider(app: &App, from: f32, to: f32) -> (Pos2, Pos2) {
 }
 
 /// Последний шаг сценария: новый шаг — новое число.
-const LAST: usize = 234;
+const LAST: usize = 238;
 
 /// Ящик 1×0,6×0,7 клетки: вид сверху и модель рядом, как их кладёт перенос набора CC0.
 /// Картинка и размер в клетках.

@@ -110,7 +110,7 @@ function offerScene() {
   return scene?.name ?? null;
 }
 
-async function toScene(files, update) {
+export async function toScene(files, update) {
   const FP = foundry.applications.apps.FilePicker.implementation;
   const dirs = new Set();
   for (const f of files) {
@@ -128,7 +128,8 @@ async function toScene(files, update) {
     const secret = dir === INSPECT_STORE;
     if (name.endsWith(".json") && !secret) { scene = JSON.parse(new TextDecoder().decode(f.bytes)); continue; }
     const type = secret ? "application/json" : name.endsWith(".webp") ? "image/webp" : name.endsWith(".jpg") ? "image/jpeg" : "application/octet-stream";
-    const body = type === "image/webp" ? await lossy(f.bytes) : f.bytes;
+    // В картинке рельефа числа, а не цвета: сжатая с потерями, она врала бы на футы.
+    const body = type === "image/webp" && !name.endsWith("_relief.webp") ? await lossy(f.bytes) : f.bytes;
     // Отказ ядро не бросает: false, undefined (слишком большой) или {} (сеть). Без картинки сцена вышла бы битой.
     const r = await FP.upload("data", dir, new File([body], name, { type }), {}, { notify: false });
     if (!r?.path) throw new Error(`${f.path}: Foundry не принял файл`);
@@ -332,9 +333,9 @@ export async function refresh(old, scene, worlds) {
   moveEdits(edits, worlds, moves, way, scene, { pieces, hidden });
   settleLive(mine, scene);
   dropModel(mine, scene);
-  // Полы под шагами и солнце — целиком из выгрузки: слитые со старыми, они оставляли полы убранных
-  // этажей и тени от солнца, которого на карте больше нет.
-  for (const k of ["surfaces", "shadows"]) delete mine.flags?.[LIVE]?.[k];
+  // Полы под шагами, солнце и рельеф — целиком из выгрузки: слитые со старыми, они оставляли полы и ямы
+  // убранных этажей и тени от солнца, которого на карте больше нет.
+  for (const k of ["surfaces", "shadows", "relief"]) delete mine.flags?.[LIVE]?.[k];
   const relit = lightChanged(mine, scene);
   for (const k of KEEP_FIELDS) if (k in mine && !(k === "environment" && relit)) scene[k] = mine[k];
   // Свои флаги сцены — целиком из выгрузки (иначе остались бы `credits` убранных ассетов); от

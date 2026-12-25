@@ -37,7 +37,7 @@ globalThis.game = { scenes: { fromCompendium }, i18n: { format: (k) => k }, modu
 game.users = { activeGM: game.user };
 
 const file = process.argv[2] ?? new URL("../foundry/scripts/main.js", import.meta.url);
-const { refresh, weatherByFloor, lightByFloor, chests, chestsToTiles, sameLoot, rebase, rebaseWorld, settleWorld, dropBaked, freshWorld } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
+const { toScene, refresh, weatherByFloor, lightByFloor, chests, chestsToTiles, sameLoot, rebase, rebaseWorld, settleWorld, dropBaked, freshWorld } = await import(`data:text/javascript;base64,${readFileSync(file).toString("base64")}`);
 
 /** Сцена, что уже стоит в мире. */
 function standing(data) {
@@ -58,6 +58,14 @@ const cases = {
       const now = await updated({ flags: { [OWN]: { live }, [LIVE]: twoFloors } }, { flags: { [OWN]: { live: memory }, [LIVE]: { surfaces: { w: 2, h: 1, cells: "rr" }, ambience: "town-1" } } });
       assert.deepEqual(now.flags[LIVE].surfaces, { w: 2, h: 1, cells: "rr" });
       assert.equal("shadows" in now.flags[LIVE], false);
+    }
+  },
+  async "ямы сровняли, этаж убрали — прежнего рельефа на сцене нет"() {
+    const both = { v: 1, src: "kartograf/x/x_1_relief.webp?v=1", levels: { a: { src: "kartograf/x/x_1_relief.webp?v=1" }, b: { src: "kartograf/x/x_2_relief.webp?v=1" } } };
+    const one = { v: 1, src: "kartograf/x/x_relief.webp?v=2" };
+    for (const came of [one, undefined]) {
+      const now = await updated({ flags: { [OWN]: { live: memory }, [LIVE]: { relief: both, ambience: "town-1" } } }, { flags: { [OWN]: { live: memory }, [LIVE]: { ...(came && { relief: came }), ambience: "town-1" } } });
+      assert.deepEqual(now.flags[LIVE].relief, came);
     }
   },
   async "на карте не осталось полов — шаги молчат"() {
@@ -224,6 +232,14 @@ Object.assign(cases, {
     const up = ["kartografLevel01"];
     assert.deepEqual(doc.now.tiles.map((t) => [t._id, t.x, t.width, t.elevation, t.levels]), [["krttA", 0, undefined, undefined, undefined], ["stays", 200, 25, 10, up], ["thrown", 300, 25, 10, up]]);
   },
+  async "картинка рельефа уходит в Foundry как есть, а прочие сжимаются"() {
+    const sent = {}, bytes = new Uint8Array(100);
+    foundry.applications = { apps: { FilePicker: { implementation: { createDirectory: async () => {}, upload: async (_, dir, f) => { sent[f.name] = f.size; return { path: `${dir}/${f.name}` }; } } } } };
+    globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+    globalThis.OffscreenCanvas = class { getContext() { return { drawImage() {} }; } async convertToBlob({ type }) { return new Blob([new Uint8Array(10)], { type }); } };
+    await toScene(["x.webp", "x_1_relief.webp", "x_boundless_relief.webp", "x.ogg"].map((n) => ({ path: `kartograf/x/${n}`, bytes })), false);
+    assert.deepEqual(sent, { "x.webp": 10, "x_1_relief.webp": 100, "x_boundless_relief.webp": 100, "x.ogg": 100 });
+  },
   async "этажа больше нет — фишка на ближайшем, а прочие не тронуты"() {
     const old = { levels: [level(0, 0), level(1, 1), level(2, 2)], tokens: [{ _id: "a", level: "kartografLevel02", elevation: 20 }, { _id: "b", level: "defaultLevel0000", elevation: 0 }] };
     const now = await updated(old, { levels: [level(0, 0), level(1, 1)] });
@@ -277,8 +293,9 @@ Object.assign(cases, {
     assert.deepEqual((await updated({ tiles: [], flags: { [D3]: hidden } }, { tiles: [] })).flags[D3], hidden);
   },
   "перенесённая выгрузка: пути моделей тоже переписаны"() {
-    const scene = { levels: [{ background: { src: "a/b/x.webp?v=1" } }], tiles: [{ flags: { m: { model3d: "a/b/x_3d.glb" } } }] };
+    const scene = { levels: [{ background: { src: "a/b/x.webp?v=1" } }], tiles: [{ flags: { m: { model3d: "a/b/x_3d.glb" } } }], flags: { [LIVE]: { relief: { v: 1, src: "a/b/x_relief.webp?v=1", levels: { a: { src: "a/b/x_relief.webp?v=1" } } } } } };
     rebase(scene, "kartograf/x");
+    assert.deepEqual(scene.flags[LIVE].relief, { v: 1, src: "kartograf/x/x_relief.webp?v=1", levels: { a: { src: "kartograf/x/x_relief.webp?v=1" } } });
     assert.deepEqual([scene.levels[0].background.src, scene.tiles[0].flags.m.model3d], ["kartograf/x/x.webp?v=1", "kartograf/x/x_3d.glb"]);
   },
   async "мир Boundless: этажи с манифестами остаются, правки по номерам — нет"() {

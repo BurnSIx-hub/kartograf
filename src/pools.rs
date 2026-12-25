@@ -25,7 +25,7 @@ fn full(low: f32, brim: f32) -> f32 {
     brim - (0.03 + 0.05 * (brim - low))
 }
 /// Мельче этого (клетки) ямка воду не держит.
-const HOLLOW: f32 = 0.06;
+pub(crate) const HOLLOW: f32 = 0.06;
 /// Перемычка выше такой доли глубины делит яму на две.
 const RIDGE: f32 = 0.4;
 /// Лужа меньше стольких точек — не лужа.
@@ -94,6 +94,24 @@ impl Pool {
     /// Та же жидкость, и стоят они уже в одном месте.
     fn meets(&self, o: &Pool) -> bool {
         self.material == o.material && (self.covers(o.at) || o.covers(self.at))
+    }
+
+    /// Залитые точки сетки `w × h` по `per` (не больше [`PER`]) на клетку.
+    pub(crate) fn for_each_point(&self, per: usize, [w, h]: [usize; 2], mut f: impl FnMut(usize)) {
+        // Точка сетки — по своей середине.
+        let mid = |x: usize| (2 * x + 1) * PER / (2 * per);
+        let mut bottom = Some(self.at.map(|v| (v * per as f32) as usize)).filter(|a| a[0] < w && a[1] < h);
+        self.shore.for_each_nonzero(|i, j, v| {
+            let (x, y) = (i * per / PER, j * per / PER);
+            if v as f32 >= SHORE && mid(x) == i && mid(y) == j && x < w && y < h {
+                bottom = bottom.filter(|b| *b != [x, y]);
+                f(y * w + x);
+            }
+        });
+        // Лужа меньше точки — хоть одна.
+        if let Some([x, y]) = bottom {
+            f(y * w + x);
+        }
     }
 
     /// Сколько клеток занимает.
@@ -230,13 +248,18 @@ impl PartialEq for Under {
 impl Under {
     /// Доля открытой земли в точках куска высот от точки `x0, y0`.
     fn open(&self, x0: usize, y0: usize) -> Option<Vec<f32>> {
+        self.share(x0, y0, 1)
+    }
+
+    /// Доля `n` земли ([`crate::dents::Ground::land`]) в точках куска высот от точки `x0, y0`.
+    fn share(&self, x0: usize, y0: usize, part: usize) -> Option<Vec<f32>> {
         const K: usize = FINE / RES;
         let map = self.map.as_ref()?;
         // Точки пола крупнее; между ними — как на видеокарте, плавно.
         let (ox, oy) = ((x0 / K).saturating_sub(1), (y0 / K).saturating_sub(1));
         let n = TILE / K + 3;
         let g = crate::dents::ground(map, [ox, oy], [n, n], 1);
-        let at = |x: usize, y: usize| g.land[(y.min(n - 1) * n + x.min(n - 1)) * 4 + 1] as f32 / 255.0;
+        let at = |x: usize, y: usize| g.land[(y.min(n - 1) * n + x.min(n - 1)) * 4 + part] as f32 / 255.0;
         let split = |v: usize, o: usize| {
             let t = ((v as f32 + 0.5) / K as f32 - 0.5 - o as f32).max(0.0);
             (t as usize, t.fract())
@@ -309,6 +332,13 @@ impl<'a> Land<'a> {
             all.insert(key, t.clone());
         }
         t
+    }
+
+    /// Кусок и всё рядом с ним не тронуты, и земля не волнуется: высоты там — ноль.
+    fn still(&self, tx: usize, ty: usize) -> bool {
+        let (nx, ny) = self.d.rough.chunks_wh();
+        self.d.look.wave <= 0.0
+            && self.d.masks().all(|(_, m)| (ty.saturating_sub(1)..(ty + 2).min(ny)).all(|cy| (tx.saturating_sub(1)..(tx + 2).min(nx)).all(|cx| m.chunk_gen(cy * nx + cx) == Mask::EMPTY_GEN)))
     }
 
     fn at(&mut self, k: usize) -> f32 {
@@ -575,6 +605,34 @@ impl Dents {
     /// Что налито в точке: верхнее — налитое позже.
     pub fn pool_at(&self, p: [f32; 2]) -> Option<usize> {
         self.pools.iter().rposition(|o| o.covers(p))
+    }
+
+    /// Высота земли без налитого (клетки) и доля, в какой рельеф там видно, — по `per` точек на
+    /// клетку, не больше восьми. Пол под рельефом — из [`Dents::lay_on`].
+    pub(crate) fn heights(&self, map: &Map, per: usize) -> (Vec<f32>, Vec<f32>) {
+        let (w, h) = (map.width as usize * per, map.height as usize * per);
+        let (mut raw, mut seen) = (vec![0.0; w * h], vec![1.0; w * h]);
+        // Точка сетки — по своей середине; какие из них в куске `t` высот.
+        let mid = |x: usize| (2 * x + 1) * FINE / (2 * per);
+        let span = |t: usize, n: usize| (t * TILE * per / FINE..((t + 1) * TILE * per).div_ceil(FINE).min(n)).filter(move |&x| mid(x) / TILE == t);
+        let mut land = Land::new(self);
+        for ty in 0..land.h.div_ceil(TILE) {
+            for tx in 0..land.nx {
+                if land.still(tx, ty) {
+                    continue;
+                }
+                let tall = land.load(tx, ty);
+                let share = self.under.share(tx * TILE, ty * TILE, 0);
+                for y in span(ty, h) {
+                    for x in span(tx, w) {
+                        let k = mid(y) % TILE * TILE + mid(x) % TILE;
+                        raw[y * w + x] = tall[k];
+                        seen[y * w + x] = share.as_ref().map_or(1.0, |s| s[k]);
+                    }
+                }
+            }
+        }
+        (raw, seen)
     }
 
     /// Высота с налитым: где вода — её поверхность.

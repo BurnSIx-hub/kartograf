@@ -395,6 +395,22 @@ pub fn level_surfaces<'a>(scene: &mut Value, levels: impl Iterator<Item = &'a Ma
     }
 }
 
+/// Рельеф этажей — флаг `relief` для «Wild Canvas»: `pics` — картинки этажей ([`crate::lowland`]),
+/// `open` — открытый этаж. Правило этажей то же, что у `surfaces`.
+pub fn relief_flag(scene: &mut Value, pics: &[Option<String>], open: usize) {
+    if pics.iter().all(Option::is_none) {
+        return;
+    }
+    let mut out = json!({"v": 1});
+    if let Some(Some(src)) = pics.get(open) {
+        out["src"] = json!(src);
+    }
+    if pics.len() > 1 {
+        out["levels"] = pics.iter().enumerate().filter_map(|(k, p)| Some((level_id(k), json!({"src": p.as_ref()?})))).collect::<serde_json::Map<_, _>>().into();
+    }
+    scene["flags"][LIVE_MODULE]["relief"] = out;
+}
+
 /// Этажи без погоды — флаг уровня `indoors`: над ними пол верхнего (`whole` — накрывает почти всё,
 /// [`Solid::covers`]) или сам он построен пещерой, подземельем, — и уличного на них нет, ни крыш, ни крон.
 /// Погода Foundry одна на сцену и идёт на всех этажах: в руднике под посёлком валил снег. Гасит её на таком
@@ -1076,6 +1092,14 @@ pub fn webp_bytes(img: &image::RgbaImage, quality: f32) -> Vec<u8> {
 pub fn webp_lossless(img: &image::RgbaImage) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8);
+    out
+}
+
+/// То же без прозрачности — у картинки, в которой не цвета, а числа: у прозрачной точки браузер их
+/// подправил бы.
+pub fn webp_numbers(img: &image::RgbImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8);
     out
 }
 
@@ -2879,6 +2903,29 @@ mod tests {
         assert_eq!(r["behaviors"][0]["system"]["difficulties"]["walk"], 2);
         assert_eq!(r["shapes"].as_array().unwrap().len(), 2);
         assert_eq!(r["shapes"][0]["type"], "polygon");
+    }
+
+    #[test]
+    fn numbers_survive_the_picture() {
+        // Соседние точки спорят во всех каналах: сжатие с потерями их бы сгладило.
+        let img = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * 37 + y * 11) as u8, ((x ^ y) * 5) as u8, if (x + y) % 2 == 0 { 255 } else { 0 }]));
+        let back = image::load_from_memory_with_format(&webp_numbers(&img), image::ImageFormat::WebP).unwrap();
+        assert!(!back.color().has_alpha(), "у прозрачной точки браузер подправил бы числа");
+        assert_eq!(back.to_rgb8(), img);
+    }
+
+    #[test]
+    fn relief_names_floors_like_surfaces_do() {
+        let of = |pics: &[Option<&str>], open| {
+            let mut scene = json!({});
+            relief_flag(&mut scene, &pics.iter().map(|p| p.map(str::to_owned)).collect::<Vec<_>>(), open);
+            scene["flags"][LIVE_MODULE]["relief"].clone()
+        };
+        assert!(of(&[None], 0).is_null() && of(&[None, None], 1).is_null(), "ровной карте флаг не нужен");
+        assert_eq!(of(&[Some("k/a.webp")], 0), json!({"v": 1, "src": "k/a.webp"}));
+        assert_eq!(of(&[Some("a"), None, Some("c")], 2), json!({"v": 1, "src": "c", "levels": {level_id(0): {"src": "a"}, level_id(2): {"src": "c"}}}));
+        // Открыт ровный этаж: его картинки нет, а у этажа с ямами она своя.
+        assert_eq!(of(&[Some("a"), None], 1), json!({"v": 1, "levels": {level_id(0): {"src": "a"}}}));
     }
 
     #[test]
