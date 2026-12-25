@@ -3162,10 +3162,7 @@ impl Map {
         self.height = h;
         self.origin[0] += left as i32;
         self.origin[1] += top as i32;
-        // Рваный край ямы — от её места на карте: сдвинулась — и берег чуть другой.
-        if (left, top) != (0, 0) {
-            self.settle_pools();
-        }
+        self.settle_pools();
         for l in &mut self.levels {
             l.grow(left, top, right, bottom);
         }
@@ -3197,6 +3194,7 @@ impl Map {
             m.portals.retain(|p| inside(p.a) && inside(p.b));
             m.labels.retain(|l| inside(l.pos));
             m.inspects.retain(|z| inside(z.center()));
+            m.settle_pools();
             m
         };
         let mut m = one(self);
@@ -3283,15 +3281,15 @@ impl Map {
         m.width = w;
         m.height = h;
         m.origin = [self.origin[0] - x0 as i32, self.origin[1] - y0 as i32];
-        m.settle_pools();
         m
     }
 
-    /// Берега налитого — заново по нынешней земле.
-    fn settle_pools(&mut self) {
+    /// Берега налитого — заново: рваный край и волны земли — от её места на карте, а она
+    /// сдвинулась. Району для выгрузки это не нужно: картинка у него — от целой карты.
+    pub(crate) fn settle_pools(&mut self) {
         if let Some(mut d) = self.dents.take_if(|d| !d.pools.is_empty()) {
             d.lay_on(self);
-            d.refill(None);
+            d.resettle();
             self.dents = Some(d);
         }
     }
@@ -3523,6 +3521,8 @@ impl Map {
         if map.terrain.iter().chain(&map.room_floor).any(|c| c.material as usize >= map.materials.len()) || map.paths.iter().any(|p| p.material >= map.materials.len()) || map.dents.iter().flat_map(|d| &d.pools).any(|p| p.material as usize >= map.materials.len()) {
             return Err("в карте неизвестный материал пола".into());
         }
+        // Раньше проверки этажей: она идёт через запись, а бесконечность в файл не пишется.
+        std::iter::once(&mut map.dents).chain(map.levels.iter_mut().map(|l| &mut l.dents)).flatten().for_each(|d| d.tidy());
         for (k, l) in map.levels.iter().enumerate() {
             if l.width != map.width || l.height != map.height || !l.levels.is_empty() {
                 return Err(format!("этаж {} другого размера", k + 2));
@@ -3531,7 +3531,6 @@ impl Map {
             v["format"] = serde_json::json!(FORMAT);
             Self::from_json(&v.to_string()).map_err(|e| format!("этаж {}: {e}", k + 2))?;
         }
-        std::iter::once(&mut map.dents).chain(map.levels.iter_mut().map(|l| &mut l.dents)).flatten().for_each(|d| d.tidy());
         Ok(map)
     }
 
@@ -3567,6 +3566,25 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spoiled_relief_upstairs_is_healed_like_on_the_first_floor() {
+        use crate::dents::{Brush, Dents, Look};
+        let mut d = Dents::for_cells(8, 8, Look::default(), String::new());
+        d.draw(Brush { size: 4.0, depth: 6.0, ..Brush::default() }, None, &[[4.0, 4.0]]);
+        d.pour([4.0, 4.0], 0, false, 0.8).unwrap();
+        for up in [false, true] {
+            let mut m = Map::new(8, 8);
+            m.levels.push(m.new_level());
+            (if up { &mut m.levels[0] } else { &mut m }).dents = Some(d.clone());
+            let mut v = serde_json::to_value(&m).unwrap();
+            let relief = if up { &mut v["levels"][0]["dents"] } else { &mut v["dents"] };
+            (relief["look"]["slope"], relief["pools"][0]["level"]) = (serde_json::json!(1e39), serde_json::json!(1e39));
+            let back = Map::from_json(&v.to_string()).unwrap_or_else(|e| panic!("наверху {up}: {e}"));
+            let d = if up { &back.levels[0].dents } else { &back.dents };
+            assert!(d.as_ref().is_some_and(|d| d.pools.is_empty() && d.look.slope <= 1.0), "наверху {up}");
+        }
+    }
 
     #[test]
     fn water_of_another_temper_gets_its_own_place() {

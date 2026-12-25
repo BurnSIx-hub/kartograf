@@ -129,7 +129,7 @@ impl App {
     }
 
     /// Картинка того, что под точкой `w`, становится выбранной, как щелчок по ней на полке.
-    pub(super) fn pick_texture(&mut self, w: [f32; 2]) {
+    pub(crate) fn pick_texture(&mut self, w: [f32; 2]) {
         let from = self.pick_from;
         let taken = |key: &str| format!("Взято: {}", library::label(key));
         match self.pick_at(w, false) {
@@ -183,12 +183,19 @@ impl App {
                 let m = self.map.paths[i].material;
                 self.take_floor(m, Tool::Path);
             }
-            _ => match self.map.floor_under(w) {
+            _ => match self.poured_under(w).or_else(|| self.map.floor_under(w)) {
                 Some((Layer::Rooms, m)) => self.take_floor(m, Tool::Dungeon),
                 Some((Layer::Floor, m)) => self.take_floor(m, Tool::Floor),
                 None => self.notice = Some("Пипетка: здесь пусто".into()),
             },
         }
+    }
+
+    /// Налитое в яму — поверх пола: виден не он, а вода.
+    fn poured_under(&self, w: [f32; 2]) -> Option<(Layer, usize)> {
+        let d = self.map.dents.as_ref()?;
+        let k = d.pool_at(w).filter(|_| crate::dents::on_ground(&self.map, w))?;
+        Some((Layer::Floor, d.pools[k].material as usize))
     }
 
     /// Вид стены — новым стенам (или выбранной), инструмент — стены или комнаты.

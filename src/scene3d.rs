@@ -20,7 +20,7 @@ pub const FOOT: f32 = 0.2;
 /// Высота этажа: уровни Foundry в выгрузке идут через 10 футов.
 pub const STOREY: f32 = 10.0 * FOOT;
 /// Ниже этого пол верхнего этажа не проседает: под ним потолок и пол нижнего.
-const SAG: f32 = 1.0 * FOOT - STOREY;
+pub(crate) const SAG: f32 = 1.0 * FOOT - STOREY;
 /// Верх дверного и оконного проёма.
 pub const DOOR: f32 = 7.0 * FOOT;
 /// Подоконник.
@@ -600,9 +600,7 @@ pub fn build(size: [f32; 2], storeys: &[Storey]) -> Scene3d {
         // На рельефе пол — сетка высот (кручи — своей картинкой), выше первого этажа — плита
         // там, где пол есть, иначе плита во всю карту.
         let mut prims = Vec::new();
-        // Самая глубокая яма верхнего этажа не доходит до пола нижнего.
-        let sunk = st.ground.relief.as_ref().filter(|_| k > 0).map(|f| Field { data: f.data.iter().map(|v| v.max(SAG)).collect(), ..*f });
-        let relief = sunk.as_ref().or(st.ground.relief.as_ref());
+        let relief = st.ground.relief.as_ref();
         match (relief, st.cover.as_ref().filter(|_| k > 0)) {
             (Some(f), cover) => {
                 let cliff = st.ground.cliff.as_ref().map(|p| {
@@ -1628,10 +1626,10 @@ mod tests {
     }
 
     #[test]
-    fn an_upper_floor_with_pits_keeps_its_holes_and_never_sags_through_the_ceiling() {
-        // Дыра над маршем x 3..5, y 1..4; яма глубже этажа в другом углу и мелкая у самой дыры.
+    fn an_upper_floor_with_pits_keeps_its_holes() {
+        // Дыра над маршем x 3..5, y 1..4; яма в другом углу и мелкая у самой дыры.
         let cover = Cover { w: 32, h: 24, per: 4.0, data: (0..32 * 24).map(|k| !((12..20).contains(&(k % 32)) && (4..16).contains(&(k / 32)))).collect() };
-        let pits = Field { w: 33, h: 25, step: 0.25, data: (0..33 * 25).map(|k| if (24..30).contains(&(k % 33)) && (10..20).contains(&(k / 33)) { -4.0 } else if (4..11).contains(&(k % 33)) { -0.2 } else { 0.0 }).collect() };
+        let pits = Field { w: 33, h: 25, step: 0.25, data: (0..33 * 25).map(|k| if (24..30).contains(&(k % 33)) && (10..20).contains(&(k / 33)) { -1.0 } else if (4..11).contains(&(k % 33)) { -0.2 } else { 0.0 }).collect() };
         let mut up = storey(Vec::new(), Vec::new());
         up.cover = Some(cover.clone());
         up.ground.relief = Some(pits.clone());
@@ -1648,8 +1646,6 @@ mod tests {
             assert!(hits(&f2, p), "пол в {p:?}");
         }
         assert!(f2.iter().all(faces_follow_normals));
-        let lowest = |f: &[Mesh]| f.iter().flat_map(|m| &m.v).map(|v| v.p[1]).fold(f32::MAX, f32::min);
-        assert!(lowest(&f2) > 0.1 && lowest(&f1) < -3.9, "{} и {}", lowest(&f2), lowest(&f1));
     }
 
     #[test]

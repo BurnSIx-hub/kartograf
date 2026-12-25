@@ -91,6 +91,11 @@ impl Mask {
         Self { w, h, nx, chunks: vec![Chunk::Fill(v); nx * ny], touched: vec![0; (nx * ny).div_ceil(64)], stamp: AtomicU64::new(0), gens: (0..nx * ny).map(|_| AtomicU64::new(0)).collect() }
     }
 
+    /// Сколько занимает список кусков — он у каждой копии свой.
+    pub fn list_bytes(&self) -> usize {
+        self.chunks.len() * (size_of::<Chunk>() + size_of::<AtomicU64>())
+    }
+
     /// Пустая маска `w × h` точек.
     pub fn new(w: usize, h: usize) -> Self {
         Self::filled(w, h, 0)

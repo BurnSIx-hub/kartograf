@@ -55,9 +55,9 @@ impl App {
                 self.cam.zoom_at(rect, p, WHEEL_STEP.powf(notches));
             } else if notches != 0.0 && self.tool == Tool::Scatter {
                 self.scatter.radius = (self.scatter.radius * 1.25f32.powf(notches)).clamp(0.25, 10.0);
-            } else if notches != 0.0 && small {
+            } else if notches != 0.0 && small && !self.pouring {
                 self.size_dents(1.25f32.powf(notches));
-            } else if notches != 0.0 && brush {
+            } else if notches != 0.0 && brush && !small {
                 self.brush.radius = (self.brush.radius * 1.25f32.powf(notches)).clamp(0.25, 10.0);
             } else if notches != 0.0 && self.tool == Tool::Object && shift {
                 self.cycle_object(if notches > 0.0 { -1 } else { 1 });

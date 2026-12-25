@@ -640,6 +640,12 @@ pub struct App {
     /// Лужи до череды правок ползунком (см. [`small_relief::PoolsWas`]).
     pools_was: Option<small_relief::PoolsWas>,
     dents_stroke: Option<crate::dents::Stroke>,
+    /// Отменённое и «изменена» до мазка: вышел впустую — вернуть.
+    dents_before: Option<(Vec<history::Step>, bool)>,
+    /// Ползунок рельефа, который сейчас ведут.
+    slide: small_relief::Slide,
+    /// Где на экране ползунок уровня и «Вылить» — для самопроверки.
+    pub pour_rects: [Rect; 2],
     dents_gl: crate::dents_gl::Painter,
     /// Подобранная голая земля по этажам: отпечаток пола и ключи картинок.
     dents_auto: std::collections::HashMap<usize, (u64, [String; 2])>,
@@ -1027,6 +1033,9 @@ impl App {
             pour_at: None,
             pools_was: None,
             dents_stroke: None,
+            dents_before: None,
+            slide: Default::default(),
+            pour_rects: [Rect::NOTHING; 2],
             dents_gl: Default::default(),
             dents_auto: Default::default(),
             ref_pics: Default::default(),

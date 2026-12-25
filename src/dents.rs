@@ -557,6 +557,8 @@ impl Dents {
         let k = FINE as u32;
         let mut out = self.resized(|m| m.cropped(w * k, h * k, x0 * k, y0 * k));
         out.pools.iter_mut().for_each(|p| p.at = [p.at[0] - x0 as f32, p.at[1] - y0 as f32]);
+        // От лужи за краем куска остался разве что сырой берег.
+        out.pools.retain(|p| p.area() > 0.0);
         out
     }
 
@@ -968,10 +970,15 @@ pub fn ground_print(m: &Map) -> u64 {
     for c in m.terrain.iter().chain(&m.room_floor) {
         (c.material, c.mask.stamp()).hash(&mut h);
     }
+    // Точек у дорог города сотни тысяч, а отпечаток нужен каждый кадр: их — простым перемножением.
+    let mut roads = m.paths.len() as u64;
+    let mut add = |v: u64| roads = (roads.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for p in &m.paths {
-        (p.material, p.width.to_bits(), p.points.len()).hash(&mut h);
-        p.points.iter().for_each(|p| p.map(f32::to_bits).hash(&mut h));
+        add((p.material as u64) << 32 | p.width.to_bits() as u64);
+        add(p.points.len() as u64);
+        p.points.iter().for_each(|p| add((p[0].to_bits() as u64) << 32 | p[1].to_bits() as u64));
     }
+    roads.hash(&mut h);
     for x in &m.materials {
         x.name.hash(&mut h);
         (x.live as u8).hash(&mut h);
@@ -1040,6 +1047,16 @@ pub fn ground(map: &Map, [x0, y0]: [usize; 2], [w, h]: [usize; 2], step: usize) 
     for p in &map.paths {
         let what = of(p.material);
         let hw = p.width / 2.0;
+        // Далёкая дорога: гладкую линию по ней и строить незачем. Дальше длины отрезка между
+        // точками линия от них не уходит.
+        let long = p.points.windows(2).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).fold(0.0, f32::max) + hw + 0.5;
+        let span = |a: usize, o: usize, n: usize| {
+            let (lo, hi) = p.points.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[a]), h.max(p[a])));
+            lo - long < (o + n * step) as f32 / res && hi + long > o as f32 / res
+        };
+        if !span(0, x0, w) || !span(1, y0, h) {
+            continue;
+        }
         for s in p.curve().windows(2) {
             let cl = |v: f32, o: usize, n: usize| (((v * res - o as f32) / step as f32).floor().max(0.0) as usize).min(n);
             let (lo, hi) = ([s[0][0].min(s[1][0]) - hw - 0.3, s[0][1].min(s[1][1]) - hw - 0.3], [s[0][0].max(s[1][0]) + hw + 0.3, s[0][1].max(s[1][1]) + hw + 0.3]);
@@ -1093,6 +1110,26 @@ mod tests {
     fn style_at(d: &Dents, x: f32, y: f32) -> Style {
         let k = d.whose.as_ref().map_or(0, |m| m.get((x * PER as f32) as isize, (y * PER as f32) as isize));
         if k == 0 { Style::new(d.look, d.soil.clone()) } else { d.styles[k as usize - 1].clone() }
+    }
+
+    #[test]
+    fn a_road_counts_the_same_in_a_spot_as_on_the_whole_map() {
+        // Дороги, до которых от места далеко, не считаются вовсе — и это не должно быть видно.
+        let mut m = Map::new(24, 24);
+        let stone = m.materials.iter().position(|x| matches!(&x.paint, crate::map::Paint::Texture(t) if t.contains("cobble"))).unwrap_or(1);
+        for (k, points) in [vec![[2.0, 2.0], [20.0, 3.0], [21.0, 20.0]], vec![[1.0, 22.0], [2.0, 6.0], [3.0, 22.0], [23.0, 21.0]], vec![[12.0, 0.0], [12.0, 24.0]]].into_iter().enumerate() {
+            m.paths.push(crate::map::Path { points, width: 0.6 + k as f32, ..crate::map::Path::template(stone) });
+        }
+        let (w, h) = (m.rooms.w, m.rooms.h);
+        let all = ground(&m, [0, 0], [w, h], 1);
+        for y in (0..h).step_by(3) {
+            for x in 0..w {
+                assert_eq!(ground(&m, [x, y], [1, 1], 1).land[..], all.land[(y * w + x) * 4..][..4], "точка {x}, {y}");
+            }
+        }
+        let was = ground_print(&m);
+        m.paths[1].points[2][0] += 0.01;
+        assert_ne!(was, ground_print(&m), "дорогу подвинули");
     }
 
     #[test]

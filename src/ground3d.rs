@@ -11,7 +11,7 @@
 
 use crate::map::{Map, Prop, Segment};
 use crate::platform::{self, Stair, StairGeo, TREAD};
-use crate::scene3d::{Block, Cover, Field, Ground, Picture, STOREY, Skin, Top};
+use crate::scene3d::{Block, Cover, Field, Ground, Picture, SAG, STOREY, Skin, Top};
 
 /// Видимая ширина стенки помоста → его настоящая высота: ступень на карте — 0,08 клетки
 /// стенки, на деле — 0,12 (7 дюймов); помост в пять ступеней — 0,6 клетки (3 фута).
@@ -53,13 +53,14 @@ pub fn over_flight(map: &Map, below: &Map, skip: &dyn Fn(&Prop) -> bool) -> std:
     above.into_iter().filter(|(p, _)| under.iter().any(|(q, _)| (q.pos[0] - p.pos[0]).hypot(q.pos[1] - p.pos[1]) < 1.0)).flat_map(|(_, parts)| parts).collect()
 }
 
-/// Земля этажа `map` и номера предметов, ставших маршами. `upper` — где пол у этажа выше
+/// Земля этажа `map` и номера предметов, ставших маршами. `high` — этаж не первый: самая глубокая
+/// яма в нём не доходит до пола нижнего. `upper` — где пол у этажа выше
 /// (этажа выше нет — маршей нет). `picture(key)` — картинка предмета для верха марша (нет —
 /// марш без рисунка, цветом); `skip(prop)` — у предмета своя 3D-модель, марш ему не нужен.
-pub fn ground(map: &Map, upper: Option<&Cover>, picture: &dyn Fn(&str) -> Option<Picture>, skip: &dyn Fn(&Prop) -> bool) -> (Ground, Vec<usize>) {
+pub fn ground(map: &Map, high: bool, upper: Option<&Cover>, picture: &dyn Fn(&str) -> Option<Picture>, skip: &dyn Fn(&Prop) -> bool) -> (Ground, Vec<usize>) {
     // Кручи рельефа — серединой полосы кромки обрыва, как бока стен: середина без кромок.
     let cliff = map.relief.as_ref().filter(|r| !r.is_flat()).and_then(|r| picture(&r.face_key())).map(|p| Picture { key: side_key(&p.key), size: [p.size[0], (p.size[1] / 2).max(1)], alpha: false });
-    let mut g = Ground { relief: field(map), blocks: Vec::new(), cliff };
+    let mut g = Ground { relief: field(map, high), blocks: Vec::new(), cliff };
     for pl in &map.platforms {
         let poly = platform::tidy(&pl.points);
         if poly.len() < 3 || pl.height <= 0.0 {
@@ -96,7 +97,7 @@ pub fn ground(map: &Map, upper: Option<&Cover>, picture: &dyn Fn(&str) -> Option
 }
 
 /// Рельеф карты сеткой высот — ярусы вместе с ямами и кочками; ровный — нет.
-fn field(map: &Map) -> Option<Field> {
+fn field(map: &Map, high: bool) -> Option<Field> {
     let tiers = map.relief.as_ref().filter(|r| !r.is_flat());
     let dents = map.dents.as_ref().filter(|d| d.layers().any(|l| !l.power.is_empty()));
     if tiers.is_none() && dents.is_none() {
@@ -132,7 +133,8 @@ fn field(map: &Map) -> Option<Field> {
     if tiers.is_none() && small.is_none() {
         return None;
     }
-    let data = (0..nw * nh).map(|k| tiers.map_or(0.0, |r| r.at(spot(k))) + small.as_ref().map_or(0.0, |s| s[k])).collect();
+    let least = if high { SAG } else { f32::MIN };
+    let data = (0..nw * nh).map(|k| (tiers.map_or(0.0, |r| r.at(spot(k))) + small.as_ref().map_or(0.0, |s| s[k])).max(least)).collect();
     Some(Field { w: nw, h: nh, step, data })
 }
 
@@ -294,7 +296,7 @@ mod tests {
         let mut pl = Platform::new(vec![[3.0, 3.0], [9.0, 3.0], [9.0, 7.0], [3.0, 7.0]], 0.4);
         pl.stairs.push(Stair { at: [6.0, 7.0], width: 2.0, steps: 4, ramp: false });
         m.platforms.push(pl);
-        let (g, _) = ground(&m, None, &none, &no);
+        let (g, _) = ground(&m, false, None, &none, &no);
         let top = 0.4 * RISE;
         assert!((g.at([6.0, 5.0]) - top).abs() < 1e-5);
         assert_eq!(g.at([1.0, 1.0]), 0.0);
@@ -323,7 +325,7 @@ mod tests {
         let mut d = Dents::for_cells(12, 12, Look::default(), String::new());
         d.draw(Brush { dig: Dig::Pit, size: 3.0, depth: 4.0, add: false }, None, &[[6.0, 3.0], [6.0, 9.0]]);
         m.dents = Some(d);
-        let (g, _) = ground(&m, None, &none, &no);
+        let (g, _) = ground(&m, false, None, &none, &no);
         assert!(g.at([5.0, 6.0]) < -0.2, "луг просел: {}", g.at([5.0, 6.0]));
         assert_eq!(g.at([7.0, 6.0]), 0.0, "вода ровная");
     }
@@ -339,7 +341,7 @@ mod tests {
         d.pour([6.0, 6.0], 0, false, 0.7).unwrap();
         let (at, level) = (d.pools[0].at, d.pools[0].level);
         m.dents = Some(d);
-        let (g, _) = ground(&m, None, &none, &no);
+        let (g, _) = ground(&m, false, None, &none, &no);
         let wet = |p| m.dents.as_ref().unwrap().pool_at(p).is_some();
         let spots: Vec<[f32; 2]> = (0..40).map(|k| [4.0 + k as f32 * 0.1, 6.0]).filter(|&p| wet([p[0] - 0.3, 6.0]) && wet([p[0] + 0.3, 6.0])).collect();
         assert!(spots.len() > 10 && level < -0.05, "{} точек, уровень {level}", spots.len());
@@ -349,11 +351,25 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_pit_upstairs_holds_things_on_its_floor() {
+        use crate::dents::{Brush, Dents, Dig, Look};
+        let mut m = map(12, 12);
+        let grass = m.materials.iter().position(|x| matches!(&x.paint, crate::map::Paint::Texture(t) if t == "builtin:grass_green"));
+        m.paint_rect(crate::map::Layer::Floor, (0, 0), (11, 11), grass);
+        let mut d = Dents::for_cells(12, 12, Look::default(), String::new());
+        d.draw(Brush { dig: Dig::Pit, size: 5.0, depth: 10.0, add: false }, None, &[[6.0, 6.0]]);
+        m.dents = Some(d);
+        let at = |high| ground(&m, high, None, &none, &no).0.at([6.0, 6.0]);
+        assert!(at(false) < SAG - 0.05 && at(true) == SAG, "внизу {}, наверху {}", at(false), at(true));
+        const { assert!(SAG + STOREY > 0.1, "дно верхней ямы выше пола нижнего этажа") };
+    }
+
+    #[test]
     fn a_tier_inside_a_tier_stands_on_it() {
         let mut m = map(12, 12);
         m.platforms.push(Platform::new(vec![[2.0, 2.0], [10.0, 2.0], [10.0, 10.0], [2.0, 10.0]], 0.08));
         m.platforms.push(Platform::new(vec![[4.0, 4.0], [8.0, 4.0], [8.0, 8.0], [4.0, 8.0]], 0.08));
-        let (g, _) = ground(&m, None, &none, &no);
+        let (g, _) = ground(&m, false, None, &none, &no);
         assert!((g.at([6.0, 6.0]) - 2.0 * 0.08 * RISE).abs() < 1e-5);
         assert!((g.blocks[1].base - 0.08 * RISE).abs() < 1e-5, "бока второго — до верха первого");
         // Ярусы по ступени — шагом.
@@ -366,7 +382,7 @@ mod tests {
         let mut pl = Platform::new(vec![[3.0, 3.0], [9.0, 3.0], [9.0, 7.0], [3.0, 7.0]], 0.4);
         pl.stairs.push(Stair { at: [6.0, 7.0], width: 2.0, steps: 3, ramp: true });
         m.platforms.push(pl);
-        let (g, _) = ground(&m, None, &none, &no);
+        let (g, _) = ground(&m, false, None, &none, &no);
         assert_eq!(g.blocks.len(), 2);
         let run = 3.0 * TREAD;
         let at = |s: f32| g.at([6.0, 7.0 + s]);
@@ -379,7 +395,7 @@ mod tests {
         m.props.push(Prop { asset: "Stairs_Stone_A_2x4".into(), pos: [5.0, 5.0], size: [2.0, 4.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
         // Наверху пол только к югу от марша (y > 7): подъём — на юг, хотя картинка смотрит на север.
         let cover = Cover { w: 10, h: 10, per: 1.0, data: (0..100).map(|k| k / 10 >= 7).collect() };
-        let (g, flights) = ground(&m, Some(&cover), &none, &no);
+        let (g, flights) = ground(&m, false, Some(&cover), &none, &no);
         assert_eq!(flights, vec![0]);
         assert!(g.at([5.0, 6.9]) > STOREY - 0.31 && g.at([5.0, 3.1]) < 0.31, "{} {}", g.at([5.0, 6.9]), g.at([5.0, 3.1]));
         // Снизу до верха — шагами.
@@ -391,7 +407,7 @@ mod tests {
         }
         assert!((feet - STOREY).abs() < 1e-4 && STOREY / 7.0 < STEP);
         // Без этажа выше марша нет.
-        assert!(ground(&m, None, &none, &no).1.is_empty());
+        assert!(ground(&m, false, None, &none, &no).1.is_empty());
     }
 
     #[test]
@@ -400,7 +416,7 @@ mod tests {
         // Марш 2×1 с запада на восток (x 4..6), дыра наверху шире: x 3.5..6.5, y 3..7.
         m.props.push(Prop { asset: "Stairs_Stone_A_2x1".into(), pos: [5.0, 5.0], size: [2.0, 1.0], rot: 0.0, scale: 1.0, shadow: None, light: None, canopy: None, layer: None, tint: None, open: None, glow: None, sunk: None, flip: false, inspect: None, ground: false });
         let cover = Cover { w: 48, h: 40, per: 4.0, data: (0..48 * 40).map(|k| !((14..26).contains(&(k % 48)) && (12..28).contains(&(k / 48)))).collect() };
-        let (g, _) = ground(&m, Some(&cover), &none, &no);
+        let (g, _) = ground(&m, false, Some(&cover), &none, &no);
         // От верхней ступени до края пола — площадка чуть ниже пола: нога не проваливается.
         let mut feet = 0.0;
         let mut x = 3.6;
@@ -439,7 +455,7 @@ mod tests {
         let mut m = map(12, 10);
         m.props = vec![stairs("Stairs_Stone_A_2x1", [5.0, 4.5], [2.0, 1.0]), stairs("Stairs_Stone_A_2x1", [5.0, 5.5], [2.0, 1.0])];
         let cover = Cover { w: 48, h: 40, per: 4.0, data: (0..48 * 40).map(|k| !((14..26).contains(&(k % 48)) && (12..28).contains(&(k / 48)))).collect() };
-        let (g, flights) = ground(&m, Some(&cover), &none, &no);
+        let (g, flights) = ground(&m, false, Some(&cover), &none, &no);
         assert_eq!(flights, vec![0, 1]);
         for y in [4.5, 5.5] {
             assert!(g.at([5.9, y]) > STOREY - 0.31 && g.at([4.1, y]) < 0.5, "{} {}", g.at([5.9, y]), g.at([4.1, y]));
@@ -452,7 +468,7 @@ mod tests {
         // Четыре ступени в ряд: пролёт 4 × 2,28 от y = 4 вниз, пол наверху — севернее.
         m.props = steps([4.0, 4.5], 4);
         let cover = Cover { w: 12, h: 12, per: 1.0, data: (0..144).map(|k| k / 12 < 4).collect() };
-        let (g, flights) = ground(&m, Some(&cover), &none, &no);
+        let (g, flights) = ground(&m, false, Some(&cover), &none, &no);
         assert_eq!(flights.len(), 48);
         for x in [3.7, 5.5, 7.3] {
             assert!(g.at([x, 4.1]) > STOREY - 0.31 && g.at([x, 6.2]) < 0.31, "{x}: {} {}", g.at([x, 4.1]), g.at([x, 6.2]));

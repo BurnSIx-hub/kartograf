@@ -67,6 +67,30 @@ pub(super) struct PoolsWas {
     after: Vec<Pool>,
 }
 
+/// Ползунок, что правит карту: пока его ведут или пишут в нём число — это одна правка.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Slide {
+    #[default]
+    Idle,
+    /// Шаг отмены у этого ползунка уже есть.
+    On(&'static str),
+    /// Посреди движения всё отменили: до отпускания мыши ползунок молчит.
+    Off,
+}
+
+/// Ползунок от 0 до 1. Число приходит и не круглым — от уровня воды, от ИИ, — а сам ползунок
+/// округлил бы его и принял это за правку. `true` — двинул его человек.
+fn hundredths(ui: &mut egui::Ui, v: &mut f32, text: &str) -> (bool, egui::Response) {
+    let shown = (*v * 100.0).round() / 100.0;
+    let mut now = shown;
+    let r = ui.add(egui::Slider::new(&mut now, 0.0..=1.0).fixed_decimals(2).text(text));
+    let moved = (now - shown).abs() > 1e-4;
+    if moved {
+        *v = now;
+    }
+    (moved, r)
+}
+
 /// Картинка пола материалом, как он ложится с полки.
 fn plain(key: &str) -> Material {
     Material { name: library::label(key), paint: Paint::Texture(key.to_owned()), vary: false, live: map::Live::Auto, rot: 0.0 }
@@ -185,7 +209,11 @@ impl App {
         if brush.dig == Dig::Level && self.map.dents.as_ref().is_none_or(|d| d.untouched()) {
             return;
         }
+        // Мазок может выйти пустым: тогда и отменённое вернётся, и карта не «изменена».
+        self.end_dents();
+        let before = (std::mem::take(&mut self.redo), self.dirty);
         self.checkpoint();
+        self.dents_before = Some(before);
         let mut d = self.map.dents.take().unwrap_or_else(|| self.new_dents());
         d.lay_on(&self.map);
         let own = self.dents_next.then(|| Style::new(self.dents_look, self.dents_soil.clone()));
@@ -208,10 +236,16 @@ impl App {
     pub(super) fn end_dents(&mut self) {
         self.stroke_last = None;
         let Some(s) = self.dents_stroke.take() else { return };
+        let before = self.dents_before.take();
         let Some(d) = self.map.dents.as_mut().filter(|d| s.fits(d)) else { return };
+        // Карту могли сохранить посреди мазка: конец его в файл не попал.
+        self.dirty = true;
         // Мазок впустую — отменять нечего: его шаг, а он последний, снимается.
         if !s.end(d) {
             self.undo.pop();
+            if let Some(before) = before {
+                (self.redo, self.dirty) = before;
+            }
         }
         self.drop_flat_dents();
         self.rev += 1;
@@ -226,7 +260,26 @@ impl App {
         ui.separator();
     }
 
+    /// Ползунок `name` сдвинули: первый раз за движение — шаг отмены. `false` — не слушать его:
+    /// посреди движения всё отменили.
+    fn slide_step(&mut self, name: &'static str) -> bool {
+        match self.slide {
+            Slide::Off => false,
+            Slide::On(n) if n == name => true,
+            _ => {
+                self.checkpoint();
+                self.slide = Slide::On(name);
+                true
+            }
+        }
+    }
+
     pub(super) fn dents_panel(&mut self, ui: &mut egui::Ui) {
+        let (pressed, held) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.any_down() || i.pointer.any_released()));
+        let writing = ui.memory(|m| m.focused().is_some());
+        if pressed || !held && (!writing || self.slide == Slide::Off) {
+            self.slide = Slide::Idle;
+        }
         self.relief_switch(ui);
         ui.horizontal_wrapped(|ui| {
             for dig in Dig::ALL {
@@ -260,7 +313,13 @@ impl App {
             Dig::Level => None,
         };
         if let Some(text) = depth {
-            ui.add(egui::Slider::new(&mut b.depth, b.dig.depths()).fixed_decimals(1).text(text));
+            // Колеям глубоко не бывает, а у ямы её глубина остаётся.
+            let own = b.depth.clamp(*b.dig.depths().start(), *b.dig.depths().end());
+            let mut now = own;
+            ui.add(egui::Slider::new(&mut now, b.dig.depths()).fixed_decimals(1).text(text));
+            if (now - own).abs() > 1e-3 {
+                b.depth = now;
+            }
         }
         ui.separator();
 
@@ -282,8 +341,7 @@ impl App {
                 }
             }
         });
-        let mut started = false;
-        let mut stepped = false;
+        let mut slid = None;
         for (v, text, hint) in [
             (&mut look.slope, "склоны", "Слева крутые, справа пологие"),
             (&mut look.rag, "рваный край", ""),
@@ -292,20 +350,25 @@ impl App {
             (&mut look.lip, "валик по краю", "Выброшенная из ямы земля"),
             (&mut look.shade, "тени", ""),
         ] {
-            let r = ui.add(egui::Slider::new(v, 0.0..=1.0).fixed_decimals(2).text(text));
-            started |= r.drag_started();
-            stepped |= r.changed() && !r.dragged();
+            let (moved, r) = hundredths(ui, v, text);
+            if moved {
+                slid = Some(text);
+            }
             if !hint.is_empty() {
                 r.on_hover_text(hint);
             }
         }
         // Вид следующих мазков на карте ничего не меняет — и отменять нечего; и вид ям, которых нет.
         let shown = !self.dents_next && (self.map.dents.is_some() || picked && look.wave > 0.0);
-        if shown && (picked || started || (stepped && look != was)) {
-            self.checkpoint();
-        }
-        if picked || look != was {
-            self.choose_dents_look(look, picked);
+        if picked {
+            if shown {
+                self.checkpoint();
+            }
+            self.choose_dents_look(look, true);
+        } else if let Some(name) = slid
+            && (!shown || self.slide_step(name))
+        {
+            self.choose_dents_look(look, false);
         }
 
         ui.horizontal(|ui| {
@@ -323,13 +386,9 @@ impl App {
         });
 
         ui.separator();
-        let was = self.dents_look();
-        let mut look = was;
-        let r = ui.add(egui::Slider::new(&mut look.wave, 0.0..=1.0).fixed_decimals(2).text("неровность всей земли"));
-        if r.drag_started() || (r.changed() && !r.dragged()) {
-            self.checkpoint();
-        }
-        if look != was {
+        let mut look = self.dents_look();
+        let (moved, r) = hundredths(ui, &mut look.wave, "неровность всей земли");
+        if moved && self.slide_step("неровность") {
             self.set_dents_look(look, false);
         }
         r.on_hover_text("И там, где кистью не водили. В домах, на воде и на досках её нет");
@@ -337,6 +396,9 @@ impl App {
     }
 
     fn dents_failure(&self, ui: &mut egui::Ui) {
+        if self.dents_gl.dry() {
+            ui.colored_label(Color32::from_rgb(255, 150, 120), "Видеокарта не смогла нарисовать воду в ямах. Поможет свежий драйвер.");
+        }
         if self.dents_failed() {
             ui.colored_label(Color32::from_rgb(255, 150, 120), "Видеокарта не смогла нарисовать мелкий рельеф. Поможет свежий драйвер.");
         }
@@ -349,28 +411,25 @@ impl App {
             }
         });
         let chosen = self.poured();
-        let was = chosen.map_or(self.pour_part, |k| self.map.dents.as_ref().map_or(0.0, |d| d.pools[k].part()));
-        let mut part = was;
-        let r = ui.add(egui::Slider::new(&mut part, 0.0..=1.0).fixed_decimals(2).text("уровень"));
-        if r.drag_started() || (r.changed() && !r.dragged()) {
-            // Ползунок ведут, а шаг отмены один.
-            if chosen.is_some() {
-                self.checkpoint();
-            }
-        }
-        if r.changed() {
+        let mut part = chosen.map_or(self.pour_part, |k| self.map.dents.as_ref().map_or(0.0, |d| d.pools[k].part()));
+        let (moved, r) = hundredths(ui, &mut part, "уровень");
+        if moved && (chosen.is_none() || self.slide_step("уровень")) {
             self.set_pour_part(part);
         }
+        self.pour_rects = [r.rect, Rect::NOTHING];
         r.on_hover_text("Слева лужа на дне, справа до краёв. Меняет последнюю яму, по которой щёлкнули");
-        if let Some((d, k)) = self.map.dents.as_ref().zip(chosen) {
+        // Два пруда могли слиться в один — номер у него уже другой.
+        if let Some((d, k)) = self.map.dents.as_ref().zip(self.poured()) {
             let p = &d.pools[k];
             ui.label(format!("Глубина {} фт", format!("{:.1}", (p.level - p.low) * dents::FT).replace('.', ",")));
-            if ui.button("Вылить").clicked() {
+            let r = ui.button("Вылить");
+            self.pour_rects[1] = r.rect;
+            if r.clicked() {
                 self.checkpoint();
                 self.drain(p_at(&self.map, k));
             }
         } else {
-            ui.label("Щелчок по яме нальёт её.");
+            ui.label("Щелчок по яме нальёт в неё.");
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -405,8 +464,8 @@ impl App {
 
     fn drain(&mut self, p: [f32; 2]) {
         if let Some(d) = &mut self.map.dents {
+            // Место остаётся выбранным: вернут отменой — ползунок снова её.
             d.pools.retain(|o| !o.covers(p));
-            self.pour_at = None;
             self.rev += 1;
         }
     }
@@ -416,6 +475,13 @@ impl App {
     pub fn pour_picture(&self, what: Pour) -> (String, bool) {
         let own = &self.pour_pictures[what as usize];
         if own.is_empty() { (auto_liquid(&self.map, &self.library.assets, what), false) } else { (own.clone(), true) }
+    }
+
+    /// Картинка материалом, который и правда жидкость: на карте она может быть оживлена руками, и
+    /// по самой картинке этого не узнать.
+    pub(super) fn liquid(&self, key: &str) -> Material {
+        let live = |m: &&Material| matches!(&m.paint, Paint::Texture(t) if t == key) && Pour::of(m).is_some();
+        self.map.materials.iter().find(live).cloned().unwrap_or_else(|| plain(key))
     }
 
     /// Жидкость с полки или пипеткой: ею и нальётся следующая яма. `false` — это не жидкость.
@@ -458,8 +524,11 @@ impl App {
         let mut map = self.map.clone();
         // Другая жидкость в налитой яме стоит там же, где прежняя.
         let part = there.map_or(self.pour_part, |t| t.1);
-        let made = map.material_index(plain(&key)).and_then(|m| {
-            let mut d = map.dents.take()?;
+        let Some(m) = map.material_index(self.liquid(&key)) else {
+            self.notice = Some("В карте уже 255 материалов, жидкость не добавить".to_owned());
+            return false;
+        };
+        let made = map.dents.take().and_then(|mut d| {
             d.lay_on(&map);
             let k = d.pour(w, m as u8, own, part)?;
             let at = d.pools[k].at;
@@ -477,12 +546,12 @@ impl App {
         true
     }
 
-    /// Видеокарта не собрала шейдер мелкого рельефа.
     /// Сколько раз рельеф нарисован на экране (для самопроверки).
     pub fn dents_shown(&self) -> usize {
         self.dents_gl.shown()
     }
 
+    /// Видеокарта не собрала шейдер мелкого рельефа.
     pub fn dents_failed(&self) -> bool {
         self.dents_gl.broken()
     }

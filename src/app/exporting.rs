@@ -702,7 +702,7 @@ impl App {
             let rects = house_map.roofs.len();
             let p = e.px as f32;
             // 3D: земля этажа под крышами и предметами — рельеф и помосты (марши здесь не нужны).
-            let ground3d = (e.three_d && !chunk).then(|| crate::ground3d::ground(map, None, &|_| None, &|_| true).0);
+            let ground3d = (e.three_d && !chunk).then(|| crate::ground3d::ground(map, k > 0, None, &|_| None, &|_| true).0);
             // Скат — через наружный край стен этажа.
             let wall = storey_style(map).width / 2.0;
             // Порядок тайлов — порядок в редакторе: крыши по контуру, над ними прямоугольные
@@ -1410,7 +1410,7 @@ impl App {
             // Земля: рельеф, помосты, марши к этажу выше. Лестница со своей 3D-моделью — моделью.
             let picture = |key: &str| self.textures.rgba(key).ok().map(|img| crate::scene3d::Picture { key: key.to_owned(), size: [img.width(), img.height()], alpha: false });
             let upper = if k + 1 < n { covers.get(k + 1).and_then(|c| c.as_ref()) } else { None };
-            let (ground, up) = crate::ground3d::ground(map, upper, &picture, &has_model);
+            let (ground, up) = crate::ground3d::ground(map, k > 0, upper, &picture, &has_model);
             // Рисунок лестницы на ступенях — на сплошной подложке: вырез по прозрачности съел бы ступени.
             for b in &ground.blocks {
                 if let Some(sk) = &b.skin
@@ -1544,7 +1544,7 @@ pub(super) fn floor_bound(map: &Map, view3d: bool, three_d: bool) -> std::collec
     if flats.is_empty() || view3d {
         return flats.into_iter().collect();
     }
-    let ground = three_d.then(|| crate::ground3d::ground(map, None, &|_| None, &|_| true).0).filter(|g| g.relief.is_some() || !g.blocks.is_empty());
+    let ground = three_d.then(|| crate::ground3d::ground(map, false, None, &|_| None, &|_| true).0).filter(|g| g.relief.is_some() || !g.blocks.is_empty());
     let order = |i: usize| (map.props[i].layer(), i);
     // Рамка по осям — первой: на огромной карте таких пар миллионы.
     let shape = |i: usize| {

@@ -225,7 +225,6 @@ void main() {
         if (n >= 0 && l.g > 0.0) { lo2 = mix(lo, 0.5, 0.35); hi2 = mix(hi, 0.5, 0.35); }
         float s = smoothstep(lo2, hi2, t);
         if (l.g > 0.0) s = mix(s, smoothstep(0.02, 1.15, t) * 1.12, (0.35 + 0.65 * slope) * (n < 0 ? 1.0 : 0.5));
-        h += l.g * s * swelling;
         sunk += l.g * s;
         rest += l.g * (smoothstep(lo, hi, calm) - s);
         if (l.g > 0.0) continue;
@@ -239,6 +238,12 @@ void main() {
         float x = clamp((t - lo) / (hi + 0.2 - lo), 0.0, 1.0);
         steep += 1.4 * abs(l.g) * 6.0 * x * (1.0 - x) / (hi - lo) * length(up);
     }
+    // Дальше предела (`LIMIT` в dents.rs) слои не копают, даже когда ложатся внахлёст.
+    float past = sunk - clamp(sunk, -2.0, 2.24);
+    sunk -= past;
+    dug += min(past, 0.0);
+    if (past != 0.0) rest = 0.0;
+    h += sunk * swelling;
     // Общая неровность: пологие волны и редкие вмятинки.
     float amount = f.b * 2.7 + wave;
     vec2 rough = swell(p);
@@ -721,9 +726,10 @@ impl Gpu {
         // Запас вокруг: тень и свет берут высоту соседей и за краем видимого.
         let pad = ((frame.reach * ppc).ceil() as i32).min(if frame.tall { 900 } else { 700 }).min((self.most - (x1 - x0).max(y1 - y0)) / 2).max(4);
         let blur = (ppc / 8.0).log2().max(0.0);
-        // Копия экрана — тоже с запасом: иначе у края не с чем сравнить светлоту.
-        let (cx0, cy0) = ((x0 - pad).max(0), (y0 - pad).max(0));
-        let (cx1, cy1) = ((x1 + pad).min(sw), (y1 + pad).min(sh));
+        // Копия экрана — тоже с запасом: иначе у края не с чем сравнить светлоту. Но не дальше
+        // холста: за ним панели, и край земли светлел бы от них.
+        let (cx0, cy0) = ((x0 - pad).max(clip.left_px).max(0), (y0 - pad).max(clip.from_bottom_px).max(0));
+        let (cx1, cy1) = ((x1 + pad).min(clip.left_px + clip.width_px).min(sw), (y1 + pad).min(clip.from_bottom_px + clip.height_px).min(sh));
         // Сетка размытия привязана к карте: при сдвиге карты край ямы не дрожит.
         let ax = ((base[0] * ppc).round() as i32 + cx0).rem_euclid(ALIGN);
         let ay = (cy0 - (base[1] * ppc).round() as i32).rem_euclid(ALIGN);
@@ -1211,6 +1217,8 @@ pub struct Scene<'a> {
 pub struct Painter {
     gpu: Arc<Mutex<Option<Gpu>>>,
     broken: Arc<AtomicBool>,
+    /// Не собралась только вода.
+    dry: Arc<AtomicBool>,
     shown: Arc<AtomicUsize>,
     windows: HashMap<usize, (u64, Arc<Mutex<Window>>)>,
 }
@@ -1222,6 +1230,10 @@ impl Painter {
     /// Шейдер не собрался (старый видеодрайвер): рельефа на карте не видно.
     pub fn broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
+    }
+
+    pub fn dry(&self) -> bool {
+        self.dry.load(Ordering::Relaxed)
     }
 
     pub fn shown(&self) -> usize {
@@ -1257,7 +1269,7 @@ impl Painter {
         let slot = |k: usize| scene.slots.get(k).copied().unwrap_or(0) as f32;
         let looks = all.iter().map(|l| [l.slope, l.rag, l.bare, l.stones]).chain(all.iter().enumerate().map(|(k, l)| [l.lip, l.shade, slot(k), 0.0])).collect();
         let frame = Frame { looks, wave: all[0].wave, layers: d.over.len(), tall: d.tall(), range: range(d), reach: reach(d), origin: scene.origin, scale: scene.scale, rect, sun: scene.sun, soils: scene.soils, pools: scene.pools, liquids: scene.liquids };
-        let (gpu, broken, shown) = (self.gpu.clone(), self.broken.clone(), self.shown.clone());
+        let (gpu, broken, dry, shown) = (self.gpu.clone(), self.broken.clone(), self.dry.clone(), self.shown.clone());
         let callback = egui_glow::CallbackFn::new(move |info, gl_painter| {
             let gl = gl_painter.gl();
             let (Ok(mut gpu), Ok(mut win)) = (gpu.lock(), window.lock()) else { return };
@@ -1277,10 +1289,14 @@ impl Painter {
             let soils: Option<Vec<_>> = frame.soils.iter().map(|s| Some([gl_painter.texture(s.soil.0)?, gl_painter.texture(s.frost.0)?])).collect();
             let liquids: Option<Vec<_>> = frame.liquids.iter().map(|l| gl_painter.texture(l.picture.0)).collect();
             let (Some(g), Some(soils), Some(liquids)) = (gpu.as_mut(), soils, liquids) else { return };
-            if g.liquid.is_none() && !liquids.is_empty() {
+            if g.liquid.is_none() && !liquids.is_empty() && !dry.load(Ordering::Relaxed) {
                 match unsafe { program(gl, LIQUID) } {
                     Ok(p) => g.liquid = Some(p),
-                    Err(e) => return fail(e),
+                    // Сами ямы видны и без воды в них.
+                    Err(e) => {
+                        eprintln!("вода в ямах не рисуется: {e}");
+                        dry.store(true, Ordering::Relaxed);
+                    }
                 }
             }
             unsafe { g.draw(gl, &mut win, &frame, &info, gl_painter.intermediate_fbo(), &soils, &liquids) };

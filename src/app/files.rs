@@ -24,7 +24,7 @@ impl App {
         self.drag_from = None;
         self.moving = None;
         self.stroke_last = None;
-        self.dents_stroke = None;
+        (self.dents_stroke, self.dents_before) = (None, None);
         (self.pour_at, self.pools_was) = (None, None);
         // Вид ям — с открытой карты; где их нет — обычный, а не с прошлой карты.
         (self.dents_look, self.dents_soil) = self.map.dents.as_ref().map_or_else(Default::default, |d| (d.look, d.soil.clone()));

@@ -9,7 +9,9 @@ const HISTORY_BYTES: usize = 1 << 30;
 /// картой — их не считать.
 fn step_weight(m: &Map) -> usize {
     use std::mem::size_of;
-    m.props.len() * size_of::<Prop>() + m.walls.iter().map(|w| size_of::<Wall>() + w.points.len() * 8).sum::<usize>() + m.portals.len() * size_of::<Portal>() + m.paths.iter().map(|p| p.points.len() * 8 + 64).sum::<usize>()
+    // У маски и пустой есть список кусков: на карте 1000×1000 он в сотни килобайт, а у каждой лужи маска своя.
+    let lists = m.dents.iter().flat_map(|d| d.masks().map(|(_, m)| m).chain(d.pools.iter().map(|p| &p.shore))).map(Mask::list_bytes).sum::<usize>();
+    lists + m.props.len() * size_of::<Prop>() + m.walls.iter().map(|w| size_of::<Wall>() + w.points.len() * 8).sum::<usize>() + m.portals.len() * size_of::<Portal>() + m.paths.iter().map(|p| p.points.len() * 8 + 64).sum::<usize>()
 }
 
 /// Шаг отмены: этаж, каким он был, и настройки сцены на всех — правка одного этажа меняет их и у других.
@@ -24,6 +26,7 @@ impl App {
     pub fn checkpoint(&mut self) {
         // Посреди мазка ямы пришла другая правка: мазок закончен — у него шаг отмены свой.
         self.end_dents();
+        self.slide = Default::default();
         // В пачке правок (`batch`) этаж запоминается один раз — до первой правки.
         if let Some(seen) = &mut self.batch {
             if seen.contains(&self.level) {
@@ -62,6 +65,7 @@ impl App {
 
     pub fn undo(&mut self) {
         self.end_dents();
+        self.still_slide();
         if let Some(step) = self.undo.pop() {
             let back = self.take_step(step);
             self.redo.push(back);
@@ -70,9 +74,17 @@ impl App {
 
     pub fn redo(&mut self) {
         self.end_dents();
+        self.still_slide();
         if let Some(step) = self.redo.pop() {
             let back = self.take_step(step);
             self.undo.push(back);
+        }
+    }
+
+    /// Отменили, не отпустив ползунок: иначе он тут же вернул бы отменённое.
+    fn still_slide(&mut self) {
+        if self.slide != small_relief::Slide::Idle {
+            self.slide = small_relief::Slide::Off;
         }
     }
 
@@ -203,6 +215,7 @@ impl App {
         }
         self.level = self.level.min(self.levels.len() - 1);
         self.map = self.levels[self.level].clone();
+        self.pour_at = None;
         self.undo.clear();
         self.redo.clear();
         self.sel = None;
@@ -229,6 +242,10 @@ impl App {
         self.wall_join = None;
         self.path_draft.clear();
         self.moving = None;
+        // Вид ям вернулся прежний — и следующим мазкам он тоже, если не выбран для них нарочно.
+        if let Some(d) = self.map.dents.as_ref().filter(|_| !self.dents_next) {
+            (self.dents_look, self.dents_soil) = (d.look, d.soil.clone());
+        }
         self.touch();
     }
 

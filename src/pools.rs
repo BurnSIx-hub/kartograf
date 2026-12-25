@@ -5,7 +5,7 @@
 //! Земля здесь та же, что на экране: высота повторяет шейдер ([`crate::dents_gl`]), только без
 //! травинок и камешков, — иначе берег не совпал бы с нарисованной ямой.
 
-use crate::dents::{Dents, Look, PER, ease};
+use crate::dents::{Dents, LIMIT, Look, PER, ease};
 use crate::dents_gl::{Area, coat, owners, part, thin};
 use crate::map::{Live, Map, Material};
 use crate::mask::{CHUNK, Mask, RES};
@@ -76,7 +76,8 @@ pub fn shore_of(v: u8) -> f32 {
 impl Pool {
     pub fn covers(&self, p: [f32; 2]) -> bool {
         let [i, j] = p.map(|v| (v * PER as f32).floor() as isize);
-        self.shore.get(i, j) as f32 >= SHORE
+        // Дно крошечной лужи — у самого берега, а маска — на четверть точки в стороне.
+        self.shore.get(i, j) as f32 >= SHORE || (0..2).all(|a| (p[a] - self.at[a]).abs() < 0.5 / FINE as f32)
     }
 
     /// Накрыта ли точка или стоит у самого берега.
@@ -184,7 +185,7 @@ fn tile(d: &Dents, tx: usize, ty: usize) -> Vec<f32> {
             let wide = mix(0.05, 0.5, look.slope) * mix(0.62, 1.3, smoothstep(0.15, 0.85, side));
             let (lo, hi) = ((0.5 - wide).max(0.015), (0.5 + wide).min(0.99));
             let (frayed, swelling) = if look.rag > 0.0 { (look.rag * fbm(x / 0.5, y / 0.5, 57) * 0.16, 1.0 + 0.22 * fbm(x / 0.8, y / 0.8, 83) * look.rag) } else { (0.0, 1.0) };
-            let mut h = 0.0;
+            let (mut h, mut lip) = (0.0, 0.0);
             for (n, l) in layers.iter().enumerate() {
                 let (r, g) = (at(&l[0]), at(&l[1]));
                 if r <= 0.0 {
@@ -199,10 +200,11 @@ fn tile(d: &Dents, tx: usize, ty: usize) -> Vec<f32> {
                 if g > 0.0 {
                     s = mix(s, smoothstep(0.02, 1.15, t) * 1.12, (0.35 + 0.65 * look.slope) * if n == 0 { 1.0 } else { 0.5 });
                 } else if look.lip > 0.0 {
-                    h += look.lip * -g * 0.35 * smoothstep(0.06, 0.3, t) * (1.0 - smoothstep(0.3, 0.52, t)) * (0.6 + 0.6 * noise(x / 0.6, y / 0.6, 91));
+                    lip += look.lip * -g * 0.35 * smoothstep(0.06, 0.3, t) * (1.0 - smoothstep(0.3, 0.52, t)) * (0.6 + 0.6 * noise(x / 0.6, y / 0.6, 91));
                 }
-                h += g * s * swelling;
+                h += g * s;
             }
+            let h = h.clamp(-LIMIT, 1.12 * LIMIT) * swelling + lip;
             let amount = at(&rough) * 2.7 + wave;
             out.push(if amount > 0.0 { h + amount * swell(x, y) } else { h });
         }
@@ -344,13 +346,15 @@ impl<'a> Land<'a> {
 
     /// Путь воды из точки наружу, до нетронутой земли: места, глубже которых до них не было, их
     /// высота и как высоко пришлось подняться оттуда, прежде чем нашлось глубже. `wall` — чужая
-    /// жидкость: сквозь неё не течёт.
-    fn climb(&mut self, from: usize, wall: &dyn Fn(usize) -> bool) -> Vec<(usize, f32, f32)> {
+    /// жидкость: сквозь неё не течёт. Второе — что вокруг нет ни нетронутой земли, ни чужого:
+    /// карту выкопали всю или вырезали из середины озера.
+    fn climb(&mut self, from: usize, wall: &dyn Fn(usize) -> bool) -> (Vec<(usize, f32, f32)>, bool) {
         let order = |h: f32| ((h + 16.0) * 1e6) as u64;
         let mut seen = Bits::new(self.w * self.h);
         let mut heap = BinaryHeap::from([Reverse((order(self.at(from)), from))]);
         seen.set(from);
         let mut dips: Vec<(usize, f32, f32)> = Vec::new();
+        let mut closed = true;
         while let Some(Reverse((_, k))) = heap.pop() {
             let h = self.at(k);
             let out = !self.dug(k);
@@ -359,24 +363,30 @@ impl<'a> Land<'a> {
                 _ => dips.push((k, h, h)),
             }
             if out {
+                closed = false;
                 break;
             }
             for n in self.near(k) {
-                if !seen.get(n) && !wall(n) {
-                    seen.set(n);
-                    heap.push(Reverse((order(self.at(n)), n)));
+                if seen.get(n) {
+                    continue;
                 }
+                if wall(n) {
+                    closed = false;
+                    continue;
+                }
+                seen.set(n);
+                heap.push(Reverse((order(self.at(n)), n)));
             }
         }
-        dips
+        (dips, closed)
     }
 
     /// Дно ямы, в которой стоит точка. На склоне и на ровном его нет. Низкая перемычка на пути к
     /// глубокому — неровность дна, высокая — край своей ямы: соседняя за ней — другая.
-    fn bottom(&mut self, from: usize, wall: &dyn Fn(usize) -> bool) -> Option<usize> {
+    fn bottom(dips: &[(usize, f32, f32)]) -> Option<usize> {
         let mut own = None;
         let mut brim = f32::MIN;
-        for (k, h, rise) in self.climb(from, wall).into_iter().rev() {
+        for &(k, h, rise) in dips.iter().rev() {
             brim = brim.max(rise);
             if brim - h > HOLLOW && rise - h > RIDGE * (brim - h) {
                 own = Some(k);
@@ -385,9 +395,11 @@ impl<'a> Land<'a> {
         own
     }
 
-    /// Край: выше него вода из точки перельётся на нетронутую землю.
-    fn brim(&mut self, from: usize, wall: &dyn Fn(usize) -> bool) -> f32 {
-        self.climb(from, wall).into_iter().fold(f32::MIN, |b, (_, _, rise)| b.max(rise))
+    /// Дно ямы для того, что уже налито до уровня: не дальше, чем достаёт сама вода.
+    fn deeper(dips: &[(usize, f32, f32)], level: f32) -> usize {
+        let end = dips.iter().position(|d| d.2 >= level).unwrap_or(dips.len() - 1);
+        let own = Self::bottom(dips).and_then(|k| dips.iter().position(|d| d.0 == k)).unwrap_or(0);
+        dips[own.min(end)].0
     }
 
     /// Связное место ниже уровня вокруг точки.
@@ -412,17 +424,40 @@ impl<'a> Land<'a> {
     }
 
     /// Лужа, что налита от точки: `None` — воде там не удержаться.
-    fn fill(&mut self, at: usize, how: How, material: u8, own: bool, least: usize, wall: &dyn Fn(usize) -> bool) -> Option<Pool> {
-        let (low, brim) = (self.at(at), self.brim(at, wall));
+    fn fill(&mut self, mut at: usize, how: How, material: u8, own: bool, least: usize, wall: &dyn Fn(usize) -> bool) -> Option<Pool> {
+        let (mut dips, closed) = self.climb(at, wall);
+        // Дно своей ямы могли углубить.
+        if let How::Level(level) = how {
+            let k = Self::deeper(&dips, level);
+            if k != at {
+                at = k;
+                dips = self.climb(at, wall).0;
+            }
+        }
+        // Край: выше него вода из точки перельётся на нетронутую землю. Нет её — держит рамка карты.
+        let low = self.at(at);
+        let mut brim = dips.iter().fold(f32::MIN, |b, dip| b.max(dip.2));
+        if closed {
+            brim = brim.max(match how {
+                How::Part(_) => 0.0,
+                How::Level(level) | How::Moved(level) => level + 0.06,
+            });
+        }
         if brim - low <= HOLLOW {
             return None;
         }
         let top = full(low, brim);
-        let level = match how {
+        let mut level = match how {
             How::Part(part) => low + part.clamp(0.02, 1.0) * (top - low),
-            How::Level(level) => level.min(top),
+            // Пока край выше воды, она стоит где стояла.
+            How::Level(level) | How::Moved(level) => if level < brim - 0.03 { level } else { top },
         };
-        let wet = self.flood(at, level, wall);
+        let mut wet = self.flood(at, level, wall);
+        // Дно у́же капли — нальётся самая маленькая лужа, какую видно.
+        while !matches!(how, How::Level(_)) && wet.len() < least && level < top {
+            level = (level + 0.04 * (top - low)).min(top);
+            wet = self.flood(at, level, wall);
+        }
         (wet.len() >= least).then(|| Pool { at: self.cells(at), level, low, brim, material, own, shore: self.shore(&wet, level) })
     }
 
@@ -510,6 +545,8 @@ impl<'a> Land<'a> {
 enum How {
     Part(f32),
     Level(f32),
+    /// То же, но земля сдвинулась под водой: пересохнуть от этого лужа не должна.
+    Moved(f32),
 }
 
 /// Чужая жидкость: сквозь неё `material` не течёт.
@@ -631,7 +668,7 @@ impl Dents {
             if !land.dug(from) || wall(from) {
                 return None;
             }
-            let at = land.bottom(from, &wall)?;
+            let at = Land::bottom(&land.climb(from, &wall).0)?;
             land.fill(at, How::Part(part), material, own, DROP, &wall)?
         };
         let k = self.pools.len();
@@ -695,9 +732,15 @@ impl Dents {
     }
 
     /// Лужи на местах `left` (глубокое — в конце), что остались от `pool`, — к остальным в `rest`.
+    /// Первая — та, где было её дно: иначе уровень считался бы от чужого.
     fn pieces(&self, pool: &Pool, mut left: Vec<[f32; 2]>, rest: &mut Vec<Pool>) {
         // Брызги у насыпи — не лужи.
         let least = ((pool.area() * (FINE * FINE) as f32 / 40.0) as usize).clamp(DROP, FINE * FINE);
+        let same = |p: &[f32; 2]| (0..2).all(|a| (p[a] - pool.at[a]).abs() < 0.5 / FINE as f32);
+        if let Some(k) = left.iter().position(same) {
+            let p = left.remove(k);
+            left.push(p);
+        }
         for _ in 0..PIECES {
             let Some(p) = left.pop().filter(|_| rest.len() < MOST) else { return };
             let new = {
@@ -733,25 +776,62 @@ impl Dents {
         };
         // Чужое держит и то, что ещё не пересчитано: иначе первое заняло бы место второго.
         let mut rest = std::mem::take(&mut self.pools);
+        // Сколько занимала вода до правки: разошлась она уже по всему месту, что ей открылось.
+        let mut areas: Vec<Option<f32>> = vec![None; rest.len()];
         for _ in 0..rest.len() {
-            let pool = rest.remove(0);
+            let (pool, area) = (rest.remove(0), areas.remove(0));
             if !near(&pool.shore) {
                 rest.push(pool);
+                areas.push(area);
                 continue;
             }
+            let (n, area) = (rest.len(), pool.area());
             self.pieces(&pool, self.wet_points(&pool), &mut rest);
+            areas.extend(rest[n..].iter().map(|p| Some(p.area().min(area))));
         }
         self.pools = rest;
-        self.join();
+        self.join(areas);
     }
 
-    /// Лужи одной жидкости, что сошлись, — одна: уровень у них общий.
-    fn join(&mut self) {
+    /// Карта сдвинулась, и рваный край с волнами легли на землю иначе: лужи той же глубины, а
+    /// берег — по новому дну.
+    pub fn resettle(&mut self) {
+        let mut rest = std::mem::take(&mut self.pools);
+        for _ in 0..rest.len() {
+            let mut pool = rest.remove(0);
+            let left = {
+                let wall = walls(&rest, pool.material);
+                let mut land = Land::new(self);
+                let new = land.point(pool.at).filter(|k| !wall(*k)).and_then(|k| {
+                    let level = land.at(k) + pool.level - pool.low;
+                    let k = Land::deeper(&land.climb(k, &wall).0, level);
+                    let level = land.at(k) + pool.level - pool.low;
+                    land.fill(k, How::Moved(level), pool.material, pool.own, DROP, &wall)
+                });
+                pool.level = new.as_ref().map_or(pool.level, |n| n.level);
+                let mut left = self.wet_points(&pool);
+                if let Some(new) = new {
+                    left.retain(|p| !new.near(*p));
+                    rest.push(new);
+                }
+                left
+            };
+            self.pieces(&pool, left, &mut rest);
+        }
+        let n = rest.len();
+        self.pools = rest;
+        self.join(vec![None; n]);
+    }
+
+    /// Лужи одной жидкости, что сошлись, — одна: уровень у них общий. `areas` — сколько каждая
+    /// занимала раньше.
+    fn join(&mut self, mut areas: Vec<Option<f32>>) {
         for _ in 0..self.pools.len() {
             let n = self.pools.len();
             let Some((a, b)) = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b))).find(|&(a, b)| self.pools[a].meets(&self.pools[b])) else { return };
             let (second, first) = (self.pools.remove(b), self.pools.remove(a));
-            let (sa, sb) = (first.area(), second.area());
+            let (sb, sa) = (areas.remove(b), areas.remove(a));
+            let (sa, sb) = (sa.unwrap_or_else(|| first.area()), sb.unwrap_or_else(|| second.area()));
             let level = (first.level * sa + second.level * sb) / (sa + sb).max(1e-3);
             let mut rest = std::mem::take(&mut self.pools);
             let had = rest.len();
@@ -764,6 +844,7 @@ impl Dents {
             if rest.len() == had {
                 rest.push(if sa > sb { first } else { second });
             }
+            areas.extend(rest[had..].iter().map(|p| Some(p.area().min(sa + sb))));
             self.pools = rest;
         }
     }
@@ -1043,5 +1124,154 @@ mod tests {
         assert!((at(&d, [8.0, 10.0]) + 1.0).abs() < 0.02 && at(&d, [20.0, 10.0]) > 0.9 && at(&d, [14.0, 3.0]) == 0.0);
         d.look.wave = 1.0;
         assert!(at(&d, [14.0, 3.0]).abs() > 0.0);
+    }
+
+    #[test]
+    fn a_big_lake_is_not_lifted_by_a_puddle() {
+        let mut d = fresh();
+        dig(&mut d, Dig::Pit, 7.0, 9.5, &[[8.0, 8.0], [14.0, 8.0], [14.0, 12.0], [8.0, 12.0]]);
+        dig(&mut d, Dig::Pit, 2.6, 9.0, &[[26.0, 10.0]]);
+        d.pour([10.0, 10.0], 0, false, 0.3).unwrap();
+        d.pour([26.0, 10.0], 0, false, 0.95).unwrap();
+        let (lake, puddle) = (d.pools[0].clone(), d.pools[1].clone());
+        assert!(lake.area() > 8.0 * puddle.area(), "{} и {}", lake.area(), puddle.area());
+        dig(&mut d, Dig::Pit, 1.6, 9.5, &[[14.0, 10.0], [26.0, 10.0]]);
+        assert_eq!(d.pools.len(), 1);
+        let up = (d.pools[0].level - lake.level) / (puddle.level - lake.level);
+        assert!((0.0..0.3).contains(&up), "озеро поднялось на {up} разницы");
+    }
+
+    #[test]
+    fn the_slider_at_zero_leaves_the_smallest_puddle() {
+        for size in [0.5, 0.6, 0.8, 1.2] {
+            let mut d = fresh();
+            dig(&mut d, Dig::Pit, size, 3.0, &[[8.0, 8.0]]);
+            let k = d.pour([8.0, 8.0], 0, false, 0.8).unwrap_or_else(|| panic!("{size}: не налилось"));
+            let was = d.pools[k].level;
+            let k = d.set_level(k, 0.0).unwrap_or_else(|| panic!("{size}: ползунок у нуля ничего не сделал"));
+            assert!(d.pools[k].level < was, "{size}: {} после {was}", d.pools[k].level);
+            d.pools.clear();
+            assert!(d.pour([8.0, 8.0], 0, false, 0.0).is_some(), "{size}: пустая яма — тоже яма");
+        }
+    }
+
+    #[test]
+    fn a_change_that_moves_no_ground_moves_no_water() {
+        // Мелкая яма соединена с глубокой, налито из мелкой.
+        let mut d = fresh();
+        dig(&mut d, Dig::Pit, 4.0, 3.0, &[[7.0, 10.0]]);
+        dig(&mut d, Dig::Pit, 4.0, 9.5, &[[16.0, 10.0]]);
+        dig(&mut d, Dig::Pit, 1.6, 1.4, &[[7.0, 10.0], [16.0, 10.0]]);
+        for part in [0.35, 1.0] {
+            d.pools.clear();
+            d.pour([7.0, 10.0], 0, false, part).unwrap();
+            let was = d.pools.clone();
+            d.tune(&d.look.clone(), &Look { shade: 0.1, ..d.look });
+            assert_eq!(d.pools.len(), was.len());
+            for (a, b) in was.iter().zip(&d.pools) {
+                assert!((a.level - b.level).abs() < 1e-4 && (a.part() - b.part()).abs() < 1e-3 && a.at == b.at, "{part}: уровень {} → {}, доля {} → {}, {:?} → {:?}", a.level, b.level, a.part(), b.part(), a.at, b.at);
+            }
+        }
+    }
+
+    #[test]
+    fn deepening_a_full_lake_leaves_its_surface() {
+        let mut d = fresh();
+        dig(&mut d, Dig::Pit, 6.0, 4.0, &[[8.0, 10.0], [16.0, 10.0]]);
+        d.pour([8.0, 10.0], 0, false, 1.0).unwrap();
+        let was = d.pools[0].clone();
+        dig(&mut d, Dig::Pit, 3.0, 5.0, &[[14.0, 10.0]]);
+        let now = &d.pools[0];
+        assert!(d.pools.len() == 1 && (now.level - was.level).abs() < 1e-4 && now.low < was.low - 0.5, "{} → {}, дно {} → {}", was.level, now.level, was.low, now.low);
+    }
+
+    #[test]
+    fn a_map_cut_out_of_a_lake_is_still_a_lake() {
+        let mut m = Map::new(32, 20);
+        let mut d = Dents::for_cells(32, 20, Look::default(), String::new());
+        dig(&mut d, Dig::Pit, 9.0, 6.0, &[[8.0, 8.0], [18.0, 8.0], [18.0, 12.0], [8.0, 12.0]]);
+        d.pour([12.0, 10.0], 0, false, 0.6).unwrap();
+        m.dents = Some(d);
+        let d = m.dents.as_ref().unwrap();
+        let cut = m.crop_all(10, 7, 6, 6).dents.unwrap();
+        assert!(cut.pools.len() == 1 && cut.pools[0].area() > 35.5, "{:?}", cut.pools.iter().map(|p| (p.level, p.area())).collect::<Vec<_>>());
+        assert!((cut.pools[0].level - d.pools[0].level).abs() < 0.12, "{} → {}", d.pools[0].level, cut.pools[0].level);
+        // Выкопанную целиком карту тоже можно налить.
+        let mut all = Dents::for_cells(8, 8, Look::default(), String::new());
+        dig(&mut all, Dig::Pit, 5.0, 5.0, &[[0.0, 1.0], [8.0, 1.0], [8.0, 4.0], [0.0, 4.0], [0.0, 7.0], [8.0, 7.0]]);
+        let k = all.pour([4.0, 4.0], 0, false, 0.8).expect("яма во всю карту");
+        assert!(all.pools[k].area() > 60.0 && all.pools[k].level < 0.0);
+    }
+
+    #[test]
+    fn layers_side_by_side_do_not_dig_past_the_limit() {
+        for look in [Look { slope: 0.2, rag: 0.0, lip: 0.0, wave: 0.0, ..Look::default() }, Look { rag: 0.0, lip: 0.0, wave: 0.0, ..Look::default() }] {
+            let mut d = Dents::for_cells(20, 14, look, String::new());
+            for x in [8.0, 9.0, 10.0] {
+                dig(&mut d, Dig::Pit, 3.0, 10.0, &[[x, 6.0]]);
+            }
+            let mut l = Land::new(&d);
+            let low = (0..l.w * l.h).map(|k| l.at(k)).fold(0.0, f32::min);
+            assert!(low > -crate::dents::LIMIT - 0.06, "склон {}: дно на {} фт", look.slope, low * FT);
+        }
+    }
+
+    #[test]
+    fn a_puddle_covers_its_own_bottom() {
+        for (n, look) in crate::dents::PRESETS.iter().enumerate() {
+            for k in 0..60 {
+                let mut d = Dents::for_cells(16, 16, look.1, String::new());
+                let p = [6.0 + (k % 8) as f32 * 0.37, 6.0 + (k / 8) as f32 * 0.41];
+                dig(&mut d, Dig::Pit, 1.0 + (k % 5) as f32 * 0.5, 4.0, &[p]);
+                let Some(i) = d.pour(p, 0, false, 0.8) else { continue };
+                for part in [0.05, 0.02, 0.0] {
+                    d.set_level(i, part);
+                    assert!(d.pools.iter().all(|p| p.covers(p.at)), "вид {n}, яма {k}, уровень {part}: лужа не накрывает своё дно");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_district_and_a_wider_map_keep_the_water() {
+        let mut m = Map::new(32, 20);
+        let mut d = Dents::for_cells(32, 20, Look::default(), String::new());
+        dig(&mut d, Dig::Pit, 9.0, 6.0, &[[8.0, 8.0], [18.0, 8.0], [18.0, 12.0], [8.0, 12.0]]);
+        dig(&mut d, Dig::Pit, 3.0, 4.0, &[[28.0, 4.0]]);
+        d.lay_on(&m);
+        d.pour([12.0, 10.0], 0, false, 0.6).unwrap();
+        d.pour([28.0, 4.0], 0, false, 0.05).unwrap();
+        m.dents = Some(d);
+        let all = m.dents.as_ref().unwrap();
+        // Район внутри озера — вода вся.
+        let inner = m.crop(10, 7, 6, 6).dents.unwrap();
+        assert!(inner.pools.len() == 1 && (inner.pools[0].level - all.pools[0].level).abs() < 1e-3 && inner.pools[0].area() > 35.5, "{:?}", inner.pools.iter().map(|p| (p.level, p.area())).collect::<Vec<_>>());
+        // Район с берегом: берег тот же, что на картинке целой карты.
+        let part = m.crop(3, 2, 14, 9).dents.unwrap();
+        const K: u32 = (PER / RES) as u32;
+        let whole = all.pools[0].shore.cropped(14 * K, 9 * K, 3 * K, 2 * K);
+        let mut far = 0;
+        for y in 0..9 * PER as isize {
+            for x in 0..14 * PER as isize {
+                far = far.max((whole.get(x, y) as i32 - part.pools[0].shore.get(x, y) as i32).abs());
+            }
+        }
+        assert_eq!(far, 0, "берег района ушёл на {} кл.", far as f32 / PER_CELL);
+        // Карта шире: лужи все на месте и налиты так же.
+        for grow in [(3, 0, 0, 0), (1, 5, 2, 2), (0, 0, 4, 4)] {
+            let mut wide = m.clone();
+            wide.dents.as_mut().unwrap().look.wave = 0.6;
+            wide.settle_pools();
+            let was = wide.dents.clone().unwrap().pools;
+            wide.grow(grow.0, grow.1, grow.2, grow.3);
+            let now = wide.dents.unwrap().pools;
+            // Озеро и лужа в своей яме; осколки озера за гребнями волн могут и слиться с ним.
+            for right in [false, true] {
+                let pick = |all: &[Pool], x: f32| all.iter().filter(|p| (p.at[0] > x) == right).max_by(|a, b| a.area().total_cmp(&b.area())).cloned();
+                let (a, b) = (pick(&was, 26.0).unwrap(), pick(&now, 26.0 + grow.0 as f32).unwrap_or_else(|| panic!("{grow:?}: высохла")));
+                let deep = |p: &Pool| p.level - p.low;
+                assert!((deep(&a) - deep(&b)).abs() < 0.03, "{grow:?}: глубина {} → {}", deep(&a), deep(&b));
+            }
+        }
     }
 }

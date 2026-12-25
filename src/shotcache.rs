@@ -211,7 +211,8 @@ impl Prints {
         if let Some(d) = &map.dents {
             let look = dents_look.unwrap_or_default();
             // Свои виды мазков меняют только куски у ям.
-            let look = json_hash(&(look, &d.styles));
+            // И есть ли слои: с ними у видеокарты другие пределы высоты по всему этажу.
+            let look = json_hash(&(look, &d.styles, d.tall()));
             for (k, m) in d.masks() {
                 add(h64(&(5u8, k, look)), m, true, crate::dents_gl::reach(d).max(crate::dents_gl::AROUND) + 0.5, crate::dents::PER);
             }

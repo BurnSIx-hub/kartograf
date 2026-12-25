@@ -8,7 +8,7 @@ use crate::library::Kind;
 use crate::map::{self, Layer, Map, Paint, PortalKind};
 use crate::mask::{self, Brush, Shape as Tip};
 use crate::recovery::Recovery;
-use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, vec2};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -42,6 +42,8 @@ pub struct SelfTest {
     /// Шагов отмены и высота земли до шага.
     steps: usize,
     held: f32,
+    /// Уровни налитого до шага.
+    levels: Vec<f32>,
 }
 
 impl SelfTest {
@@ -66,6 +68,7 @@ impl SelfTest {
             deadline: 0.0,
             steps: 0,
             held: 0.0,
+            levels: Vec::new(),
         }
     }
 
@@ -2276,6 +2279,108 @@ impl SelfTest {
                 let left = app.map.dents.iter().flat_map(|d| &d.pools).count();
                 self.check("команда наливает и выливает, ошибка следа не оставляет", clean && fill.is_ok() && full == [(crate::map::Live::Swamp, true)] && dry.is_ok() && left == 0, &format!("{miss:?}; {fill:?}; {full:?}; {dry:?}; осталось {left}"));
             }
+            // Ползунок уровня настоящей мышью: две ямы с низкой перемычкой, вода в каждой своя.
+            #[cfg(not(target_arch = "wasm32"))]
+            226 => {
+                app.new_map(20, 12);
+                let grass = app.map.materials.iter().position(|m| texture_key(&m.paint) == "builtin:grass_green");
+                app.map.paint_rect(crate::map::Layer::Floor, (0, 0), (19, 11), grass);
+                app.run_tool("small_relief", &serde_json::json!({"points": [[6.0, 6.0], [8.8, 6.0]], "separate": true, "size": 3.0, "depth": 6.0}));
+                (app.tool, app.relief_small, app.pouring, app.pour) = (Tool::Relief, true, true, crate::app::small_relief::Pour::Water);
+                app.set_pour_part(0.25);
+                self.click(at(app, [6.0, 6.0]));
+                self.click(at(app, [8.8, 6.0]));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            227 => {
+                self.check("две ямы — две лужи, выбрана вторая", pools_of(app).len() == 2 && app.poured() == Some(1), &format!("{:?}, выбрана {:?}", pools_of(app), app.poured()));
+                // Число не круглое, как от ИИ: сам по себе ползунок ничего не правит.
+                app.set_pour_part(0.2537);
+                self.steps = app.undo_len();
+                self.levels = pools_of(app);
+                self.resume_at = now + 0.5;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            228 => {
+                self.check("нетронутый ползунок ничего не меняет", app.undo_len() == self.steps && pools_of(app) == self.levels, &format!("шагов {} после {}, {:?}", app.undo_len(), self.steps, pools_of(app)));
+                let (a, b) = pour_slider(app, 0.25, 1.0);
+                self.drag(a, b, PointerButton::Primary);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            229 => {
+                self.check("ползунок до краёв: два пруда слились одним шагом отмены", pools_of(app).len() == 1 && app.poured() == Some(0) && app.undo_len() == self.steps + 1, &format!("{:?}, шагов {} после {}", pools_of(app), app.undo_len(), self.steps));
+                self.key(Key::Z, Modifiers::COMMAND);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            230 => {
+                self.check("Ctrl+Z возвращает оба пруда", pools_of(app) == self.levels && app.undo_len() == self.steps, &format!("{:?}, шагов {}", pools_of(app), app.undo_len()));
+                // Отмена, пока ползунок ещё держат.
+                let (a, b) = pour_slider(app, 0.25, 0.9);
+                self.press_and_drag(a, b);
+                self.key(Key::Z, Modifiers::COMMAND);
+                self.let_go(b + vec2(-3.0, 0.0));
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            231 => {
+                self.check("отменённое посреди движения ползунок не возвращает", pools_of(app) == self.levels && app.undo_len() == self.steps, &format!("{:?}, шагов {} после {}", pools_of(app), app.undo_len(), self.steps));
+                self.click(app.pour_rects[1].center());
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            232 => {
+                self.check("«Вылить» осушает выбранную яму", pools_of(app).len() == 1 && app.poured().is_none() && app.undo_len() == self.steps + 1, &format!("{:?}, шагов {}", pools_of(app), app.undo_len()));
+                self.key(Key::Z, Modifiers::COMMAND);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            233 => {
+                self.check("вылитое вернулось и снова выбрано", pools_of(app) == self.levels && app.poured() == Some(1), &format!("{:?}, выбрана {:?}", pools_of(app), app.poured()));
+                // Мазок впустую: ровняют ровное. Отменённое остаётся, карта — «без изменений».
+                (app.pouring, app.dents_brush.dig, app.dirty) = (false, crate::dents::Dig::Level, false);
+                self.drag(at(app, [16.0, 2.0]), at(app, [18.0, 2.0]), PointerButton::Primary);
+                self.resume_at = now + 0.4;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            234 => {
+                let (steps, dirty) = (app.undo_len(), app.dirty);
+                app.redo();
+                self.check("пустой мазок не портит ни отмены, ни повтора", steps == self.steps && !dirty && pools_of(app).len() == 1, &format!("шагов {steps} после {}, изменена: {dirty}, {:?}", self.steps, pools_of(app)));
+                app.undo();
+                // Вода видна пипетке раньше травы под ней.
+                (app.pick_from, app.tool) = (Tool::Relief, Tool::Pick);
+                app.pick_texture([8.8, 6.0]);
+                self.check("пипетка над водой берёт воду", app.pouring && app.pour == crate::app::small_relief::Pour::Water, &format!("{:?}, {:?}", app.pour, app.notice));
+                // Команды нейросети: чужое не трогают, ошибок не глотают.
+                let run = |app: &mut App, v: serde_json::Value| match app.run_tool("small_relief", &v) {
+                    crate::app::tools::Out::Done(r) => r,
+                    crate::app::tools::Out::Wait(_) => Err("команда ждёт".into()),
+                };
+                let bad = [
+                    serde_json::json!({"points": [[3, 3]], "only_new": "true"}),
+                    serde_json::json!({"points": [[3, 3]], "depth": "5"}),
+                    serde_json::json!({"points": [[3, 3]], "depth": -4}),
+                    serde_json::json!({"points": [[3, 3], [4]]}),
+                    serde_json::json!({"look": {"slopes": 0.3}}),
+                    serde_json::json!({"look": {"slope": 7}}),
+                ];
+                let silent: Vec<String> = bad.iter().filter(|v| run(app, (*v).clone()).is_ok()).map(|v| v.to_string()).collect();
+                self.check("на неверные числа и поля команда отвечает ошибкой", silent.is_empty(), &silent.join(", "));
+                let named = run(app, serde_json::json!({"points": [[3.0, 3.0]], "only_new": true, "look": {"bare": 0.9}}));
+                let floor = app.dents_look().bare;
+                let all = run(app, serde_json::json!({"look": {"bare": floor}}));
+                let styles: Vec<f32> = app.map.dents.iter().flat_map(|d| &d.styles).map(|s| s.look.bare).collect();
+                self.check("названное в look доходит и до ям со своим видом", named.is_ok() && all.is_ok() && styles.iter().all(|b| *b == floor), &format!("{named:?}; {all:?}; {styles:?} и {floor}"));
+                app.new_map(20, 12);
+                let grass = app.map.materials.iter().position(|m| texture_key(&m.paint) == "builtin:grass_green");
+                app.map.paint_rect(crate::map::Layer::Floor, (0, 0), (19, 11), grass);
+                let was = app.dents_look();
+                let own = run(app, serde_json::json!({"points": [[5.0, 5.0]], "only_new": true, "look": {"bare": 0.9}}));
+                self.check("only_new на ровном этаже вида этажа не задаёт", own.is_ok() && app.dents_look() == was, &format!("{own:?}; {was:?} → {:?}", app.dents_look()));
+            }
             _ => {
                 // Дыра в номерах шагов или лишний выход оборвали бы сценарий молча.
                 if cfg!(not(target_arch = "wasm32")) {
@@ -2352,8 +2457,22 @@ impl SelfTest {
     }
 }
 
+/// Уровни налитого.
+#[cfg(not(target_arch = "wasm32"))]
+fn pools_of(app: &App) -> Vec<f32> {
+    app.map.dents.iter().flat_map(|d| &d.pools).map(|p| p.level).collect()
+}
+
+/// Точки на ползунке уровня: от числа до числа. Сама дорожка — слева, дальше число и подпись.
+#[cfg(not(target_arch = "wasm32"))]
+fn pour_slider(app: &App, from: f32, to: f32) -> (Pos2, Pos2) {
+    let r = app.pour_rects[0];
+    let at = |v: f32| pos2(r.left() + 7.0 + v * 106.0, r.center().y);
+    (at(from), at(to))
+}
+
 /// Последний шаг сценария: новый шаг — новое число.
-const LAST: usize = 225;
+const LAST: usize = 234;
 
 /// Ящик 1×0,6×0,7 клетки: вид сверху и модель рядом, как их кладёт перенос набора CC0.
 /// Картинка и размер в клетках.

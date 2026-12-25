@@ -1013,10 +1013,13 @@ impl App {
         use crate::dents::{self, Brush, Dents, Dig};
         // Мазок мыши, если он идёт, — раньше этого.
         self.end_dents();
-        for (k, ok) in [("mode", a["mode"].is_string()), ("preset", a["preset"].is_string()), ("soil", a["soil"].is_string()), ("look", a["look"].is_object()), ("points", a["points"].is_array())] {
-            if !ok && !a[k].is_null() {
-                return Err(format!("{k}: значение не того вида — {}", a[k]));
-            }
+        let (text, flag, number) = (Value::is_string, Value::is_boolean, Value::is_number);
+        let kinds: [(&str, fn(&Value) -> bool); 10] = [("mode", text), ("preset", text), ("soil", text), ("look", Value::is_object), ("points", Value::is_array), ("separate", flag), ("add", flag), ("only_new", flag), ("size", number), ("depth", number)];
+        if let Some((k, _)) = kinds.iter().find(|(k, ok)| !a[*k].is_null() && !ok(&a[*k])) {
+            return Err(format!("{k}: значение не того вида — {}", a[*k]));
+        }
+        if points_of(a).len() != a["points"].as_array().map_or(0, Vec::len) {
+            return Err("points: каждая точка — [x, y], два числа в клетках".into());
         }
         if let Some(mode @ ("pour" | "drain")) = a["mode"].as_str() {
             return self.tool_pour(a, mode == "drain");
@@ -1041,6 +1044,8 @@ impl App {
             return Err("waves — неровность всей земли этажа: вместе с only_new не меняется".into());
         }
         let was = self.dents_look();
+        // Названное в look меняется и у ям со своим видом — даже когда у этажа оно уже такое.
+        let mut from = was;
         let mut look = was;
         if let Some(name) = a["preset"].as_str() {
             let k = ["normal", "meadow", "gullies", "fresh", "faint"].iter().position(|n| *n == name).ok_or_else(|| format!("preset «{name}»: normal, meadow, gullies, fresh или faint"))?;
@@ -1049,10 +1054,19 @@ impl App {
         if only_new {
             look.wave = was.wave;
         }
-        for (k, v) in [("slope", &mut look.slope), ("ragged", &mut look.rag), ("bare", &mut look.bare), ("stones", &mut look.stones), ("rim", &mut look.lip), ("waves", &mut look.wave), ("shade", &mut look.shade)] {
-            if let Some(x) = f(&a["look"], k) {
-                *v = x;
-            }
+        for (k, x) in a["look"].as_object().into_iter().flatten() {
+            let (v, old) = match k.as_str() {
+                "slope" => (&mut look.slope, &mut from.slope),
+                "ragged" => (&mut look.rag, &mut from.rag),
+                "bare" => (&mut look.bare, &mut from.bare),
+                "stones" => (&mut look.stones, &mut from.stones),
+                "rim" => (&mut look.lip, &mut from.lip),
+                "waves" => (&mut look.wave, &mut from.wave),
+                "shade" => (&mut look.shade, &mut from.shade),
+                _ => return Err(format!("look.{k}: такого нет — есть slope, ragged, bare, stones, rim, waves, shade")),
+            };
+            let x = x.as_f64().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| format!("look.{k}: число от 0 до 1, а не {x}"))?;
+            (*v, *old) = (x as f32, -1.0);
         }
         let look = look.clamped();
         let soil = match a["soil"].as_str() {
@@ -1066,23 +1080,30 @@ impl App {
         if dig == Dig::Ruts && points.len() == 1 {
             return Err("колеям нужны хотя бы две точки".into());
         }
+        for (k, all) in [("size", dents::SIZE), ("depth", dig.depths())] {
+            if f(a, k).is_some_and(|v| !all.contains(&v)) && dig != Dig::Level {
+                return Err(format!("{k}: у {} от {} до {}", a["mode"].as_str().unwrap_or("pit"), all.start(), all.end()));
+            }
+        }
         let usual = Brush::default();
         let brush = Brush { dig, size: f(a, "size").unwrap_or(usual.size), depth: f(a, "depth").unwrap_or(usual.depth), add: a["add"].as_bool() == Some(true) };
         let (w, h, r) = (self.map.width as f32, self.map.height as f32, brush.size.clamp(*dents::SIZE.start(), *dents::SIZE.end()));
         if !points.is_empty() && points.iter().all(|p| p[0] < -r || p[1] < -r || p[0] > w + r || p[1] > h + r) {
             return Err(format!("все точки за краем карты {w}×{h}"));
         }
-        let mut d = self.map.dents.clone().unwrap_or_else(|| Dents::for_cells(self.map.width, self.map.height, look, soil.clone()));
+        // Первый мазок со своим видом вида этажа не задаёт.
+        let (base, under) = if only_new { (was, self.dents_soil().to_owned()) } else { (look, soil.clone()) };
+        let mut d = self.map.dents.clone().unwrap_or_else(|| Dents::for_cells(self.map.width, self.map.height, base, under));
         let own = only_new.then(|| dents::Style::new(look, soil.clone()));
         d.lay_on(&self.map);
         if !only_new {
             // Как в панели: перемена у всего — и у следующих мазков.
             let alike = !a["preset"].is_null();
-            if alike || look != was {
-                self.from_pools_was(&mut d, "вид", |d| if alike { d.dress(look) } else { d.tune(&was, &look) });
+            if alike || from != was {
+                self.from_pools_was(&mut d, "вид", |d| if alike { d.dress(look) } else { d.tune(&from, &look) });
             }
             if !alike {
-                self.dents_look = self.dents_look.tuned(&was, &look);
+                self.dents_look = self.dents_look.tuned(&from, &look);
             } else {
                 self.dents_look = look;
             }
@@ -1140,7 +1161,7 @@ impl App {
                 Some("swamp") => self.pour_picture(Pour::Swamp),
                 Some(k) => (self.asset_key(k)?, true),
             };
-            let m = Material { name: library::label(&key), paint: Paint::Texture(key), vary: false, live: map::Live::Auto, rot: 0.0 };
+            let m = self.liquid(&key);
             if Pour::of(&m).is_none() {
                 return Err(format!("«{}» — не вода, не лава и не болото", m.name));
             }
@@ -1507,6 +1528,7 @@ impl App {
         }
         self.undo.clear();
         self.redo.clear();
+        self.pour_at = None;
         self.touch();
         self.refresh_below();
         Ok(json!({"width": w, "height": h, "levels": self.levels.len().max(1), "origin": self.map.origin}))
@@ -1527,6 +1549,7 @@ impl App {
         // Выделение и начатое рисование держат номера и точки старой карты: после обрезки предметов
         // меньше, и выделенный последней правкой номер роняет отрисовку.
         self.sel = None;
+        self.pour_at = None;
         self.picked.clear();
         self.draft.clear();
         self.draft_bends.clear();
