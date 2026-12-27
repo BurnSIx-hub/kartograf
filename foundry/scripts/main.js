@@ -1583,7 +1583,12 @@ function breathe() {
 // Мастер гасит и зажигает сам, игрок — через Мастера (сокет): обновлять свет
 // игрокам Foundry не даёт. Кнопку игрок видит, только если видит само место.
 const SOCKET = `module.${MODULE_ID}`;
+// Поле зрения идущей фишки Foundry пересчитывает каждый кадр, а «видно ли» — вопрос дорогой: его
+// оборачивают другие модули. Двести кнопок съедали треть кадра, поэтому спрашиваем раз в столько миллисекунд.
+const SWITCH_EVERY = 150;
 let switches = null;
+let switchTimer = null;
+let switchesSeen = 0;
 
 function lightIcon(doc) {
   return doc.hidden ? "icons/svg/light-off.svg" : "icons/svg/light.svg";
@@ -1629,13 +1634,30 @@ function rebuildSwitches() {
   refreshSwitches();
 }
 
-/** Кнопки видны Мастеру всегда, игроку — там, где он видит. */
+/** Кнопки видны Мастеру всегда, игроку — там, где он видит. За краем экрана кнопка спрятана, и о ней не спрашивают. */
 function refreshSwitches() {
-  if (!switches || switches.destroyed) return;
+  clearTimeout(switchTimer);
+  switchTimer = null;
+  if (!switches || switches.destroyed || !canvas.ready) return;
+  switchesSeen = performance.now();
+  const { pivot, scale } = canvas.stage;
+  // Три клетки запаса: пока камера едет, кнопка у края уже проверена, а не возникает на глазах.
+  const [w, h] = canvas.screenDimensions.map((side) => side / 2 / scale.x + 3 * canvas.dimensions.size);
+  // Сцена без зрения фишек: игрок видит всё, как и двери.
+  const all = game.user.isGM || !canvas.scene.tokenVision;
   for (const icon of switches.children) {
-    const d = icon.lightDoc;
-    icon.visible = game.user.isGM || canvas.visibility?.testVisibility({ x: d.x, y: d.y }, { tolerance: 2 }) === true;
+    const { x, y } = icon.lightDoc;
+    const near = Math.abs(x - pivot.x) <= w && Math.abs(y - pivot.y) <= h;
+    icon.visible = all || (near && canvas.visibility?.testVisibility({ x, y }, { tolerance: 2 }) === true);
   }
+}
+
+/** Фишка идёт или камера едет: проверить сразу, а дальше — не чаще положенного. Последняя проверка будет всегда. */
+function sightMoved() {
+  if (!switches || game.user.isGM || switchTimer) return;
+  const left = switchesSeen + SWITCH_EVERY - performance.now();
+  if (left <= 0) refreshSwitches();
+  else switchTimer = setTimeout(refreshSwitches, left);
 }
 
 // Файлы с диска Мастера (паки Dungeondraft) — через окно браузера. Rust читает их
@@ -2704,7 +2726,7 @@ Hooks.on("canvasReady", rebuildWebs);
 for (const h of ["createTile", "updateTile", "deleteTile"]) Hooks.on(h, () => setTimeout(rebuildWebs, 0));
 Hooks.on("canvasReady", rebuildSwitches);
 for (const h of ["createAmbientLight", "updateAmbientLight", "deleteAmbientLight"]) Hooks.on(h, () => setTimeout(rebuildSwitches, 0));
-Hooks.on("sightRefresh", refreshSwitches);
+for (const h of ["sightRefresh", "canvasPan"]) Hooks.on(h, sightMoved);
 Hooks.once("ready", () => {
   game.socket.on(SOCKET, (msg, userId) => {
     // Переключает один Мастер — активный, чтобы не дважды. Просить может тот, у кого эта сцена открыта.

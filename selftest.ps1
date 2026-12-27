@@ -16,6 +16,10 @@ try {
     if (Get-Command node -ErrorAction SilentlyContinue) {
         node tools/module_test.mjs
         if ($LASTEXITCODE -ne 0) { exit 1 }
+        node tools/chest_test.mjs
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        node tools/switch_test.mjs
+        if ($LASTEXITCODE -ne 0) { exit 1 }
     } else { Write-Output "нет Node.js — проверка модуля Foundry пропущена" }
     if ($Release) { cargo build --release } else { cargo build }
     if ($LASTEXITCODE -ne 0) { exit 1 }
