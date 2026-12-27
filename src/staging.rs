@@ -1289,6 +1289,11 @@ pub(in crate::procgen) fn audit_ways(m: &Map) -> Vec<check::Issue> {
     check::ways(&view(m, m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from))), &|_| true))
 }
 
+/// То же у одного места `r`: вся карта на каждую примерку — минуты на большом городе.
+pub(in crate::procgen) fn audit_ways_near(m: &Map, room_walls: &[([f64; 2], [f64; 2])], r: Room) -> Vec<check::Issue> {
+    check::ways(&beside(m, room_walls, r, AROUND).0)
+}
+
 /// То же под открытым небом: дома — по крышам, как их видит окно «Проверка».
 pub(in crate::procgen) fn audit_open(m: &Map) -> Vec<check::Issue> {
     let edges = m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from)));

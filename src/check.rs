@@ -1037,14 +1037,36 @@ const SEEN: u8 = 16;
 /// Свободная точка в куске не меньше `big_part`.
 const ROOMY: u8 = 32;
 
+/// Хеш номеров точек сетки: их сотни тысяч, и свои — защита от подбора ни к чему.
+#[derive(Default)]
+struct Quick(u64);
+
+impl std::hash::Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_usize(*b as usize));
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0 ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type Hash = std::hash::BuildHasherDefault<Quick>;
+type Dots<V> = HashMap<usize, V, Hash>;
+type DotSet = HashSet<usize, Hash>;
+
 struct Pass {
     pw: usize,
     ph: usize,
     flag: Vec<u8>,
     /// Точка → предметы (номера в карте), которые её закрывают.
-    own: HashMap<usize, Vec<usize>>,
-    cells: HashMap<usize, Vec<usize>>,
-    group: HashMap<usize, usize>,
+    own: Dots<Vec<usize>>,
+    cells: Dots<Vec<usize>>,
+    group: Dots<usize>,
     /// Края карты в точках сетки.
     on_map: [usize; 4],
     min_part: usize,
@@ -1163,8 +1185,8 @@ impl Pass {
 
     /// Куда фишка дойдёт от куска свободного места не дальше `far` шагов; `None` — дошла до `stop`.
     /// Метки обхода — свои у каждого обхода: он ходит рядом, а не по всей карте.
-    fn side(&mut self, src: &[usize], stop: Option<(&HashMap<usize, usize>, usize)>) -> Option<Vec<usize>> {
-        let mut step: HashMap<usize, u32> = HashMap::with_capacity(src.len() * 4);
+    fn side(&mut self, src: &[usize], stop: Option<(&Dots<usize>, usize)>) -> Option<Vec<usize>> {
+        let mut step: Dots<u32> = Dots::with_capacity_and_hasher(src.len() * 4, Hash::default());
         let mut todo: Vec<usize> = Vec::with_capacity(src.len() * 4);
         for &c in src {
             if let std::collections::hash_map::Entry::Vacant(e) = step.entry(c) {
@@ -1195,7 +1217,7 @@ impl Pass {
 
     /// Касается ли препятствие, в которое входят эти предметы, стены: остров посреди поляны — нет.
     fn walled(&mut self, group: &[usize]) -> bool {
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen = DotSet::default();
         let mut todo = Vec::new();
         for k in group {
             for &c in &self.cells[k] {
@@ -1244,7 +1266,7 @@ impl Pass {
         let j1 = (own.iter().map(|c| c / self.pw).max().unwrap_or(0) + m).min(self.ph - 1);
         let pw = self.pw;
         let inside = |q: usize| (i0..=i1).contains(&(q % pw)) && (j0..=j1).contains(&(q / pw));
-        let mut part: HashMap<usize, usize> = HashMap::new();
+        let mut part: Dots<usize> = Dots::default();
         let mut parts: Vec<Vec<usize>> = Vec::new();
         for j in j0..=j1 {
             for i in i0..=i1 {
@@ -1271,9 +1293,9 @@ impl Pass {
             return false;
         }
         // Идём только по точкам, которые закрывают одни эти предметы, и смотрим, каких кусков они касаются.
-        let own_set: HashSet<usize> = own.iter().copied().collect();
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut sides: HashMap<usize, Vec<usize>> = HashMap::new();
+        let own_set: DotSet = own.iter().copied().collect();
+        let mut seen = DotSet::default();
+        let mut sides: Dots<Vec<usize>> = Dots::default();
         for &c0 in &own {
             if !seen.insert(c0) {
                 continue;
@@ -1335,9 +1357,9 @@ fn ground(inp: &Input) -> Option<Pass> {
         pw,
         ph,
         flag: vec![0; n],
-        own: HashMap::new(),
-        cells: HashMap::new(),
-        group: HashMap::new(),
+        own: Dots::default(),
+        cells: Dots::default(),
+        group: Dots::default(),
         on_map: [trunc(PAD / PS) as usize, trunc(PAD / PS) as usize, trunc((w + PAD) / PS) as usize, trunc((h + PAD) / PS) as usize],
         min_part: trunc(0.2 / PS / PS) as usize,
         big_part: trunc(BIG / PS / PS) as usize,
@@ -1570,8 +1592,16 @@ fn solid_obj(c: &Ctx, k: usize) -> bool {
 fn obj_cells(p: &Pass, o: &Obj) -> Vec<usize> {
     let (x, y, hw, hh, ca, sa) = p_rect(o);
     let rc = 0.3 * hw.min(hh);
-    let reach = hw.hypot(hh) + RO;
-    let mut cells: HashSet<usize> = HashSet::new();
+    // Своя сетка вокруг предмета: точка маски закрывает сотню точек, и соседние — почти те же.
+    let far = 2.0 * hw.hypot(hh) + 2.0 * RO;
+    let (is, js) = (p.span(x - far, x + far, p.pw), p.span(y - far, y + far, p.ph));
+    if is.is_empty() || js.is_empty() {
+        return Vec::new();
+    }
+    let (i0, j0, bw) = (*is.start(), *js.start(), is.end() - is.start() + 1);
+    let at = |i: usize, j: usize| (is.contains(&i) && js.contains(&j)).then(|| (j - j0) * bw + i - i0);
+    let list = |on: &[bool]| -> Vec<usize> { on.iter().enumerate().filter(|(_, b)| **b).map(|(k, _)| (j0 + k / bw) * p.pw + i0 + k % bw).collect() };
+    let mut on = vec![false; bw * (js.end() - js.start() + 1)];
     if let (Some(mask), Some([l, t, r, b])) = (&o.mask, o.vis) {
         let a = o.rot.to_radians();
         let (oca, osa) = (a.cos(), a.sin());
@@ -1588,44 +1618,44 @@ fn obj_cells(p: &Pass, o: &Obj) -> Vec<usize> {
                 for j in p.span(wy - ext, wy + ext, p.ph) {
                     let dy = (j as f64 + 0.5) * PS - PAD - wy;
                     for i in p.span(wx - ext, wx + ext, p.pw) {
+                        let Some(k) = at(i, j).filter(|&k| !on[k]) else { continue };
                         let dx = (i as f64 + 0.5) * PS - PAD - wx;
                         let (lx, ly) = ((dx * oca + dy * osa).abs() - hx, (dy * oca - dx * osa).abs() - hy);
-                        if lx.max(0.0).hypot(ly.max(0.0)) < RO {
-                            cells.insert(j * p.pw + i);
-                        }
+                        on[k] = lx.max(0.0).hypot(ly.max(0.0)) < RO;
                     }
                 }
             }
         }
     } else {
+        let reach = hw.hypot(hh) + RO;
         for j in p.span(y - reach, y + reach, p.ph) {
             let dy = (j as f64 + 0.5) * PS - PAD - y;
             for i in p.span(x - reach, x + reach, p.pw) {
+                let Some(k) = at(i, j) else { continue };
                 let dx = (i as f64 + 0.5) * PS - PAD - x;
                 let (lx, ly) = ((dx * ca + dy * sa).abs() - (hw - rc), (dy * ca - dx * sa).abs() - (hh - rc));
-                if lx.max(0.0).hypot(ly.max(0.0)) < RO + rc {
-                    cells.insert(j * p.pw + i);
-                }
+                on[k] = lx.max(0.0).hypot(ly.max(0.0)) < RO + rc;
             }
         }
     }
     let c0 = p.cell(x, y);
-    if !cells.contains(&c0) || p.is(c0, LINE) {
-        let mut v: Vec<usize> = cells.into_iter().collect();
-        v.sort_unstable();
-        return v; // середина на самой стене: предмет стоит поперёк неё
-    }
-    let (mut seen, mut todo) = (HashSet::from([c0]), vec![c0]);
+    let inside = |q: usize| at(q % p.pw, q / p.pw).filter(|&k| on[k]);
+    let Some(k0) = inside(c0).filter(|_| !p.is(c0, LINE)) else {
+        return list(&on); // середина на самой стене: предмет стоит поперёк неё
+    };
+    let (mut seen, mut todo) = (vec![false; on.len()], vec![c0]);
+    seen[k0] = true;
     while let Some(q0) = todo.pop() {
         for q in p.near(q0) {
-            if cells.contains(&q) && seen.insert(q) && !p.is(q, LINE) {
-                todo.push(q);
+            if let Some(k) = inside(q).filter(|&k| !seen[k]) {
+                seen[k] = true;
+                if !p.is(q, LINE) {
+                    todo.push(q);
+                }
             }
         }
     }
-    let mut v: Vec<usize> = seen.into_iter().collect();
-    v.sort_unstable();
-    v
+    list(&seen)
 }
 
 #[cfg(test)]

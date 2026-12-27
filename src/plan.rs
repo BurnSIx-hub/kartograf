@@ -1104,6 +1104,9 @@ impl Plan {
                 if !self.links.is_empty() {
                     out.push(format!("{kind}: связи не используются"));
                 }
+                if !self.objects.is_empty() && matches!(self.kind, Kind::Walls | Kind::Church | Kind::Jarl) {
+                    out.push(format!("{kind}: объекты не используются ({} шт. пропущено)", self.objects.len()));
+                }
                 if self.style.walls.is_some() && !matches!(self.kind, Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl) {
                     out.push(format!("{kind}: стены из стиля не используются"));
                 }

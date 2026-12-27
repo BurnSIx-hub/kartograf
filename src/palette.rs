@@ -1514,9 +1514,10 @@ impl Palette {
         self.sorted.keys(slot)
     }
 
-    /// Ключ — один из ассетов слота (свой или встроенный).
+    /// Ключ — из того, что даёт под слот [`Palette::pick`]: свой, свой у близкого слота, когда под
+    /// этот ничего нет, или встроенный.
     pub fn fits(&self, slot: &str, key: &str) -> bool {
-        key == format!("{}{slot}", library::BUILTIN) || self.sorted.slots.get(slot).is_some_and(|v| v.iter().any(|(k, _)| k == key))
+        key == format!("{}{slot}", library::BUILTIN) || self.found(slot, "").is_some_and(|v| v.iter().any(|(k, _)| k == key))
     }
 }
 
@@ -1557,6 +1558,15 @@ mod tests {
         let assets = ["Barrel_Wood_Walnut_C_RUM_1x1.webp", "Barrel_Wood_Walnut_C_1x1.webp"].map(|n| asset(n, Kind::Object)).to_vec();
         let keys = Palette::from_library(&assets, Box::new(fake_measure)).keys("barrel_walnut");
         assert!(keys.len() == 1 && !keys[0].contains("RUM"), "{keys:?}");
+    }
+
+    /// Своего под слот нет — берётся свой у близкого, и слот его узнаёт.
+    #[test]
+    fn a_slot_knows_what_it_borrowed() {
+        let p = Palette::from_library(&[asset("Weapon_Rack_Wood_Dark_C1_1x2.webp", Kind::Object)], Box::new(fake_measure));
+        let lent = p.pick("weapon_rack_bows");
+        assert!(lent.own && p.fits("weapon_rack_bows", &lent.key) && p.fits("weapon_rack", &lent.key), "{lent:?}");
+        assert!(p.fits("weapon_rack_bows", "builtin:weapon_rack_bows") && !p.fits("chest", &lent.key));
     }
 
     /// Самопроверка своего набора: в какие слоты попадает каждый файл папки, кто в двух

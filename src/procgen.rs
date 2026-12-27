@@ -19,6 +19,17 @@ thread_local! {
     /// Подбор ассетов на время постройки: помощники просят ассет по слоту и не
     /// таскают лишний параметр. Ставится в `build`, снимается по его концу.
     static PALETTE: RefCell<Option<Palette>> = const { RefCell::new(None) };
+    /// Чем исполнены просьбы плана: на каждую — её вещи, картинка и место. По виду их не узнать:
+    /// просили одну бочку, а бочек в городе сотня. Снимается вместе с подбором.
+    static GRANTED: RefCell<Vec<Granted>> = const { RefCell::new(Vec::new()) };
+}
+
+type Granted = Vec<(String, [f32; 2])>;
+
+/// Просьба исполнена этими вещами.
+fn grant<'a>(things: impl Iterator<Item = &'a Prop>) {
+    let things: Granted = things.map(|q| (q.asset.clone(), q.pos)).collect();
+    GRANTED.with(|g| g.borrow_mut().push(things));
 }
 
 /// Снимает подбор, когда постройка кончилась — и при ошибке тоже.
@@ -27,6 +38,7 @@ struct PaletteGuard;
 impl Drop for PaletteGuard {
     fn drop(&mut self) {
         PALETTE.with(|p| *p.borrow_mut() = None);
+        GRANTED.with(|g| g.borrow_mut().clear());
     }
 }
 
@@ -1068,8 +1080,10 @@ fn wanted(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, names: &[String],
         let Some(id) = plan::object_id(name) else { continue };
         let here = |p: &Prop| fits(id, &p.asset) && p.pos[0] >= r.x as f32 && p.pos[0] <= (r.x + r.w) as f32 && p.pos[1] >= r.y as f32 && p.pos[1] <= (r.y + r.h) as f32;
         if m.props.iter().any(here) {
+            grant(m.props.iter().filter(|q| here(q)));
             continue;
         }
+        let was = m.props.len();
         let s = Palette::builtin_pick(id).size;
         let scale = if s[0].max(s[1]) >= 3.0 { 1.0 } else { FURNITURE };
         let mut stand = |sp: &mut Spots| by_wall(m, sp, rng, r, id, scale, false) || inside(m, sp, rng, r, id, scale) || inside(m, sp, rng, r, id, 1.0);
@@ -1079,7 +1093,9 @@ fn wanted(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, names: &[String],
             done = stand(sp);
             sp.asked = false;
         }
-        if !done {
+        if done {
+            grant(m.props[was..].iter().filter(|q| fits(id, &q.asset)));
+        } else {
             warn.push(format!("{who}: объект «{}» не поместился", library::label(&key(id))));
         }
     }
@@ -1440,7 +1456,9 @@ fn around(m: &mut Map, sp: &mut Spots, rng: &mut Rng, names: &[String], c: [f32;
             if avoid.iter().any(|p| p.distance(centre) < keep + (p.width / 2.0 - 1.0).max(0.0)) {
                 continue;
             }
+            let was = m.props.len();
             if put_pick(m, sp, &p, id, x, y, 0.0, 1.0) {
+                grant(m.props[was..].iter());
                 done = true;
                 break;
             }
@@ -3295,7 +3313,7 @@ fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Res
     };
     wall_up_secrets(m);
     if matches!(p.kind, Kind::House | Kind::Tavern | Kind::Jarl | Kind::Church | Kind::Arena | Kind::Town | Kind::Walls) {
-        clear_ways(m, p);
+        clear_ways(m);
     }
     wear::wear(m, p, &marks);
     mood(m, p);
@@ -3305,21 +3323,27 @@ fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Res
 /// Последнее слово о проходах — за «Проверкой»: клетками мерить грубее, чем ходит фишка. Что
 /// затыкает проход или дверь, уходит; вместо очага, стойки, кровати — мелочь рядом, если дело в ней.
 /// Вещи по просьбе остаются.
-fn clear_ways(m: &mut Map, p: &Plan) {
+fn clear_ways(m: &mut Map) {
     const DEAR: [&str; 14] = ["fireplace", "oven", "forge", "anvil", "bar_counter", "bed", "bed_double", "altar", "altar_cloth", "throne", "table", "statue_figure", "well", "fountain"];
     const NEAR: f32 = 2.5;
-    let asked: Vec<&str> = p.objects.iter().chain(p.rooms.iter().flat_map(|r| &r.objects)).filter_map(|n| plan::object_id(n)).collect();
-    let kept = |q: &Prop| asked.iter().any(|id| fits(id, &q.asset));
+    let granted = GRANTED.with(|g| g.take());
+    // Просьбу держит последняя её вещь: из трёх бочек комнаты две, если надо, уйдут. `out` — уже уходят.
+    let kept = |m: &Map, k: usize, out: &[usize]| {
+        granted.iter().any(|things| {
+            let of = |q: &Prop| things.iter().any(|(asset, at)| *asset == q.asset && *at == q.pos);
+            of(&m.props[k]) && !m.props.iter().enumerate().any(|(i, q)| i != k && !out.contains(&i) && of(q))
+        })
+    };
     let dear = |q: &Prop| DEAR.iter().any(|id| fits(id, &q.asset));
-    let stuck = |m: &Map| -> Vec<Vec<usize>> { dungeon::staging::audit_ways(m).into_iter().map(|i| i.objects).filter(|o| !o.is_empty()).collect() };
-    let apart = |a: &Prop, b: &Prop| (a.pos[0] - b.pos[0]).hypot(a.pos[1] - b.pos[1]);
-    let mut now = stuck(m);
+    let groups = |found: Vec<crate::check::Issue>| -> Vec<Vec<usize>> { found.into_iter().map(|i| i.objects).filter(|o| !o.is_empty()).collect() };
+    let apart = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let mut now = groups(dungeon::staging::audit_ways(m));
     // Мелочь — разом по всей карте, по одной вещи на место: в городе таких мест бывает много.
     for _ in 0..4 {
         let mut out: Vec<usize> = Vec::new();
         for things in &now {
-            let it = things.iter().copied().filter(|&k| !kept(&m.props[k]) && !dear(&m.props[k])).max();
-            out.extend(it.filter(|&k| out.iter().all(|&o| apart(&m.props[o], &m.props[k]) > 2.0 * NEAR)));
+            let it = things.iter().copied().filter(|&k| !dear(&m.props[k]) && !kept(m, k, &out)).max();
+            out.extend(it.filter(|&k| out.iter().all(|&o| apart(m.props[o].pos, m.props[k].pos) > 2.0 * NEAR)));
         }
         if out.is_empty() {
             break;
@@ -3329,29 +3353,52 @@ fn clear_ways(m: &mut Map, p: &Plan) {
             k += 1;
             !out.contains(&(k - 1))
         });
-        now = stuck(m);
+        now = groups(dungeon::staging::audit_ways(m));
     }
-    // Остальное — по одной вещи с примеркой: сперва соседняя мелочь, потом она сама.
-    let mut left: Vec<[f32; 2]> = Vec::new();
-    while let Some(things) = now.iter().find(|t| !left.contains(&m.props[t[0]].pos)).cloned() {
-        let to = |k: usize| things.iter().map(|&t| apart(&m.props[t], &m.props[k])).fold(f32::MAX, f32::min);
-        let mut try_out: Vec<usize> = (0..m.props.len()).filter(|&k| !kept(&m.props[k]) && !dear(&m.props[k]) && to(k) < NEAR).collect();
-        try_out.sort_by(|&a, &b| to(a).total_cmp(&to(b)));
-        try_out.truncate(8);
-        try_out.extend(things.iter().rev().copied().filter(|&k| !kept(&m.props[k])));
-        let better = try_out.into_iter().find_map(|k| {
-            let q = m.props.remove(k);
-            let then = stuck(m);
-            if then.len() < now.len() {
-                return Some(then);
+    if now.is_empty() {
+        return;
+    }
+    // Остальное — по одной вещи с примеркой: сперва соседняя мелочь, потом она сама. Примерка
+    // смотрит только рядом, а после круга по всем местам — снова вся карта.
+    let edges: Vec<([f64; 2], [f64; 2])> = m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from))).collect();
+    // Места — по самим вещам: номера сдвигаются. `left` — где ничто не помогло.
+    let mut left: Vec<Vec<[f32; 2]>> = Vec::new();
+    loop {
+        let spots: Vec<Vec<[f32; 2]>> = now.iter().map(|t| t.iter().map(|&k| m.props[k].pos).collect()).filter(|s| !left.contains(s)).collect();
+        let was_props = m.props.len();
+        for spot in spots {
+            let (x0, y0) = spot.iter().fold((f32::MAX, f32::MAX), |a, q| (a.0.min(q[0]), a.1.min(q[1])));
+            let (x1, y1) = spot.iter().fold((f32::MIN, f32::MIN), |a, q| (a.0.max(q[0]), a.1.max(q[1])));
+            let (x, y) = (x0.floor() as i32, y0.floor() as i32);
+            let r = Room { x, y, w: x1.ceil() as i32 - x, h: y1.ceil() as i32 - y };
+            let near = |m: &Map| groups(dungeon::staging::audit_ways_near(m, &edges, r));
+            let to = |q: &Prop| spot.iter().map(|&t| apart(t, q.pos)).fold(f32::MAX, f32::min);
+            let found = near(m);
+            // Проход уже открыла уборка по соседству.
+            if !found.iter().flatten().any(|&k| spot.contains(&m.props[k].pos)) {
+                continue;
             }
-            m.props.insert(k, q);
-            None
-        });
-        match better {
-            Some(then) => now = then,
-            None => left.push(m.props[things[0]].pos),
+            let was = found.len();
+            let mut try_out: Vec<usize> = (0..m.props.len()).filter(|&k| to(&m.props[k]) < NEAR && !dear(&m.props[k]) && !kept(m, k, &[])).collect();
+            try_out.sort_by(|&a, &b| to(&m.props[a]).total_cmp(&to(&m.props[b])));
+            try_out.truncate(8);
+            try_out.extend((0..m.props.len()).rev().filter(|&k| spot.contains(&m.props[k].pos) && dear(&m.props[k]) && !kept(m, k, &[])));
+            let better = try_out.into_iter().any(|k| {
+                let q = m.props.remove(k);
+                if near(m).len() < was {
+                    return true;
+                }
+                m.props.insert(k, q);
+                false
+            });
+            if !better {
+                left.push(spot);
+            }
         }
+        if m.props.len() == was_props {
+            break;
+        }
+        now = groups(dungeon::staging::audit_ways(m));
     }
 }
 
@@ -4023,8 +4070,56 @@ mod tests {
             let warn = build(&mut m, &p, 0, Palette::builtin()).unwrap().warnings;
             for n in &want {
                 let id = plan::object_id(n).unwrap();
-                assert!(m.props.iter().any(|q| fits(id, &q.asset)) || warn.iter().any(|w| w.contains("не поместился")), "просьба{i}: «{n}» пропал молча");
+                let told = |w: &String| w.contains("не поместился") && w.contains(&library::label(&key(id)));
+                assert!(m.props.iter().any(|q| fits(id, &q.asset)) || warn.iter().any(told), "просьба{i}: «{n}» пропал молча: {warn:?}");
             }
+        }
+    }
+
+    /// Просьбу держит её собственная вещь, а не всё, что похоже: чужие бочки из прохода уходят.
+    #[test]
+    fn a_wish_keeps_only_its_own_things() {
+        // Ход в полторы клетки между длинными стенами, в нём две бочки.
+        let places = [[10.0, 4.8], [15.0, 4.8]];
+        let left = |granted: Vec<Vec<usize>>| -> Vec<[f32; 2]> {
+            let mut m = Map::new(24, 12);
+            for y in [4.0, 5.6] {
+                m.walls.push(Wall { points: vec![[1.0, y], [23.0, y]], closed: false, bends: Vec::new(), low: false, style: None });
+            }
+            places.iter().for_each(|&at| drop(&mut m, "barrel", at, 0.0, 1.0));
+            assert_eq!(dungeon::staging::audit_ways(&m).len(), 2, "обе затыкают ход");
+            let _guard = PaletteGuard;
+            granted.iter().for_each(|g| grant(g.iter().map(|&k| &m.props[k])));
+            clear_ways(&mut m);
+            m.props.iter().map(|q| q.pos).collect()
+        };
+        assert!(left(vec![]).is_empty());
+        assert_eq!(left(vec![vec![0]]), [places[0]]);
+        assert_eq!(left(vec![vec![0], vec![1]]), places);
+        assert_eq!(left(vec![vec![0, 1]]).len(), 1, "просьбе хватит и одной");
+    }
+
+    /// Одна просьба о бочке не бережёт все бочки города.
+    #[test]
+    fn a_wish_does_not_plug_the_town() {
+        for i in 0..4 {
+            let mut p = Plan::random(&opt(Kind::Town, &format!("рев{i}")), [48, 40]);
+            p.objects = vec!["бочка".into()];
+            let mut m = Map::new(48, 40);
+            build(&mut m, &p, 0, Palette::builtin()).unwrap();
+            let bad: Vec<String> = dungeon::staging::audit_ways(&m).into_iter().filter(|q| !q.objects.is_empty()).map(|q| q.text).collect();
+            assert!(bad.is_empty(), "рев{i}: {bad:#?}");
+        }
+    }
+
+    /// В спальне ярла есть очаг, как бы ни было тесно.
+    #[test]
+    fn a_jarl_sleeps_by_the_fire() {
+        for i in 0..30 {
+            let o = Options { density: [0.5, 0.9, 0.2][i % 3], season: [Season::Summer, Season::Winter, Season::Autumn][i / 2 % 3], ..opt(Kind::Jarl, &format!("рев{i}")) };
+            let mut m = Map::new(40, 32);
+            build(&mut m, &Plan::random(&o, [40, 32]), 0, Palette::builtin()).unwrap();
+            assert!(m.props.iter().any(|q| fits("fireplace", &q.asset)), "рев{i}: очага нет");
         }
     }
 

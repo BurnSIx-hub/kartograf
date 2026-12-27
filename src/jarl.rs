@@ -258,7 +258,7 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
     let council = Room { x: hx1, y: axis, w: EAST, h: y1 - axis };
     sp.room = Some(bed);
     by_side(m, &mut sp, rng, bed, "bed_double", 1.3, false, &[1]);
-    by_side(m, &mut sp, rng, bed, "fireplace", 1.0, false, &[0]);
+    quarter::main_thing(m, &mut sp, rng, bed, "fireplace", 1.0, &[&[0]]);
     for n in ["wardrobe", "chest", "weapon_rack", "armchair", "bookshelf"] {
         by_wall(m, &mut sp, rng, bed, n, 0.9, true);
     }

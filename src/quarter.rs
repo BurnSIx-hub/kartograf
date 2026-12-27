@@ -812,7 +812,7 @@ fn on_back(r: Room, h: Room, back: i32) -> bool {
 /// То, без чего комната не она сама: печь пекаря, горн, очаг. Места, где мимо пройдут, нет — встаёт
 /// и так: комнату после разберёт [`clear_ways`].
 #[allow(clippy::too_many_arguments)]
-fn main_thing(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, name: &str, scale: f32, walls: &[&[i32]]) {
+pub(super) fn main_thing(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, name: &str, scale: f32, walls: &[&[i32]]) {
     for asked in [false, true] {
         sp.asked = asked;
         let done = walls.iter().any(|w| by_side(m, sp, rng, r, name, scale, false, w));
@@ -994,7 +994,7 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, u: Use, plot: &Plo
             // Отдельная зала: свой камин с креслами, обеденный стол посередине,
             // полка, цветы. Сюда подают ужин, сюда же ведут гостей почище.
             if !hearth(m, sp, rng, r, &not_face) {
-                by_side(m, sp, rng, r, "fireplace", 1.0, false, &not_face);
+                main_thing(m, sp, rng, r, "fireplace", 1.0, &[&not_face]);
             }
             let (cw, ch) = dining_cell();
             let (cx, cy) = (r.x + (r.w - cw) / 2, r.y + (r.h - ch) / 2);
@@ -1116,7 +1116,7 @@ fn tavern_hall(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, face: i32, d
     // Очаг — у боковой стены.
     let lateral: Vec<i32> = (0..4).filter(|s| s % 2 != face % 2).collect();
     if !hearth(m, sp, rng, r, &lateral) {
-        by_side(m, sp, rng, r, "fireplace", 1.0, false, &lateral);
+        main_thing(m, sp, rng, r, "fireplace", 1.0, &[&lateral]);
     }
     let big = len * depth >= 90;
     // Лестница наверх — к комнатам постояльцев, в углу у боковой стены.
