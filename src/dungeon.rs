@@ -26,7 +26,7 @@ use crate::plan::DungeonKind;
 #[path = "crypt.rs"]
 mod crypt;
 #[path = "staging.rs"]
-mod staging;
+pub(super) mod staging;
 pub(super) use staging::audit;
 #[path = "prison.rs"]
 mod prison;

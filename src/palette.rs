@@ -75,7 +75,7 @@ const FLOORS: &[Slot] = &[
     // номеру: 01 бирюза, 02 синяя, 03 голубая, 04 зелёная, 05 оливковая, 06 бурая,
     // 07 серая. Из любой брался то омут цвета ряски, то лужа. Мелководье — бирюза и
     // голубая рябь, глубина — синяя; «непрозрачная» без ряби рядом не смотрится.
-    ("water_shallow", &[&["water", "shallow"], &["shallow"], &["water"], &["мелководье"], &["вода"]], &["deep", "fall", "lily", "opaque", "arctic", "02", "04", "05", "06", "07"]),
+    ("water_shallow", &[&["water", "shallow"], &["shallow"], &["water"], &["мелководье"], &["вода"]], &["deep", "fall", "lily", "opaque", "arctic", "cryo", "02", "04", "05", "06", "07"]),
     ("water_deep", &[&["water", "deep"], &["deep"], &["water", "still", "02"], &["глубина"]], &["fall"]),
     // Глубина моря — тёмная бирюза (`Water_Still_A_01`, `C_01`): на снимках у
     // берегов моря вода зелёно-бирюзовая, синяя `_02` выходила чернильной.
@@ -160,6 +160,25 @@ const FLOORS: &[Slot] = &[
     ("ruin_grass", &[&["grass", "e", "01"]], &[]),
     ("ruin_grass_rough", &[&["grass", "rough", "a", "01"], &["grass", "d", "01"]], &[]),
     ("ruin_dirt", &[&["dirt", "d", "01"]], &[]),
+    // Земля местности поимённо: у FA номер текстуры значит разное, и наугад луг выходил
+    // бурым или почти чёрным, а дорога по нему — невидимой.
+    ("wild_meadow", &[&["grass", "a", "03"], &["grass", "g", "01"], &["grass", "f", "01"]], WILD_NOT),
+    ("wild_lush", &[&["grass", "a", "06"], &["grass", "short", "b", "01"]], &["marsh", "rough", "sparse", "wild"]),
+    ("wild_dry", &[&["grass", "a", "09"], &["grass", "b", "01"]], WILD_NOT),
+    ("wild_rust", &[&["grass", "a", "01"], &["grass", "a", "04"]], WILD_NOT),
+    ("wild_wood", &[&["forest", "floor", "twigs", "03"], &["forest", "floor", "leaves", "d", "01"]], &[]),
+    ("wild_fall", &[&["forest", "floor", "leaves", "a", "01"], &["forest", "floor", "leaves", "b", "01"], &["forest", "floor", "leaves", "c", "01"]], &[]),
+    ("wild_road", &[&["dirt", "b", "03"], &["dirt", "b", "04"], &["dirt", "a", "04"]], &[]),
+    ("wild_field", &[&["dirt", "d", "02"], &["dirt", "d", "03"]], &[]),
+    ("wild_river", &[&["water", "still", "a", "01"], &["water", "still", "a", "03"], &["water", "still", "c", "01"], &["water", "still", "c", "03"]], &["overlay"]),
+    ("wild_pond", &[&["water", "still", "a", "05"], &["water", "still", "b", "05"]], &["overlay"]),
+    // Сырая земля у пруда. Не `Marsh`: та сама жижа, а под жидкостью рельефа не видно.
+    ("wild_damp", &[&["grassy", "dirt", "b", "01"], &["grassy", "dirt", "b", "03"]], &[]),
+    ("wild_silt", &[&["wet", "mud", "b", "03"], &["wet", "mud", "b", "01"], &["wet", "mud", "e", "02"]], &["overlay"]),
+    ("wild_shoal", &[&["gravel", "01", "earthy", "g"], &["gravel", "01", "earthy", "h"], &["gravel", "01", "earthy", "f"]], &[]),
+    ("wild_shoal_cold", &[&["gravel", "02", "slate", "g"], &["gravel", "02", "slate", "h"], &["gravel", "02", "slate", "i"]], &[]),
+    // Дорога зимой: снег разъезжен до земли.
+    ("wild_thaw", &[&["grassy", "snow", "c1"]], &[]),
     ("ruin_snow", &[&["snow", "c1", "01"]], &["sand"]),
     ("ruin_snow_fresh", &[&["snow", "a1", "01"]], &["sand", "disturbed"]),
     ("ruin_snow_trod", &[&["snow", "disturbed", "a1"]], &[]),
@@ -578,6 +597,7 @@ const OBJECTS: &[Slot] = &[
     // Грибы у болота — бурые и белые; светящиеся Подземья — для грибной пещеры.
     ("mushroom", &[&["mushroom", "brown"], &["mushroom", "tan"], &["mushroom", "white"], &["гриб"]], &["stalk"]),
     ("mushroom_glow", &[&["underdark", "mushroom"]], &["stalk"]),
+    ("wild_reeds", &[&["reeds", "cattail"], &["reeds", "sedge"], &["камыш"]], &[]),
     ("cattail", &[&["cattail", "brown"], &["cattail", "yellow"], &["рогоз"]], &[]),
     // Руины под открытым небом (`ruins.rs`): кладка камень к камню, осыпь, упавшие колонны.
     ("ruin_block", &[&["rubble", "brick", "stone"]], &["broken", "pile"]),
@@ -671,7 +691,36 @@ const OBJECTS: &[Slot] = &[
     ("ruin_grass_sand", &[&["desert", "grass", "dry", "patch"]], &[]),
     ("ruin_sage", &[&["sage", "brush", "dry"]], &[]),
     ("ruin_cactus", &[&["cactus", "green", "a1"], &["cactus", "green", "a2"], &["cactus", "green", "a3"], &["cactus", "green", "a4"], &["cactus", "green", "a5"]], &["chunky", "saguaro"]),
+    // Местность (`wilds.rs`): что стоит и лежит в её местах.
+    ("wild_den", &[&["cliff", "entrance", "stone", "earthy", "a3"], &["cliff", "entrance", "stone", "earthy", "a4"], &["cliff", "entrance", "stone", "earthy", "a5"]], &["underdark"]),
+    // Темнота в проёме логова — тени FA друг на друге.
+    ("wild_dark", &[&["shadow", "b", "60", "circle", "full"]], &[]),
+    ("wild_nest", &[&["nest", "huge"], &["nest", "large", "mossy"]], &["crows"]),
+    ("wild_beast", &[&["skeleton", "white", "deer", "2x1"], &["skeleton", "white", "cow", "3x2"], &["skeleton", "white", "boar", "2x1"], &["skeleton", "white", "bear", "3x2"]], &["skull", "ribcage", "leg", "jaw", "spine", "bloody"]),
+    ("wild_log", &[&["log", "light", "6x2"], &["log", "light", "5x2"]], &["bridge", "pile", "fir"]),
+    ("wild_trunk", &[&["fir", "log", "ashen", "1x3"], &["fir", "log", "light", "1x3"]], &["snowy"]),
+    ("wild_seat", &[&["fir", "log", "ashen", "1x2"], &["fir", "log", "mossy", "1x2"]], &["snowy"]),
+    ("wild_axe", &[&["woodchopping", "axe", "wood"]], &["bloody"]),
+    ("wild_saw", &[&["crosscut", "saw", "wood"]], &[]),
+    ("wild_wagon", &[&["wagon", "wood", "ashen", "d1"], &["wagon", "wood", "ashen", "e1"], &["wagon", "wood", "ashen", "e2"]], &["filled"]),
+    ("wild_wheel", &[&["wheel", "wood", "ashen", "a1"], &["wheel", "wood", "ashen", "b1"], &["wheel", "wood", "ashen", "d1"]], &["steering", "spinning", "water", "gear"]),
+    ("wild_plough", &[&["plough", "wood", "ashen"], &["plough", "wood", "walnut"]], &["yoke"]),
+    ("wild_scarecrow", &[&["scarecrow", "brown", "a2"], &["scarecrow", "yellow", "a2"], &["scarecrow", "green", "a2"]], &["hat"]),
+    ("wild_hive", &[&["beehive", "wicker"]], &[]),
+    ("wild_shelter", &[&["lean", "to", "wood", "ashen"]], &[]),
+    ("wild_boat", &[&["rowboat", "wood", "ashen"]], &["broken", "upsidedown"]),
+    ("wild_sign", &[&["sign", "post", "wood", "ashen"], &["sign", "post", "wood", "dark"]], &[]),
+    ("wild_dirt", &[&["pile", "dirt", "01", "c2"], &["pile", "dirt", "01", "c3"]], &[]),
+    ("wild_cabbage", &[&["cabbage", "green", "a1"], &["cabbage", "green", "a2"]], &["leaf"]),
+    ("wild_pumpkin", &[&["pumpkin", "orange1"], &["pumpkin", "orange2"]], &["piece", "carved", "lit"]),
+    ("wild_net", &[&["net", "01", "pile", "2x1"], &["net", "01", "pile", "1x1"]], &[]),
+    ("wild_fish", &[&["fish", "01", "pile", "1x1"]], &[]),
+    ("wild_tackle", &[&["fishing", "tackle"]], &["metal"]),
+    ("wild_arrow", &[&["arrow", "a", "01"], &["arrow", "a", "02"], &["arrow", "stuck"]], &["colorable", "quiver"]),
 ];
+
+/// Травы с тем же номером, но другого семейства.
+const WILD_NOT: &[&str] = &["marsh", "rough", "sparse", "wild", "wind", "short", "long", "medium"];
 
 const WALLS: &[Slot] = &[
     ("wall_stone_blocks", &[&["stone", "block"], &["stone", "blocks"], &["stone"], &["камень"]], &["field", "rubble", "ruin", "ruined", "cave", "rough"]),
@@ -976,6 +1025,22 @@ const NEAR: &[(&str, &str)] = &[
     ("ruin_grass", "grass_dry"),
     ("ruin_grass_rough", "rough_grass"),
     ("ruin_dirt", "dirt"),
+    ("wild_meadow", "meadow"),
+    ("wild_lush", "meadow"),
+    ("wild_dry", "dry_grass"),
+    ("wild_rust", "rough_grass"),
+    ("wild_wood", "forest_floor"),
+    ("wild_fall", "forest_floor"),
+    ("wild_road", "dirt"),
+    ("wild_field", "mud"),
+    ("wild_river", "water_deep"),
+    ("wild_pond", "water_deep"),
+    ("wild_damp", "rough_grass"),
+    ("wild_silt", "mud"),
+    ("wild_reeds", "cattail"),
+    ("wild_shoal", "gravel"),
+    ("wild_shoal_cold", "gravel"),
+    ("wild_thaw", "dirt"),
     ("ruin_snow", "snow"),
     ("ruin_snow_fresh", "snow"),
     ("ruin_snow_trod", "snow"),

@@ -733,6 +733,14 @@ impl Dents {
         Some(self.put(k, new))
     }
 
+    /// Налить в яму у точки до высоты `level`, клетки: рекам нужен берег, а не доля самого
+    /// глубокого омута.
+    pub fn pour_to(&mut self, p: [f32; 2], material: u8, own: bool, level: f32) -> Option<usize> {
+        let k = self.pour(p, material, own, 1.0)?;
+        let q = &self.pools[k];
+        self.set_level(k, (level - q.low) / (full(q.low, q.brim) - q.low).max(1e-3))
+    }
+
     /// Поменять уровень налитого `k`. Ответ — его новый номер.
     pub fn set_level(&mut self, k: usize, part: f32) -> Option<usize> {
         let p = self.pools.get(k)?;

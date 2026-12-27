@@ -83,6 +83,8 @@ mod walls;
 mod jarl;
 #[path = "ruins.rs"]
 mod ruins;
+#[path = "wilds.rs"]
+mod wilds;
 #[path = "wear.rs"]
 mod wear;
 #[path = "osm.rs"]
@@ -1659,17 +1661,23 @@ fn square_crossing(path: &mut Path, river: &Stream, size: [f32; 2]) {
     path.points = out;
 }
 
-/// Мост через реку там, где `path` её пересекает: по ходу дороги и серединой на
-/// ней, концами на сухом за галькой. Картинка тянется по длине под ширину
-/// реки (до полутора раз), а сверх того — растёт целиком.
-fn bridge(m: &mut Map, path: &Path, river: &Stream) -> bool {
-    let Some((at, along)) = crossing(path, &river.water) else { return false };
-    let mut rot = along;
+/// Где на `path` стоять мосту: середина, направление в градусах и длина до сухого.
+fn deck(path: &Path, river: &Stream) -> Option<([f32; 2], f32, f32)> {
+    let (at, along) = crossing(path, &river.water)?;
     // Наискось через реку мост длиннее: ширина берега по ходу дороги.
     let skew = flow_at(river, at).map_or(1.0, |f| {
         let a = along.to_radians();
         (f[0] * a.sin() - f[1] * a.cos()).abs().max(0.5)
     });
+    Some((at, along, river.bank.width / skew + 1.4))
+}
+
+/// Мост через реку там, где `path` её пересекает: по ходу дороги и серединой на
+/// ней, концами на сухом за галькой. Картинка тянется по длине под ширину
+/// реки (до полутора раз), а сверх того — растёт целиком.
+fn bridge(m: &mut Map, path: &Path, river: &Stream) -> bool {
+    let Some((at, along, span)) = deck(path, river) else { return false };
+    let mut rot = along;
     let pick = asset("bridge");
     let [l, t, r, u] = bounds(&pick, "bridge", 0.0, 1.0);
     // Длинная сторона картинки — вдоль хода: у встроенного и у FA мост лежит по x.
@@ -1678,7 +1686,6 @@ fn bridge(m: &mut Map, path: &Path, river: &Stream) -> bool {
     if !lengthwise {
         rot -= 90.0;
     }
-    let span = river.bank.width / skew + 1.4;
     let f = span / long.max(0.5);
     let scale = if f > 1.5 { f / 1.5 } else if f < 0.75 { f / 0.75 } else { 1.0 };
     let stretch = f / scale;
@@ -3016,6 +3023,7 @@ fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Res
         Kind::Walls => walls::town_wall(m, p, &mut rng, &mut warnings),
         Kind::Jarl => jarl::jarl(m, p, &mut rng, &mut warnings),
         Kind::Ruins => ruins::ruins(m, p, &mut marks, &mut warnings),
+        Kind::Wilds => wilds::wilds(m, p, &mut marks, &mut warnings),
     };
     wall_up_secrets(m);
     wear::wear(m, p, &marks);
@@ -3309,13 +3317,18 @@ mod tests {
         }
     }
 
+    /// Кусок стены — из старых руин посреди местности: их размывает, как и отдельные руины.
+    fn by_old(marks: &wear::Marks, s: &map::Segment) -> bool {
+        marks.old.is_some_and(|[l, t, r, b]| [s.0, s.1].iter().all(|q| q[0] >= l && q[0] <= r && q[1] >= t && q[1] <= b))
+    }
+
     #[test]
     fn only_ruins_have_walls_over_washed_out_pits() {
         use crate::plan::RuinPlace;
-        let hung = |m: &Map| {
+        let hung = |m: &Map, marks: &wear::Marks| {
             let half = m.wall_style.width / 2.0;
             let edges = m.room_edges();
-            let walls = m.walls.iter().filter(|w| !w.is_decor()).flat_map(|w| w.segments()).chain(edges).map(|s| (s, half));
+            let walls = m.walls.iter().filter(|w| !w.is_decor()).flat_map(|w| w.segments()).chain(edges).filter(|s| !by_old(marks, s)).map(|s| (s, half));
             m.dents.as_ref().map_or(0, |d| d.undermined(walls).len())
         };
         let (mut washed, mut all) = (0, 0);
@@ -3325,8 +3338,8 @@ mod tests {
                     let mut m = Map::new(44, 34);
                     let mut plan = Plan::random(&opt(kind, seed), [44, 34]);
                     plan.options.ruin_place = place;
-                    build(&mut m, &plan, 0, Palette::builtin()).unwrap();
-                    let n = hung(&m);
+                    let marks = build_marked(&mut m, &plan, 0, Palette::builtin()).unwrap().1;
+                    let n = hung(&m, &marks);
                     if kind == Kind::Ruins {
                         (washed, all) = (washed + (n > 0) as usize, all + 1);
                         assert!(n <= 8, "«{seed}»: подмыта каждая стена, {n}");
@@ -3362,10 +3375,15 @@ mod tests {
             let at = |p: [f32; 2]| d.lift_at(p).abs();
             // Трава, щебень и куст на склоне — обычное дело, но над подкопом они не висят.
             let loose = |q: &map::Prop| q.ground || map::name_traits(&q.asset).bush;
-            for q in m.props.iter().filter(|q| loose(q)) {
+            // Над водой в русле и пруду — только то, чему там место: оно на воде, а не на дне.
+            let afloat = |q: &map::Prop| {
+                let wet = q.corners().into_iter().chain([q.pos]).any(|p| d.pool_at(p).is_some());
+                wet && (map::bridge_by_name(&q.asset) || ["wild_boat", "wild_reeds", "cattail", "lilypad"].iter().any(|s| fits(s, &q.asset)))
+            };
+            for q in m.props.iter().filter(|q| loose(q) && !afloat(q)) {
                 assert!(d.lift_at(q.pos) >= -crate::dents::FOOTING, "{what}: «{}» висит над ямой у {:?}", q.asset, q.pos);
             }
-            for q in m.props.iter().filter(|q| !q.is_canopy() && !loose(q) && !q.with_walls()) {
+            for q in m.props.iter().filter(|q| !q.is_canopy() && !loose(q) && !q.with_walls() && !afloat(q)) {
                 let most = q.corners().iter().map(|c| at([0, 1].map(|k| q.pos[k] + (c[k] - q.pos[k]) * 0.7))).fold(at(q.pos), f32::max);
                 assert!(most <= 0.7 * FT, "{what}: «{}» у {:?} перекошен на {:.1} фута", q.asset, q.pos, most / FT);
             }
@@ -3394,7 +3412,7 @@ mod tests {
                     assert!(lines.iter().any(|(l, w)| l.windows(2).any(|s| map::segment_distance(p, s[0], s[1]) < *w)), "{what}: колея вне дороги у {p:?}");
                 });
             }
-            let walls: Vec<_> = m.walls_by_dents(&m.room_edges()).into_iter().map(|w| w.0).collect();
+            let walls: Vec<_> = m.walls_by_dents(&m.room_edges()).into_iter().map(|w| w.0).filter(|w| !by_old(marks, &w.0)).collect();
             d.undermined(walls).len()
         };
         for kind in Kind::ALL {

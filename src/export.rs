@@ -612,7 +612,7 @@ fn bridge_cut(p: &map::Prop, visible: Option<[f32; 4]>) -> Vec<[f32; 2]> {
 }
 
 /// Точка внутри замкнутой ломаной (чётность пересечений).
-fn inside(p: [f32; 2], poly: &[[f32; 2]]) -> bool {
+pub fn inside(p: [f32; 2], poly: &[[f32; 2]]) -> bool {
     let mut c = false;
     for w in poly.windows(2) {
         let (a, b) = (w[0], w[1]);

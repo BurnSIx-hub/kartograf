@@ -854,7 +854,7 @@ impl Plan {
                     plan.rooms.push(RoomSpec::new(format!("{}{}", role_id(role), k + 1), role));
                 }
             }
-            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
+            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
         }
         // На крошечной карте столько комнат не поместится: лишние отпадают с конца.
         while plan.rooms.len() > 1 && plan.validate(size).is_err() {
@@ -1033,7 +1033,7 @@ impl Plan {
                     errors.push(format!("комнаты не помещаются: им нужно хотя бы {need} клеток, на карте {w}×{h} их {}", w * h));
                 }
             }
-            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
+            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
     }
@@ -1043,7 +1043,7 @@ impl Plan {
         let mut out = Vec::new();
         let kind = self.kind.label();
         match self.kind {
-            Kind::Cave | Kind::Forest | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {
+            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {
                 if !self.rooms.is_empty() {
                     out.push(format!("{kind}: комнаты не используются ({} шт. пропущено)", self.rooms.len()));
                 }
@@ -1059,11 +1059,11 @@ impl Plan {
                 if self.kind == Kind::Forest && matches!(self.river, River::North | River::South) {
                     out.push("лес: река идёт с севера на юг, подходит только восток или запад".into());
                 }
-                if self.kind != Kind::Forest && !self.river.is_auto() {
+                if !matches!(self.kind, Kind::Forest | Kind::Wilds) && !self.river.is_auto() {
                     out.push(format!("{kind}: река не поддерживается"));
                 }
-                if self.kind != Kind::Forest && !self.hills.is_auto() {
-                    out.push(format!("{kind}: рельеф пока только у леса"));
+                if !matches!(self.kind, Kind::Forest | Kind::Wilds) && !self.hills.is_auto() {
+                    out.push(format!("{kind}: рельеф пока только у леса и местности"));
                 }
             }
             Kind::Dungeon | Kind::Cyber => {

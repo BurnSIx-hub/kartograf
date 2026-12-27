@@ -58,6 +58,10 @@ impl Site<'_> {
             self.lane(&trail, 0.7);
             self.trails.push(trail);
         }
+        // У гостя дорогу к двери приведёт хозяйка карты.
+        if self.guest {
+            return;
+        }
         self.road = line;
         let siege = self.siege.map(|s| side_of(s.1));
         let not: Vec<usize> = [Some(front), siege].into_iter().flatten().collect();
@@ -111,10 +115,12 @@ impl Site<'_> {
             RuinPlace::Snow => ("ruin_snow", &["ruin_snow_fresh", "ruin_snow_fresh", "ruin_snow_grassy", "ruin_snow_trod", "ruin_snow_rocky"], 43.0, (1.4, 4.0)),
             RuinPlace::Desert => ("ruin_sand", &["ruin_sand_b", "ruin_sand_b", "ruin_sand_b", "ruin_sand"], 50.0, (1.5, 4.5)),
         };
-        let ground = self.mat(base, "");
-        let (w, h) = (self.m.width as i32, self.m.height as i32);
-        self.m.paint_rect(Layer::Floor, (0, 0), (w - 1, h - 1), Some(ground));
-        for _ in 0..(area / per) as i32 {
+        if !self.guest {
+            let ground = self.mat(base, "");
+            let (w, h) = (self.m.width as i32, self.m.height as i32);
+            self.m.paint_rect(Layer::Floor, (0, 0), (w - 1, h - 1), Some(ground));
+        }
+        for _ in 0..if self.guest { 0 } else { (area / per) as i32 } {
             let (mat, at) = (self.mat(d.of(over), ""), d.within(self.whole()));
             let (rad, stretch) = (d.f(size.0, size.1), d.f(0.8, 1.7));
             self.blob(d, mat, at, rad, stretch, 0.87);
@@ -416,7 +422,7 @@ impl Site<'_> {
 
     /// Деревья на просторе: по одному на `per` клеток, не ближе `far` к стенам.
     fn grove(&mut self, d: &mut Dice, slots: &[&'static str], per: f32, far: f32, scale: (f32, f32)) {
-        let free = (self.w * self.h - self.floor_size()).max(0.0);
+        let free = if self.guest { 0.0 } else { (self.w * self.h - self.floor_size()).max(0.0) };
         for _ in 0..(free / per).round() as i32 {
             let slot = *d.of(slots);
             let around = [-0.6, -0.6, self.w + 0.6, self.h + 0.6];
@@ -535,7 +541,7 @@ impl Site<'_> {
         self.caps(d, "ruin_snow_cap", 0.35, 0.44, false);
         self.caps(d, "ruin_snow_cap", -0.1, 0.5, true);
         // Ельник островками: рядом с большой — поменьше.
-        let free = (area - self.floor_size()).max(0.0);
+        let free = if self.guest { 0.0 } else { (area - self.floor_size()).max(0.0) };
         for _ in 0..(free / 190.0).ceil() as i32 {
             let around = [-0.6, -0.6, self.w + 0.6, self.h + 0.6];
             let Some(c) = self.seek(d, 1.8, around, 80, |s, q| if s.near(q).0 < 3.2 || s.indoors(q) { 0.0 } else { s.rim(q) }) else { continue };

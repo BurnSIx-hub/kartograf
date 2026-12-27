@@ -423,7 +423,7 @@ pub(super) struct Stage<'a, G> {
 }
 
 /// Углы видимой части от середины холста и их рамка.
-pub(super) fn outline(p: &Pick, slot: &str, rot: f32, scale: f32) -> ([[f32; 2]; 4], [f32; 4]) {
+pub(in crate::procgen) fn outline(p: &Pick, slot: &str, rot: f32, scale: f32) -> ([[f32; 2]; 4], [f32; 4]) {
     let [l, t, r, b] = bounds(p, slot, 0.0, scale);
     let (s, c) = rot.to_radians().sin_cos();
     let q = [[l, t], [r, t], [r, b], [l, b]].map(|[x, y]| [x * c - y * s, x * s + y * c]);
@@ -1281,6 +1281,20 @@ pub(super) fn drawn(index: usize, p: &Prop) -> check::Obj {
 /// Карта глазами окна «Проверка»: те же правила по тем же картинкам, только без подписей.
 pub(in crate::procgen) fn audit(m: &Map, room_walls: &[([f64; 2], [f64; 2])]) -> Vec<check::Issue> {
     check::run(&view(m, room_walls.iter().copied(), &|_| true))
+}
+
+/// То же под открытым небом: дома — по крышам, как их видит окно «Проверка».
+pub(in crate::procgen) fn audit_open(m: &Map) -> Vec<check::Issue> {
+    let edges = m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from)));
+    let mut all = view(m, edges, &|_| true);
+    let pt = |q: [f32; 2]| q.map(f64::from);
+    all.houses = m.roofs.iter().enumerate().map(|(index, r)| check::House { index, area: Some([r.a[0], r.a[1], r.b[0], r.b[1]].map(f64::from)), points: Vec::new(), flat: r.shape == RoofShape::Flat }).collect();
+    let n = m.roofs.len();
+    all.houses.extend(m.outline_roofs.iter().enumerate().filter_map(|(i, r)| {
+        let p = r.pieces.first()?;
+        Some(check::House { index: n + i, area: None, points: p.rings.first()?.iter().map(|&q| pt(q)).collect(), flat: p.form == crate::map::RoofForm::Flat })
+    }));
+    check::run(&all)
 }
 
 /// Карта глазами проверки; предметы — только там, где `there`.

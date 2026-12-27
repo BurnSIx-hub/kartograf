@@ -199,7 +199,8 @@ impl Material {
             _ => {}
         }
         let key = match &self.paint {
-            Paint::Texture(k) => format!("{} {} {}", k.to_lowercase(), crate::library::label(k).to_lowercase(), self.name.to_lowercase()),
+            // Путь к самому паку — не про пол: в каждом есть «dungeondraft», а «dungeon» — камень.
+            Paint::Texture(k) => format!("{} {} {}", k.rsplit('|').next().unwrap_or(k).to_lowercase(), crate::library::label(k).to_lowercase(), self.name.to_lowercase()),
             Paint::Color(_) => self.name.to_lowercase(),
         };
         let has = |ws: &[&str]| ws.iter().any(|w| key.contains(w));
@@ -3805,6 +3806,16 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pack_path_does_not_turn_grass_into_stone() {
+        let m = |k: &str| Material { name: "Пол".into(), paint: Paint::Texture(k.into()), vary: false, live: Live::Auto, rot: 0.0, seep: Default::default() };
+        let pack = r"pack:E:\D&D\DungeonDraft Assets\FA_Objects_A_v3.51.dungeondraft_pack|textures/patterns/normal/";
+        assert_eq!(m(&format!("{pack}Grass_Pattern/Grass_A_03.webp")).surface(), Some('r'));
+        assert_eq!(m(&format!("{pack}Dirt_Pattern/Dirt_B_03.webp")).surface(), Some('d'));
+        assert_eq!(m(&format!("{pack}Stone_Pattern/Stone_Tile_A.webp")).surface(), Some('s'));
+        assert_eq!(m("builtin:dungeon_floor").surface(), Some('s'));
+    }
 
     #[test]
     fn a_spoiled_relief_upstairs_is_healed_like_on_the_first_floor() {

@@ -360,8 +360,8 @@ impl App {
                         }
                     });
                     ui.end_row();
-                    if opt.kind == generate::Kind::Forest {
-                        ui.label("Лес");
+                    if matches!(opt.kind, generate::Kind::Forest | generate::Kind::Wilds) {
+                        ui.label(if opt.kind == generate::Kind::Forest { "Лес" } else { "Время года" });
                         ui.horizontal(|ui| {
                             for s in crate::plan::Season::ALL {
                                 ui.selectable_value(&mut opt.season, s, s.label());

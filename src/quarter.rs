@@ -199,6 +199,11 @@ fn sub(r: Room, face: i32, u0: i32, v0: i32, du: i32, dv: i32) -> Room {
     }
 }
 
+/// Кусок участка — для тех, кто строит хутор ([`farmstead`]).
+pub(super) fn part(r: Room, face: i32, u0: i32, v0: i32, du: i32, dv: i32) -> Room {
+    sub(r, face, u0, v0, du, dv)
+}
+
 fn along(r: Room, face: i32) -> i32 {
     if face % 2 == 0 { r.w } else { r.h }
 }
@@ -1433,6 +1438,31 @@ fn emit_fence(m: &mut Map, fence: &Fence, style: &WallStyle) {
 }
 
 // ----- всё вместе -----
+
+/// Хутор на участке `r` лицом к `face`: дом, за ним двор с сараем. Калитка — на полосу `lane`
+/// сбоку от двора.
+pub(super) fn farmstead(m: &mut Map, rng: &mut Rng, r: Room, face: i32, lane: Room, season: Season) {
+    const HOUSE: i32 = 7;
+    let wide = along(r, face);
+    let yard = sub(r, face, 0, HOUSE, wide, deep(r, face) - HOUSE);
+    let mut plot = Plot { house: sub(r, face, 0, 0, wide, HOUSE), yard: Some(yard), face, trade: Trade::Home, rank: Rank::Back, goods: Goods::General };
+    m.wall_style = wall("wall_timber");
+    let (mut sp, mut taken): (_, Taken) = (Spots::new(m), BTreeMap::new());
+    let (st, roof) = look(rng, &plot, None, &["roof_thatch", "roof_shingle", "roof_thatch"]);
+    let mut own = vec![(plot.house, build_house(m, &mut sp, rng, &plot, st, &roof, &mut taken))];
+    // Сарай у хутора есть всегда.
+    own.extend((0..12).find_map(|_| outbuilding(m, &mut sp, rng, &mut plot, &mut taken)));
+    let edges = m.room_edges();
+    for (h, st) in &own {
+        let (ax, ay, bx, by) = (h.x as f32, h.y as f32, (h.x + h.w) as f32, (h.y + h.h) as f32);
+        let sides: Vec<_> = edges.iter().copied().filter(|s| [s.0, s.1].iter().all(|q| q[0] >= ax && q[0] <= bx && q[1] >= ay && q[1] <= by)).collect();
+        m.set_edge_look(&sides, st);
+    }
+    let houses: Vec<Room> = own.iter().map(|h| h.0).collect();
+    let mut fence: Fence = BTreeMap::new();
+    build_yard(m, &mut sp, rng, &plot, &houses, &[Street { r: lane, rank: Rank::Back, square: false }], &mut fence, &mut false, season, true);
+    emit_fence(m, &fence, &WallStyle { width: 0.18, ..wall(if rng.chance(0.7) { "wall_wood" } else { "wall_hedge" }) });
+}
 
 /// Клетки прямоугольников разом — одним мазком.
 fn paint_rects(m: &mut Map, rects: &[Room], material: usize) {

@@ -2001,6 +2001,12 @@ impl App {
         if !a["building"].is_null() {
             o.ruin = serde_json::from_value(a["building"].clone()).map_err(|_| "building: auto, monastery, outpost или temple")?;
         }
+        if !a["season"].is_null() {
+            o.season = serde_json::from_value(a["season"].clone()).map_err(|_| "season: summer, spring, autumn, winter или magic")?;
+        }
+        if !a["hills"].is_null() {
+            o.hills = serde_json::from_value(a["hills"].clone()).map_err(|_| "hills: auto, none, gentle или cliffs")?;
+        }
         // Новая карта — последней: ошибка в просьбе не должна стереть открытую.
         let side = |v: u64| v.min(u32::MAX as u64) as u32;
         let asked = a["width"].as_u64().zip(a["height"].as_u64()).map(|(w, h)| [side(w), side(h)]);

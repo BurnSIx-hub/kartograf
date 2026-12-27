@@ -48,19 +48,19 @@ const SUN: P = [0.62, 0.78];
 /// Сколько вариантов обвала примеряется.
 const TRIES: usize = 28;
 
-fn add(a: P, b: P, k: f32) -> P {
+pub(super) fn add(a: P, b: P, k: f32) -> P {
     [a[0] + b[0] * k, a[1] + b[1] * k]
 }
 
-fn gap(a: P, b: P) -> f32 {
+pub(super) fn gap(a: P, b: P) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-fn dot(a: P, b: P) -> f32 {
+pub(super) fn dot(a: P, b: P) -> f32 {
     a[0] * b[0] + a[1] * b[1]
 }
 
-fn mix(a: P, b: P, t: f32) -> P {
+pub(super) fn mix(a: P, b: P, t: f32) -> P {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
@@ -69,46 +69,46 @@ fn facing(d: P) -> f32 {
     (-d[0]).atan2(d[1]).to_degrees()
 }
 
-fn ray(a: f32) -> P {
+pub(super) fn ray(a: f32) -> P {
     [a.cos(), a.sin()]
 }
 
 /// Свой поток случайности на шаг постройки.
-struct Dice(Rng);
+pub(super) struct Dice(pub(super) Rng);
 
 impl Dice {
-    fn new(seed: &str, stage: &str) -> Self {
+    pub(super) fn new(seed: &str, stage: &str) -> Self {
         Self(Rng::new(&format!("{seed}/руины/{stage}")))
     }
 
-    fn f(&mut self, a: f32, b: f32) -> f32 {
+    pub(super) fn f(&mut self, a: f32, b: f32) -> f32 {
         a + (b - a) * self.0.random() as f32
     }
 
-    fn int(&mut self, a: i32, b: i32) -> i32 {
+    pub(super) fn int(&mut self, a: i32, b: i32) -> i32 {
         self.0.int(a, b)
     }
 
-    fn chance(&mut self, p: f32) -> bool {
+    pub(super) fn chance(&mut self, p: f32) -> bool {
         self.0.chance(p as f64)
     }
 
-    fn sign(&mut self) -> f32 {
+    pub(super) fn sign(&mut self) -> f32 {
         if self.chance(0.5) { 1.0 } else { -1.0 }
     }
 
-    fn turn(&mut self) -> f32 {
+    pub(super) fn turn(&mut self) -> f32 {
         self.f(0.0, 360.0)
     }
 
     /// Нормальное отклонение с разбросом `s`.
-    fn gauss(&mut self, s: f32) -> f32 {
+    pub(super) fn gauss(&mut self, s: f32) -> f32 {
         let u = (1.0 - self.0.random()).max(1e-9);
         let v = self.0.random();
         ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32 * s
     }
 
-    fn of<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+    pub(super) fn of<'a, T>(&mut self, v: &'a [T]) -> &'a T {
         &v[self.int(0, v.len() as i32 - 1) as usize]
     }
 
@@ -257,6 +257,8 @@ struct Site<'a> {
     m: &'a mut Map,
     place: RuinPlace,
     look: Look,
+    /// Кусок для чужой карты: окрестностей — земли, рощи, ручья, дороги — нет, они её.
+    guest: bool,
     /// Сторона карты.
     w: f32,
     h: f32,
@@ -1168,6 +1170,15 @@ fn choose(p: &Plan, size: [u32; 2], d: &mut Dice) -> Result<(Building, [f32; 4],
 /// Руины по плану: место и чем были — из настроек, `density` — насколько разрушено.
 /// Возвращает, сколько в постройке было помещений.
 pub(super) fn ruins(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn: &mut Vec<String>) -> usize {
+    raise(m, p, marks, warn, false).0
+}
+
+/// Руины куском, без окрестностей: их вклеят в местность. Где вход и куда он смотрит.
+pub(super) fn piece(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks) -> Option<(P, P)> {
+    raise(m, p, marks, &mut Vec::new(), true).1
+}
+
+fn raise(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn: &mut Vec<String>, guest: bool) -> (usize, Option<(P, P)>) {
     let place = p.options.ruin_place;
     let (w, h) = (m.width as f32, m.height as f32);
     m.shadows = Shadows { on: true, ..Shadows::default() };
@@ -1186,14 +1197,15 @@ pub(super) fn ruins(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn:
                 RuinPlace::Desert => "ruin_sand",
             };
             super::ground(m, ground);
-            return 0;
+            return (0, None);
         }
     };
     let runs: Vec<Run> = plan.walls.iter().map(|(p, base, th)| Run::new(p.clone(), *base, *th)).collect();
     let spots = runs.iter().flat_map(|r| (0..=(r.len() / 0.25) as usize).map(|i| { let (at, way) = r.at(i as f32 * 0.25); Spot { at, way, base: r.base, th: r.th } })).collect();
     let rooms = plan.rooms.len();
     let phase = [0; 4].map(|_| d.f(0.0, 9.0));
-    let mut s = Site { m, place, look: look(place), w, h, plan, frame, runs, spots, hits: Vec::new(), bury: Vec::new(), pit: Vec::new(), phase, siege: None, home: None, road: Vec::new(), trails: Vec::new(), tracks: Vec::new(), stream: Vec::new(), pond: None, extra: Vec::new(), busy: Vec::new(), lanes: Vec::new(), ruin: p.options.density.clamp(0.0, 1.0), fams: HashMap::new(), mats: HashMap::new() };
+    let entry = plan.entries.first().copied();
+    let mut s = Site { m, place, look: look(place), guest, w, h, plan, frame, runs, spots, hits: Vec::new(), bury: Vec::new(), pit: Vec::new(), phase, siege: None, home: None, road: Vec::new(), trails: Vec::new(), tracks: Vec::new(), stream: Vec::new(), pond: None, extra: Vec::new(), busy: Vec::new(), lanes: Vec::new(), ruin: p.options.density.clamp(0.0, 1.0), fams: HashMap::new(), mats: HashMap::new() };
 
     let mut d = Dice::new(&p.seed, "обвал");
     s.siege = s.breach(&mut d, spare);
@@ -1216,8 +1228,8 @@ pub(super) fn ruins(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn:
     s.nature(&mut Dice::new(&p.seed, "природа"), spare);
     s.tidy(&p.objects.iter().filter_map(|n| plan::object_id(n).map(key)).collect::<Vec<_>>());
     s.m.prune();
-    *marks = super::wear::Marks { gaps: s.plan.gaps, roads: Some(s.tracks) };
-    rooms
+    *marks = super::wear::Marks { gaps: s.plan.gaps, roads: Some(s.tracks), ..Default::default() };
+    (rooms, entry)
 }
 
 /// Отрезки пересеклись. Лежащие вдоль одной прямой — нет, даже когда касаются.
