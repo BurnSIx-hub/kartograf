@@ -189,14 +189,59 @@ struct Spots {
     h: i32,
     used: Vec<bool>,
     /// Беречь проходы: вещь встаёт, только если мимо неё останется где пройти
-    /// ([`Spots::leaves_way`]). В самих клетках — где не ставить ничего: устья ходов.
+    /// ([`Spots::leaves_way`]). В самих клетках — где не ставить ничего, но пройти можно:
+    /// устья ходов, место у дверей, проход к стойке, ковёр.
     clear: Option<Vec<bool>>,
+    /// Клетки у створа дверей: их не отрезает и закуток в клетку-две.
+    sills: Vec<(i32, i32)>,
+    /// Комната, которую сейчас обставляют: за её стены обхода нет.
+    room: Option<Room>,
+    /// Вещь по просьбе: место важнее обхода.
+    asked: bool,
 }
 
 impl Spots {
     fn new(m: &Map) -> Self {
         let (w, h) = (m.width as i32, m.height as i32);
-        Self { w, h, used: vec![false; (w * h) as usize], clear: None }
+        Self { w, h, used: vec![false; (w * h) as usize], clear: None, sills: Vec::new(), room: None, asked: false }
+    }
+
+    /// Беречь проходы в домах: к каждой двери карты, что есть и что ещё встанет, можно подойти.
+    fn keep_ways(&mut self, m: &Map) {
+        self.clear = Some(vec![false; self.used.len()]);
+        m.portals.iter().for_each(|d| self.keep_door(d));
+    }
+
+    fn keep_door(&mut self, d: &Portal) {
+        if d.kind == PortalKind::Window {
+            return;
+        }
+        let vertical = (d.a[0] - d.b[0]).abs() < 0.01;
+        let k = usize::from(vertical);
+        let (c, s, e) = (d.a[1 - k].round() as i32, d.a[k].min(d.b[k]).round() as i32, d.a[k].max(d.b[k]).round() as i32);
+        self.sills.extend((s..e).flat_map(|t| if vertical { [(c - 1, t), (c, t)] } else { [(t, c - 1), (t, c)] }));
+    }
+
+    /// Пройти можно, а ставить нельзя. Проходы не берегутся — клетки просто заняты.
+    fn aisle(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let Some(clear) = &mut self.clear else { return self.block(x, y, w, h) };
+        for j in y.max(0)..(y + h).min(self.h) {
+            for i in x.max(0)..(x + w).min(self.w) {
+                clear[(j * self.w + i) as usize] = true;
+            }
+        }
+    }
+
+    /// Место свободно, и мимо вещи на нём пройдут.
+    fn fits(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.free(x, y, w, h) && self.leaves_way(x, y, w, h)
+    }
+
+    /// Место есть и двери не мешает: предмет у створа — по той же мерке, что окно «Проверка».
+    fn takes(&self, m: &Map, (x, y, w, h): (i32, i32, i32, i32), p: &Pick, pos: [f32; 2], scale: f32) -> bool {
+        let [a, b] = p.size.map(|s| s * scale);
+        let reach = 0.5 + 0.4 * a.min(b) + 0.01;
+        self.fits(x, y, w, h) && (self.clear.is_none() || a * b < 0.99 || !m.portals.iter().any(|d| d.kind != PortalKind::Window && map::segment_distance(pos, d.a, d.b) < reach))
     }
 
     fn block(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -224,14 +269,19 @@ impl Spots {
     /// связано ходом в клетку, и обход рядом. Тупичок в клетку-две — не проход: идти туда незачем.
     /// Без `clear` проходы не в счёт.
     fn leaves_way(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
-        const NEAR: i32 = 3;
         const NOOK: usize = 2;
+        // В комнате обход ищется по всей комнате: она невелика, и фишка обойдёт стол кругом.
+        let near = if self.room.is_some() { 8 } else { 3 };
         let Some(clear) = &self.clear else { return true };
         let taken = |i: i32, j: i32| (x..x + w).contains(&i) && (y..y + h).contains(&j);
         if (y..y + h).any(|j| (x..x + w).any(|i| clear.get((j * self.w + i) as usize).is_some_and(|c| *c))) {
             return false;
         }
-        let open = |(i, j): (i32, i32)| (x - NEAR..x + w + NEAR).contains(&i) && (y - NEAR..y + h + NEAR).contains(&j) && !taken(i, j) && self.free(i, j, 1, 1);
+        if self.asked {
+            return true;
+        }
+        let here = |i: i32, j: i32| self.room.is_none_or(|r| i >= r.x && j >= r.y && i < r.x + r.w && j < r.y + r.h);
+        let open = |(i, j): (i32, i32)| here(i, j) && (x - near..x + w + near).contains(&i) && (y - near..y + h + near).contains(&j) && !taken(i, j) && self.free(i, j, 1, 1);
         let sides = (x..x + w).flat_map(|i| [(i, y - 1), (i, y + h)]).chain((y..y + h).flat_map(|j| [(x - 1, j), (x + w, j)]));
         let mut seen: Vec<(i32, i32)> = Vec::new();
         let mut parts = 0;
@@ -250,7 +300,7 @@ impl Spots {
                 }
                 k += 1;
             }
-            parts += (seen.len() - from > NOOK) as i32;
+            parts += (seen.len() - from > NOOK || seen[from..].iter().any(|q| self.sills.contains(q))) as i32;
         }
         parts < 2
     }
@@ -509,11 +559,21 @@ fn put(m: &mut Map, sp: &mut Spots, name: &str, x: i32, y: i32, rot: f32, scale:
 fn put_pick(m: &mut Map, sp: &mut Spots, p: &Pick, slot: &str, x: i32, y: i32, rot: f32, scale: f32) -> bool {
     let [l, t, r, u] = bounds(p, slot, rot, scale);
     let (fw, fh) = claim(p, slot, rot, scale);
-    if !sp.free(x, y, fw, fh) || !sp.leaves_way(x, y, fw, fh) {
+    let pos = [x as f32 + fw as f32 / 2.0 - (l + r) / 2.0, y as f32 + fh as f32 / 2.0 - (t + u) / 2.0];
+    // По ковру ходят: он ничего не перегораживает, а мебель на него не встаёт.
+    if sp.room.is_some() && ["rug", "rug_round", "fur_pelt"].contains(&slot) {
+        let bare = sp.free(x, y, fw, fh) && (y..y + fh).all(|j| (x..x + fw).all(|i| !sp.clear.as_ref().is_some_and(|c| c[(j * sp.w + i) as usize])));
+        if bare {
+            sp.aisle(x, y, fw, fh);
+            drop_pick(m, p, pos, rot, scale);
+        }
+        return bare;
+    }
+    if !sp.takes(m, (x, y, fw, fh), p, pos, scale) {
         return false;
     }
     sp.block(x, y, fw, fh);
-    drop_pick(m, p, [x as f32 + fw as f32 / 2.0 - (l + r) / 2.0, y as f32 + fh as f32 / 2.0 - (t + u) / 2.0], rot, scale);
+    drop_pick(m, p, pos, rot, scale);
     true
 }
 
@@ -553,7 +613,6 @@ fn by_side_pick(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, p: &Pick, n
         if !sp.free(x, y, fw, fh) {
             continue;
         }
-        sp.block(x, y, fw, fh);
         let mut pos = [x as f32 + fw as f32 / 2.0 - (left + right) / 2.0, y as f32 + fh as f32 / 2.0 - (top + low) / 2.0];
         // Предмет дотягивается до стены: клетки шире его самого.
         if x == lo_x && (side == 3 || corner) {
@@ -568,6 +627,10 @@ fn by_side_pick(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, p: &Pick, n
         if y == hi_y && (side == 2 || corner) {
             pos[1] = (r.y + r.h) as f32 - WALL_GAP - low;
         }
+        if !sp.takes(m, (x, y, fw, fh), p, pos, scale) {
+            continue;
+        }
+        sp.block(x, y, fw, fh);
         drop_pick(m, p, pos, rot, scale);
         return true;
     }
@@ -618,7 +681,7 @@ fn dining_cell() -> (i32, i32) {
 
 fn dining(m: &mut Map, sp: &mut Spots, rng: &mut Rng, x: i32, y: i32) -> bool {
     let (cw, ch) = dining_cell();
-    if !sp.free(x, y, cw, ch) {
+    if !sp.fits(x, y, cw, ch) {
         return false;
     }
     sp.block(x, y, cw, ch);
@@ -692,7 +755,7 @@ fn dining_free_table(m: &mut Map, sp: &mut Spots, rng: &mut Rng, x: i32, y: i32)
     let table = asset("table");
     let [l, t, r, u] = bounds(&table, "table", 0.0, FURNITURE);
     let (fw, fh) = (cells_of(r - l), cells_of(u - t));
-    if !sp.free(x, y, fw, fh) {
+    if !sp.fits(x, y, fw, fh) {
         return false;
     }
     sp.block(x, y, fw, fh);
@@ -760,13 +823,14 @@ fn hearth(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, sides: &[i32]) ->
         }
         for u0 in tries.into_iter().filter(|&u| u >= 1 && u + zone_w < len) {
             let (x, y, w, h) = cell_rect(u0, 0, zone_w, zone_d);
-            if !sp.free(x, y, w, h) {
+            let uc = u0 as f32 + zone_w as f32 / 2.0;
+            let c = to_world(uc, WALL_GAP + depth / 2.0);
+            let at = [c[0] - (fl + fr) / 2.0, c[1] - (ft + fu) / 2.0];
+            if !sp.takes(m, (x, y, w, h), &fire, at, 1.0) {
                 continue;
             }
             sp.block(x, y, w, h);
-            let uc = u0 as f32 + zone_w as f32 / 2.0;
-            let c = to_world(uc, WALL_GAP + depth / 2.0);
-            drop_pick(m, &fire, [c[0] - (fl + fr) / 2.0, c[1] - (ft + fu) / 2.0], rot, 1.0);
+            drop_pick(m, &fire, at, rot, 1.0);
             let rug_rot = side as f32 * 90.0;
             let [rl, rt, rr, ru] = bounds(&carpet, rug, rug_rot, 1.0);
             let rug_depth = if side % 2 == 0 { ru - rt } else { rr - rl };
@@ -845,12 +909,12 @@ fn walkway(sp: &mut Spots, a: [f32; 2], b: [f32; 2], inside: Room) {
     let keep = |x: i32, y: i32| x >= inside.x && y >= inside.y && x < inside.x + inside.w && y < inside.y + inside.h;
     for y in ay.min(by)..=ay.max(by) {
         if keep(ax, y) {
-            sp.block(ax, y, 1, 1);
+            sp.aisle(ax, y, 1, 1);
         }
     }
     for x in ax.min(bx)..=ax.max(bx) {
         if keep(x, by) {
-            sp.block(x, by, 1, 1);
+            sp.aisle(x, by, 1, 1);
         }
     }
 }
@@ -921,7 +985,7 @@ fn furnish(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, role: Role) {
             let (x, y) = (r.x + r.w / 2 - 1, r.y + r.h / 2);
             if put(m, sp, "desk", x, y, 0.0, f) {
                 put(m, sp, "chair", x + 1, y - 1, 0.0, f);
-            } else if inside(m, sp, rng, r, "desk", f) {
+            } else if inside(m, sp, rng, r, "desk", f) || by_wall(m, sp, rng, r, "desk", f, false) {
                 inside(m, sp, rng, r, "chair", f);
             }
             by_wall(m, sp, rng, r, "chest", f, true);
@@ -1008,7 +1072,14 @@ fn wanted(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, names: &[String],
         }
         let s = Palette::builtin_pick(id).size;
         let scale = if s[0].max(s[1]) >= 3.0 { 1.0 } else { FURNITURE };
-        if !by_wall(m, sp, rng, r, id, scale, false) && !inside(m, sp, rng, r, id, scale) && !inside(m, sp, rng, r, id, 1.0) {
+        let mut stand = |sp: &mut Spots| by_wall(m, sp, rng, r, id, scale, false) || inside(m, sp, rng, r, id, scale) || inside(m, sp, rng, r, id, 1.0);
+        let mut done = stand(sp);
+        if !done && sp.clear.is_some() {
+            sp.asked = true;
+            done = stand(sp);
+            sp.asked = false;
+        }
+        if !done {
             warn.push(format!("{who}: объект «{}» не поместился", library::label(&key(id))));
         }
     }
@@ -2854,8 +2925,9 @@ fn interior(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usi
         outs.push((start, None));
     }
     let mut sp = Spots::new(m);
+    sp.keep_ways(m);
     for d in &door_at {
-        sp.block(d[0].floor() as i32 - 1, d[1].floor() as i32 - 1, 3, 3);
+        sp.aisle(d[0].floor() as i32 - 1, d[1].floor() as i32 - 1, 3, 3);
     }
     let river_side = p.river.side();
     let mut entrance: Option<(i32, [f32; 2], [f32; 2])> = None;
@@ -2891,12 +2963,13 @@ fn interior(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usi
         taken.entry(line).or_default().push((s, e));
         let (ga, gb) = along(seg, s, e);
         m.portals.push(portal(ga, gb, pk, wood));
+        m.portals.last().into_iter().for_each(|d| sp.keep_door(d));
         outer_doors.push((ri, side));
         // Перед дверью внутри свободно.
         let (dx, dy): (i32, i32) = [(0, -1), (1, 0), (0, 1), (-1, 0)][side as usize];
         let mid = [(ga[0] + gb[0]) / 2.0, (ga[1] + gb[1]) / 2.0];
         let (ix, iy) = ((mid[0] - dx as f32 * 1.5).floor() as i32, (mid[1] - dy as f32 * 1.5).floor() as i32);
-        sp.block(ix - 1, iy - 1, 3, 3);
+        sp.aisle(ix - 1, iy - 1, 3, 3);
         if entrance.is_none() {
             entrance = Some((side, ga, gb));
         }
@@ -2916,11 +2989,12 @@ fn interior(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usi
                 taken.entry(line).or_default().push((s, e));
                 let (ga, gb) = along(seg, s, e);
                 m.portals.push(portal(ga, gb, PortalKind::Door, wood));
+                m.portals.last().into_iter().for_each(|d| sp.keep_door(d));
                 outer_doors.push((ki, side));
                 let (dx, dy): (f32, f32) = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)][side as usize];
                 let mid = [(ga[0] + gb[0]) / 2.0, (ga[1] + gb[1]) / 2.0];
-                sp.block((mid[0] - dx * 1.5).floor() as i32 - 1, (mid[1] - dy * 1.5).floor() as i32 - 1, 3, 3);
-                sp.block((mid[0] + dx * 0.5).floor() as i32 - 1, (mid[1] + dy * 0.5).floor() as i32 - 1, 3, 3);
+                sp.aisle((mid[0] - dx * 1.5).floor() as i32 - 1, (mid[1] - dy * 1.5).floor() as i32 - 1, 3, 3);
+                sp.aisle((mid[0] + dx * 0.5).floor() as i32 - 1, (mid[1] + dy * 0.5).floor() as i32 - 1, 3, 3);
                 back_yard = Some([mid[0] + dx * 3.0, mid[1] + dy * 3.0]);
             }
         }
@@ -2944,6 +3018,7 @@ fn interior(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usi
     let mut auto_roles = [Role::Kitchen, Role::Storage, Role::Bedroom, Role::Bedroom, Role::Library, Role::Bedroom, Role::Storage].into_iter();
     let mut bar_done = false;
     for &(i, r) in &placed {
+        sp.room = Some(r);
         let spec = &p.rooms[i];
         let role = if i == hall {
             if tavern { Role::Hall } else { Role::Living }
@@ -3126,6 +3201,8 @@ fn interior(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usi
             }
         }
     }
+    // Снаружи обойдут: полоса между домом и краем карты узка, и сено поперёк неё не помеха.
+    (sp.room, sp.asked) = (None, true);
     // Хозяйство у задней двери: у таверны — конюшенный угол, у дома — дрова.
     for r in &all {
         sp.block(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
@@ -3217,9 +3294,65 @@ fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Res
         Kind::Wilds | Kind::Camp => wilds::wilds(m, p, &mut marks, &mut warnings),
     };
     wall_up_secrets(m);
+    if matches!(p.kind, Kind::House | Kind::Tavern | Kind::Jarl | Kind::Church | Kind::Arena | Kind::Town | Kind::Walls) {
+        clear_ways(m, p);
+    }
     wear::wear(m, p, &marks);
     mood(m, p);
     Ok((Report { count, warnings }, marks))
+}
+
+/// Последнее слово о проходах — за «Проверкой»: клетками мерить грубее, чем ходит фишка. Что
+/// затыкает проход или дверь, уходит; вместо очага, стойки, кровати — мелочь рядом, если дело в ней.
+/// Вещи по просьбе остаются.
+fn clear_ways(m: &mut Map, p: &Plan) {
+    const DEAR: [&str; 14] = ["fireplace", "oven", "forge", "anvil", "bar_counter", "bed", "bed_double", "altar", "altar_cloth", "throne", "table", "statue_figure", "well", "fountain"];
+    const NEAR: f32 = 2.5;
+    let asked: Vec<&str> = p.objects.iter().chain(p.rooms.iter().flat_map(|r| &r.objects)).filter_map(|n| plan::object_id(n)).collect();
+    let kept = |q: &Prop| asked.iter().any(|id| fits(id, &q.asset));
+    let dear = |q: &Prop| DEAR.iter().any(|id| fits(id, &q.asset));
+    let stuck = |m: &Map| -> Vec<Vec<usize>> { dungeon::staging::audit_ways(m).into_iter().map(|i| i.objects).filter(|o| !o.is_empty()).collect() };
+    let apart = |a: &Prop, b: &Prop| (a.pos[0] - b.pos[0]).hypot(a.pos[1] - b.pos[1]);
+    let mut now = stuck(m);
+    // Мелочь — разом по всей карте, по одной вещи на место: в городе таких мест бывает много.
+    for _ in 0..4 {
+        let mut out: Vec<usize> = Vec::new();
+        for things in &now {
+            let it = things.iter().copied().filter(|&k| !kept(&m.props[k]) && !dear(&m.props[k])).max();
+            out.extend(it.filter(|&k| out.iter().all(|&o| apart(&m.props[o], &m.props[k]) > 2.0 * NEAR)));
+        }
+        if out.is_empty() {
+            break;
+        }
+        let mut k = 0;
+        m.props.retain(|_| {
+            k += 1;
+            !out.contains(&(k - 1))
+        });
+        now = stuck(m);
+    }
+    // Остальное — по одной вещи с примеркой: сперва соседняя мелочь, потом она сама.
+    let mut left: Vec<[f32; 2]> = Vec::new();
+    while let Some(things) = now.iter().find(|t| !left.contains(&m.props[t[0]].pos)).cloned() {
+        let to = |k: usize| things.iter().map(|&t| apart(&m.props[t], &m.props[k])).fold(f32::MAX, f32::min);
+        let mut try_out: Vec<usize> = (0..m.props.len()).filter(|&k| !kept(&m.props[k]) && !dear(&m.props[k]) && to(k) < NEAR).collect();
+        try_out.sort_by(|&a, &b| to(a).total_cmp(&to(b)));
+        try_out.truncate(8);
+        try_out.extend(things.iter().rev().copied().filter(|&k| !kept(&m.props[k])));
+        let better = try_out.into_iter().find_map(|k| {
+            let q = m.props.remove(k);
+            let then = stuck(m);
+            if then.len() < now.len() {
+                return Some(then);
+            }
+            m.props.insert(k, q);
+            None
+        });
+        match better {
+            Some(then) => now = then,
+            None => left.push(m.props[things[0]].pos),
+        }
+    }
 }
 
 /// Тайный ход прячет стена, а у подземелья её в устье коридора нет: комнаты и коридоры —
@@ -3826,6 +3959,95 @@ mod tests {
             bad.extend(astray(&m).into_iter().map(|q| format!("«{seed}{i}» {}×{}: {q}", size[0], size[1])));
         }
         bad
+    }
+
+    /// Мимо мебели проходят, и у дверей пусто — глазами окна «Проверка».
+    fn stuck(m: &Map) -> Vec<String> {
+        dungeon::staging::audit_open(m).into_iter().filter(|i| matches!(i.kind, crate::check::Kind::Pass | crate::check::Kind::Door)).map(|i| i.text).collect()
+    }
+
+    /// Мебель не затыкает ни комнаты, ни двери — на `n` картах каждого размера.
+    fn leaves_a_way(kind: Kind, n: usize, sizes: &[[u32; 2]]) {
+        let mut bad = Vec::new();
+        for &size in sizes {
+            for i in 0..n {
+                let mut m = Map::new(size[0], size[1]);
+                build(&mut m, &Plan::random(&opt(kind, &format!("мебель{i}")), size), 0, Palette::builtin()).unwrap();
+                bad.extend(stuck(&m).into_iter().map(|t| format!("{kind:?} мебель{i} {size:?}: {t}")));
+            }
+        }
+        assert!(bad.is_empty(), "{}: {:#?}", bad.len(), &bad[..bad.len().min(20)]);
+    }
+
+    #[test]
+    fn furniture_leaves_a_way_in_a_house() {
+        leaves_a_way(Kind::House, 24, &[[40, 32], [28, 22]]);
+    }
+
+    #[test]
+    fn furniture_leaves_a_way_in_a_tavern() {
+        leaves_a_way(Kind::Tavern, 20, &[[40, 32], [32, 26]]);
+    }
+
+    #[test]
+    fn furniture_leaves_a_way_in_a_town() {
+        leaves_a_way(Kind::Town, 4, &[[48, 40]]);
+    }
+
+    #[test]
+    fn furniture_leaves_a_way_at_the_town_wall() {
+        leaves_a_way(Kind::Walls, 4, &[[48, 40]]);
+    }
+
+    #[test]
+    fn furniture_leaves_a_way_in_great_halls() {
+        leaves_a_way(Kind::Jarl, 6, &[[40, 32]]);
+        leaves_a_way(Kind::Church, 4, &[[40, 32]]);
+        leaves_a_way(Kind::Arena, 3, &[[40, 40]]);
+    }
+
+    /// Проход дороже бочки, но не того, о чём просили: вещь из плана стоит, даже если мимо неё не
+    /// разойтись.
+    #[test]
+    fn asked_things_stay_whatever_the_way() {
+        let names = ["печь", "кровать", "сундук", "стол", "бочка", "книжный шкаф"];
+        for i in 0..12 {
+            let mut p = Plan::new(Kind::House);
+            p.seed = format!("просьба{i}");
+            let mut r = plan::RoomSpec::new("спальня", Role::Bedroom);
+            r.objects = names.iter().filter(|n| plan::object_id(n).is_some()).map(|n| n.to_string()).collect();
+            assert!(r.objects.len() >= 4, "{:?}", r.objects);
+            let want = r.objects.clone();
+            p.rooms.push(r);
+            let mut m = Map::new(24, 20);
+            let warn = build(&mut m, &p, 0, Palette::builtin()).unwrap().warnings;
+            for n in &want {
+                let id = plan::object_id(n).unwrap();
+                assert!(m.props.iter().any(|q| fits(id, &q.asset)) || warn.iter().any(|w| w.contains("не поместился")), "просьба{i}: «{n}» пропал молча");
+            }
+        }
+    }
+
+    /// В комнате обход ищется по всей комнате и не за её стенами; дверь не отрезается и закутком.
+    #[test]
+    fn a_room_is_walked_round() {
+        let m = Map::new(20, 12);
+        let mut sp = Spots::new(&m);
+        sp.clear = Some(vec![false; 20 * 12]);
+        // Комната 9×3: вещь во всю её ширину делит комнату, рядом с ней — нет.
+        sp.room = Some(Room { x: 2, y: 2, w: 9, h: 3 });
+        assert!(!sp.leaves_way(6, 2, 1, 3), "за стеной обхода нет");
+        assert!(sp.leaves_way(6, 2, 1, 2));
+        // Угол в клетку — закуток, а с дверью — уже нет.
+        sp.block(3, 2, 1, 1);
+        assert!(sp.leaves_way(2, 3, 1, 1), "закуток отрезать можно");
+        sp.keep_door(&portal([2.0, 2.0], [2.0, 3.0], PortalKind::Door, true));
+        assert!(!sp.leaves_way(2, 3, 1, 1), "а дверь — нельзя");
+        sp.asked = true;
+        assert!(sp.leaves_way(2, 3, 1, 1), "по просьбе — можно");
+        // Клетки у дверей: пройти можно, поставить нельзя — и по просьбе тоже.
+        sp.aisle(9, 3, 1, 1);
+        assert!(sp.free(9, 3, 1, 1) && !sp.fits(9, 3, 1, 1));
     }
 
     /// Сундук и камень рядом затыкали ход вдвоём: клад переезжает, а не пропадает.

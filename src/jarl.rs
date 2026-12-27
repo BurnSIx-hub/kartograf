@@ -146,9 +146,10 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
     }
 
     let mut sp = Spots::new(m);
+    sp.keep_ways(m);
     // У дверей пусто: клетка по обе стороны.
     for d in &doors {
-        sp.block((d[0] - 1.0).floor() as i32, (d[1] - 1.0).floor() as i32, 2, 2);
+        sp.aisle((d[0] - 1.0).floor() as i32, (d[1] - 1.0).floor() as i32, 2, 2);
     }
 
     // Столы с лавками по обе стороны очага.
@@ -237,12 +238,15 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
     let hall = Room { x: bx, y: axis - 2, w: WEST, h: 4 };
     let guard = Room { x: bx, y: by, w: WEST, h: axis - 2 - by };
     let kitchen = Room { x: bx, y: axis + 2, w: WEST, h: y1 - axis - 2 };
+    sp.room = Some(hall);
     by_side(m, &mut sp, rng, hall, "weapon_rack_spears", 0.8, false, &[0, 2]);
     by_side(m, &mut sp, rng, hall, "bench", 0.8, false, &[0, 2]);
+    sp.room = Some(guard);
     for n in ["bed", "bed", "weapon_rack", "chest"] {
         by_wall(m, &mut sp, rng, guard, n, 0.9, true);
     }
     inside(m, &mut sp, rng, guard, "table", 0.8);
+    sp.room = Some(kitchen);
     // Печи и полки с припасом встроенных нет — только из библиотеки.
     for n in ["oven", "cauldron", "shelf_full", "barrel", "sacks", "barrel", "crate"].into_iter().filter(|n| !missing(n)) {
         by_wall(m, &mut sp, rng, kitchen, n, 0.9, true);
@@ -252,6 +256,7 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
     // ----- спальня ярла и палата совета -----
     let bed = Room { x: hx1, y: by, w: EAST, h: axis - by };
     let council = Room { x: hx1, y: axis, w: EAST, h: y1 - axis };
+    sp.room = Some(bed);
     by_side(m, &mut sp, rng, bed, "bed_double", 1.3, false, &[1]);
     by_side(m, &mut sp, rng, bed, "fireplace", 1.0, false, &[0]);
     for n in ["wardrobe", "chest", "weapon_rack", "armchair", "bookshelf"] {
@@ -274,6 +279,7 @@ pub(super) fn jarl(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>)
         drop_pick(m, &chair, [c[0] + dxx, c[1] + dyy], rot, 1.0);
     }
     sp.block((c[0] - 2.5) as i32, (c[1] - 2.0) as i32, 5, 4);
+    sp.room = Some(council);
     for n in ["bookshelf", "chest", "bookshelf"] {
         by_wall(m, &mut sp, rng, council, n, 0.9, false);
     }

@@ -1284,6 +1284,11 @@ pub(in crate::procgen) fn audit(m: &Map, room_walls: &[([f64; 2], [f64; 2])]) ->
     check::run(&view(m, room_walls.iter().copied(), &|_| true))
 }
 
+/// Что стоит у дверей и затыкает проходы ([`check::ways`]).
+pub(in crate::procgen) fn audit_ways(m: &Map) -> Vec<check::Issue> {
+    check::ways(&view(m, m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from))), &|_| true))
+}
+
 /// То же под открытым небом: дома — по крышам, как их видит окно «Проверка».
 pub(in crate::procgen) fn audit_open(m: &Map) -> Vec<check::Issue> {
     let edges = m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from)));

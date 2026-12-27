@@ -262,6 +262,7 @@ const P_FLAT: &[&str] = &[
     "Ladder", "Hatch", "Trapdoor", "Tree", "Дерево", "Bush", "Reeds_", "Cattail", "Lilypad", "Fern", "Grass", "Pipe_Brass", "Chandelier", "Net_01", "Rope",
     "Chain_Metal", "Cable", "Sunken", "Paper", "Clothes_Line", "Hammock", "Tarp", "Awning", "Banner", "Flag", "Rigging", "Windsock", "Sail_", "Cliff_Entrance",
     "Cobweb", "Spider_Web", "Bedroll", "Pickaxe", "Shovel", "Arrow_Volley", "Skeleton_Humanoid",
+    "Куст", "Лестница", "Тень спуска",
 ];
 /// Провал в полу: мимо него обходят.
 const PIT: &[&str] = &["Тень ямы"];
@@ -536,6 +537,14 @@ pub fn run(inp: &Input) -> Vec<Issue> {
     street_and_house(&mut c, &grid);
     edge_and_labels(&mut c);
     lamps(&mut c, &grid);
+    passage(&mut c);
+    c.issues
+}
+
+/// Только проходы и двери — генератору, который спрашивает о них по многу раз.
+pub fn ways(inp: &Input) -> Vec<Issue> {
+    let mut c = Ctx::new(inp, Vec::new());
+    doors(&mut c);
     passage(&mut c);
     c.issues
 }
@@ -1637,6 +1646,25 @@ mod tests {
         };
         assert!(run(&inp(4.9)).iter().any(|i| i.kind == Kind::Pass), "яма от стены до стены — не преграда");
         assert!(run(&inp(2.0)).is_empty(), "вокруг малой ямы проходят: {:?}", run(&inp(2.0)));
+    }
+
+    /// По лестнице поднимаются, сквозь куст продираются, тень — только рисунок: встроенные, как и
+    /// их двойники из библиотеки, прохода не закрывают.
+    #[test]
+    fn stairs_bushes_and_shade_are_walked_over() {
+        let inp = |name: &str| Input {
+            width: 12.0,
+            height: 16.0,
+            objs: vec![obj(0, name, 6.0, 8.0, 3.0, 2.0, 300)],
+            room_walls: vec![([4.5, 0.0], [4.5, 16.0]), ([7.5, 0.0], [7.5, 16.0])],
+            ..Default::default()
+        };
+        for name in ["Лестница вниз", "Куст", "Тень спуска", "Stairs_Stone_A_3x2", "Bush_Green_A1_3x2"] {
+            assert!(!kinds(&inp(name)).contains(&Kind::Pass), "{name}");
+        }
+        for name in ["Ящик", "Crate_Wood_A1_3x2"] {
+            assert!(kinds(&inp(name)).contains(&Kind::Pass), "{name}");
+        }
     }
 
     #[test]

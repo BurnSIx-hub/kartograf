@@ -673,13 +673,15 @@ fn open(m: &mut Map, sp: &mut Spots, taken: &mut Taken, seg: Segment, (s, e): (i
     let c = if vertical { seg.0[0] } else { seg.0[1] };
     taken.entry((vertical, c as i32)).or_default().push((s, e));
     let (a, b) = if vertical { ([c, s as f32], [c, e as f32]) } else { ([s as f32, c], [e as f32, c]) };
-    m.portals.push(portal(a, b, kind, wood));
+    let door = portal(a, b, kind, wood);
+    sp.keep_door(&door);
+    m.portals.push(door);
     // Перед дверью и окном с обеих сторон свободно: к окну мебель не ставят.
     let ci = c as i32;
     if vertical {
-        sp.block(ci - 1, s, 2, e - s);
+        sp.aisle(ci - 1, s, 2, e - s);
     } else {
-        sp.block(s, ci - 1, e - s, 2);
+        sp.aisle(s, ci - 1, e - s, 2);
     }
 }
 
@@ -780,8 +782,10 @@ fn build_house(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &Plot, st: &str
     }
     for &(r, u) in &parts {
         let door = (entry_use == u && r == entry).then_some(entry_door).flatten();
+        sp.room = Some(r);
         dress(m, sp, rng, r, u, plot, door, kitchen_door);
     }
+    sp.room = None;
     let h = plot.house;
     let squareish = h.w.min(h.h) * 5 >= h.w.max(h.h) * 4 && h.w.min(h.h) >= 9;
     let shape = if squareish { RoofShape::Hip } else { RoofShape::Gable };
@@ -805,6 +809,20 @@ fn on_back(r: Room, h: Room, back: i32) -> bool {
     }
 }
 
+/// То, без чего комната не она сама: печь пекаря, горн, очаг. Места, где мимо пройдут, нет — встаёт
+/// и так: комнату после разберёт [`clear_ways`].
+#[allow(clippy::too_many_arguments)]
+fn main_thing(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, name: &str, scale: f32, walls: &[&[i32]]) {
+    for asked in [false, true] {
+        sp.asked = asked;
+        let done = walls.iter().any(|w| by_side(m, sp, rng, r, name, scale, false, w));
+        sp.asked = false;
+        if done {
+            return;
+        }
+    }
+}
+
 /// Мебель по назначению. Фасад дома (`plot.face`) — окна и вход, очаг туда не
 /// ставят. `door` — вход с улицы, если он в этой комнате; `kitchen` — дверь кухни.
 #[allow(clippy::too_many_arguments)]
@@ -818,7 +836,7 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, u: Use, plot: &Plo
     match u {
         Use::Living(sleep) => {
             if !hearth(m, sp, rng, r, &not_face) {
-                by_side(m, sp, rng, r, "fireplace", 1.0, false, &not_face);
+                main_thing(m, sp, rng, r, "fireplace", 1.0, &[&not_face]);
             }
             if sleep {
                 let bed = if r.w * r.h >= 30 { "bed_double" } else { "bed" };
@@ -928,7 +946,7 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, u: Use, plot: &Plo
         }
         Use::Bakehouse => {
             let oven = if missing("oven") { "fireplace" } else { "oven" };
-            by_side(m, sp, rng, r, oven, 1.0, false, &[back]);
+            main_thing(m, sp, rng, r, oven, 1.0, &[&[back], &sides]);
             if r.w.max(r.h) >= 7 {
                 by_side(m, sp, rng, r, oven, 1.0, false, &sides);
             }
@@ -946,9 +964,7 @@ fn dress(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, u: Use, plot: &Plo
             // Горн у дальней стены, наковальня перед ним, у боковых — стойки с готовым.
             let forge = if missing("forge") { "brazier" } else { "forge" };
             let fs = if missing("forge") { 1.6 } else { 1.0 };
-            if !by_side(m, sp, rng, r, forge, fs, false, &[back]) {
-                by_side(m, sp, rng, r, forge, fs, false, &sides);
-            }
+            main_thing(m, sp, rng, r, forge, fs, &[&[back], &sides]);
             let near = sub(r, back, 1, 2, (along(r, back) - 2).max(1), 2.min(deep(r, back)));
             if !inside(m, sp, rng, near, "anvil", f) {
                 inside(m, sp, rng, r, "anvil", f);
@@ -1113,7 +1129,7 @@ fn tavern_hall(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, face: i32, d
         let corners = [sub(r, face, 1, 1, 3, 3), sub(r, face, fl - 4, 1, 3, 3)];
         let dist = |c: &Room| door.map_or(0.0, |d| (c.x as f32 + 1.5 - d[0]).abs() + (c.y as f32 + 1.5 - d[1]).abs());
         let stage = if dist(&corners[0]) >= dist(&corners[1]) { corners[0] } else { corners[1] };
-        if sp.free(stage.x, stage.y, stage.w, stage.h) {
+        if sp.fits(stage.x, stage.y, stage.w, stage.h) {
             sp.block(stage.x, stage.y, stage.w, stage.h);
             let c = [stage.x as f32 + 1.5, stage.y as f32 + 1.5];
             let rug = asset("rug_round");
@@ -1131,15 +1147,17 @@ fn tavern_hall(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, face: i32, d
     let long_first = rng.chance(0.75);
     // Своё место свободно; клетка прохода справа и снизу занимается после — проход
     // к стойке и полоса у камина сами служат проходом.
-    let fits = |sp: &Spots, x: i32, y: i32, w: i32, h: i32| x + w < r.x + r.w && y + h < r.y + r.h && sp.free(x, y, w, h);
+    let fits = |sp: &Spots, x: i32, y: i32, w: i32, h: i32| x + w < r.x + r.w && y + h < r.y + r.h && sp.fits(x, y, w, h);
     for y in r.y + 1..r.y + r.h - 1 {
         for x in r.x + 1..r.x + r.w - 1 {
             let long = long_first || rng.chance(0.3);
             let (w, h) = if long && fits(sp, x, y, tw, th) {
                 trestle(m, rng, x, y, horiz);
+                sp.block(x, y, tw, th);
                 (tw, th)
             } else if long && fits(sp, x, y, th, tw) {
                 trestle(m, rng, x, y, !horiz);
+                sp.block(x, y, th, tw);
                 (th, tw)
             } else if fits(sp, x, y, cw, ch) && dining(m, sp, rng, x, y) {
                 (cw, ch)
@@ -1148,7 +1166,7 @@ fn tavern_hall(m: &mut Map, sp: &mut Spots, rng: &mut Rng, r: Room, face: i32, d
             } else {
                 continue;
             };
-            sp.block(x, y, w + 1, h + 1);
+            sp.aisle(x, y, w + 1, h + 1);
         }
     }
     dress_walls(m, sp, rng, r);
@@ -1197,7 +1215,7 @@ fn trestle(m: &mut Map, rng: &mut Rng, x: i32, y: i32, horiz: bool) {
 
 /// Круглый стол с табуретами по четырём сторонам в квадрате 3×3 от `x`, `y`.
 fn seat_table(m: &mut Map, sp: &mut Spots, rng: &mut Rng, x: i32, y: i32) -> bool {
-    if !sp.free(x, y, 3, 3) {
+    if !sp.fits(x, y, 3, 3) {
         return false;
     }
     sp.block(x, y, 3, 3);
@@ -1243,6 +1261,7 @@ fn outbuilding(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &mut Plot, take
     }
     let fr = FURNITURE;
     let far = (face + 2) % 4;
+    sp.room = Some(shed);
     match plot.trade {
         // Конюшня: сено и поилка у дальней стены.
         Trade::Tavern => {
@@ -1262,6 +1281,7 @@ fn outbuilding(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &mut Plot, take
         }
         _ => furnish(m, sp, rng, shed, Role::Storage),
     }
+    sp.room = None;
     let roof = pick(rng, &["roof_thatch", "roof_shingle", "roof_shingle"]);
     m.roofs.push(Roof { a: [shed.x as f32, shed.y as f32], b: [(shed.x + shed.w) as f32, (shed.y + shed.h) as f32], shape: RoofShape::Gable, paint: key(roof), turn: u8::from(shed.h > shed.w), overhang: 0.25, rail: None });
     Some((shed, style))
@@ -1313,13 +1333,14 @@ fn build_yard(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &Plot, houses: &
     // Где дом: у задней стены дома — поленница, в дальнем углу — нужник.
     let house_side = face;
     let far = (face + 2) % 4;
+    sp.room = Some(y);
     if !missing("firewood_pile") {
         by_side(m, sp, rng, y, "firewood_pile", 1.0, true, &[house_side]);
     }
     if !missing("privy") && along(y, face) >= 4 && deep(y, face) >= 3 && rng.chance(0.65) {
         let u0 = if rng.chance(0.5) { 0 } else { along(y, face) - 2 };
         let shed = sub(y, face, u0, deep(y, face) - 2, 2, 2);
-        if sp.free(shed.x, shed.y, shed.w, shed.h) {
+        if sp.fits(shed.x, shed.y, shed.w, shed.h) {
             sp.block(shed.x, shed.y, shed.w, shed.h);
             // Будка: три стены из досок, вход к дому.
             let style = WallStyle { width: 0.14, ..wall("wall_wood") };
@@ -1366,6 +1387,7 @@ fn build_yard(m: &mut Map, sp: &mut Spots, rng: &mut Rng, plot: &Plot, houses: &
         let t = season_tree(rng, season);
         inside(m, sp, rng, y, t, 0.7);
     }
+    sp.room = None;
 }
 
 /// Верёвка с бельём поперёк двора — от забора до забора (или стены соседа),
@@ -1413,7 +1435,7 @@ fn clothes_line(m: &mut Map, sp: &mut Spots, rng: &mut Rng, y: Room, face: i32) 
     // Под верёвкой кустам и вещам не место.
     for k in 0..width as i32 {
         let (x, yy) = if along_x { (c.x + k, pos[1].floor() as i32) } else { (pos[0].floor() as i32, c.y + k) };
-        sp.block(x, yy, 1, 1);
+        sp.aisle(x, yy, 1, 1);
     }
 }
 
@@ -1448,6 +1470,7 @@ pub(super) fn farmstead(m: &mut Map, rng: &mut Rng, r: Room, face: i32, lane: Ro
     let mut plot = Plot { house: sub(r, face, 0, 0, wide, HOUSE), yard: Some(yard), face, trade: Trade::Home, rank: Rank::Back, goods: Goods::General };
     m.wall_style = wall("wall_timber");
     let (mut sp, mut taken): (_, Taken) = (Spots::new(m), BTreeMap::new());
+    sp.keep_ways(m);
     let (st, roof) = look(rng, &plot, None, &["roof_thatch", "roof_shingle", "roof_thatch"]);
     let mut own = vec![(plot.house, build_house(m, &mut sp, rng, &plot, st, &roof, &mut taken))];
     // Сарай у хутора есть всегда.
@@ -1572,6 +1595,7 @@ pub(super) fn quarter_in(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<St
     }
     m.wall_style = wall("wall_timber");
     let mut sp = Spots::new(m);
+    sp.keep_ways(m);
     let mut taken: Taken = BTreeMap::new();
     let plan_look = match (p.style.walls.as_deref().and_then(plan::wall_id), p.style.roof.as_deref().and_then(plan::roof_id)) {
         (None, None) => None,

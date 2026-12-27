@@ -723,12 +723,21 @@ pub(super) fn church(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String
     }
     sp.block(nave.x, axis + 1, 3, 3);
 
-    // Колокольня: лестница-стремянка наверх в северо-западном углу; проход от
-    // западной двери к арке свободен.
+    // Колокольня: лестница-стремянка наверх — в углу, а где до двери рукой подать, посередине
+    // боковой стены; проход от западной двери к арке свободен.
     if let Some(t) = lay.get(Part::Tower)
         && !missing("ladder")
     {
-        drop(m, "ladder", [t.x as f32 + 0.7, t.y as f32 + WALL_GAP + 0.5], 0.0, 1.0);
+        let (l, r) = (t.x as f32 + 0.7, (t.x + t.w) as f32 - 0.7);
+        let (n, s) = (t.y as f32 + WALL_GAP + 0.5, (t.y + t.h) as f32 - WALL_GAP - 0.5);
+        let mid = (l + r) / 2.0;
+        let p = asset("ladder");
+        let to_door = |q: [f32; 2]| m.portals.iter().filter(|d| d.kind != PortalKind::Window).map(|d| map::segment_distance(q, d.a, d.b)).fold(f32::MAX, f32::min);
+        let spots = [([l, n], 0.0), ([r, n], 0.0), ([mid, n], 0.0), ([mid, s], 180.0)];
+        let clear = 0.52 + 0.4 * p.size[0].min(p.size[1]);
+        if let Some(&(q, rot)) = spots.iter().find(|c| to_door(c.0) > clear) {
+            drop_pick(m, &p, q, rot, 1.0);
+        }
     }
     // Ризница: спуск в крипту у северной стены — сперва он, и две клетки перед
     // ним свободны; потом облачения, утварь, стол.
