@@ -360,7 +360,7 @@ impl App {
                         }
                     });
                     ui.end_row();
-                    if matches!(opt.kind, generate::Kind::Forest | generate::Kind::Wilds) {
+                    if matches!(opt.kind, generate::Kind::Forest | generate::Kind::Wilds | generate::Kind::Camp) {
                         ui.label(if opt.kind == generate::Kind::Forest { "Лес" } else { "Время года" });
                         ui.horizontal(|ui| {
                             for s in crate::plan::Season::ALL {
@@ -380,6 +380,15 @@ impl App {
                         ui.horizontal(|ui| {
                             for s in crate::plan::Season::ALL {
                                 ui.selectable_value(&mut opt.season, s, s.name());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if opt.kind == generate::Kind::Camp {
+                        ui.label("Чей");
+                        ui.horizontal_wrapped(|ui| {
+                            for h in crate::plan::Host::ALL {
+                                ui.selectable_value(&mut opt.host, h, h.label());
                             }
                         });
                         ui.end_row();
@@ -467,6 +476,7 @@ impl App {
                 self.gen_district = opt.district;
                 self.gen_dungeon = opt.dungeon;
                 self.gen_ruin = (opt.ruin_place, opt.ruin);
+                self.gen_host = opt.host;
                 self.generate(&opt);
                 // Карта построена — окно уходит; откроют снова — с новым сидом.
                 open = false;

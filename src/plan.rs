@@ -654,6 +654,54 @@ impl RuinKind {
     }
 }
 
+/// Чей лагерь: от хозяев — шатры, вещи и порядок.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    /// По зерну.
+    #[default]
+    #[serde(alias = "любой", alias = "любые")]
+    Auto,
+    /// Встали на ночь: пара шатров, котелок, повозка, бельё на верёвке.
+    #[serde(alias = "путники", alias = "путешественники", alias = "travellers")]
+    Travelers,
+    /// Навесы, вертел, шкуры на рамах, луки и мишень.
+    #[serde(alias = "охотники")]
+    Hunters,
+    /// Обоз: гружёные возы кругом, большой шатёр, коновязь.
+    #[serde(alias = "торговцы", alias = "купцы", alias = "обоз", alias = "caravan")]
+    Merchants,
+    /// За рогатками: добыча, клетка с пленником, дозорный у входа.
+    #[serde(alias = "разбойники", alias = "бандиты")]
+    Bandits,
+    /// Ров и частокол, шатры рядами, шатёр командира, плац.
+    #[serde(alias = "солдаты", alias = "войско", alias = "военный", alias = "army")]
+    Soldiers,
+    /// Кожаные шатры вразнобой, тотем, барабаны, кости.
+    #[serde(alias = "гоблины", alias = "орки", alias = "дикари", alias = "orcs")]
+    Goblins,
+}
+
+impl Host {
+    pub const ALL: [Host; 7] = [Host::Auto, Host::Travelers, Host::Hunters, Host::Merchants, Host::Bandits, Host::Soldiers, Host::Goblins];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Host::Auto => "Любой",
+            Host::Travelers => "Путники",
+            Host::Hunters => "Охотники",
+            Host::Merchants => "Торговцы",
+            Host::Bandits => "Разбойники",
+            Host::Soldiers => "Солдаты",
+            Host::Goblins => "Гоблины",
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        *self == Host::Auto
+    }
+}
+
 /// Городской квартал: что стоит вдоль улиц.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -722,6 +770,9 @@ pub struct Opts {
     /// Руины: монастырь, застава, храм; не названо — по месту и зерну.
     #[serde(default, skip_serializing_if = "RuinKind::is_auto")]
     pub ruin: RuinKind,
+    /// Лагерь: чей; не названо — по зерну.
+    #[serde(default, skip_serializing_if = "Host::is_auto")]
+    pub host: Host,
 }
 
 fn half() -> f32 {
@@ -742,7 +793,7 @@ fn room_size() -> [u32; 2] {
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { density: 0.5, loops: 0.1, fill: true, room_size: [5, 10], season: Season::Summer, cave: CaveKind::Stone, district: District::Mixed, dungeon: DungeonKind::Crypt, ruin_place: RuinPlace::Meadow, ruin: RuinKind::Auto }
+        Self { density: 0.5, loops: 0.1, fill: true, room_size: [5, 10], season: Season::Summer, cave: CaveKind::Stone, district: District::Mixed, dungeon: DungeonKind::Crypt, ruin_place: RuinPlace::Meadow, ruin: RuinKind::Auto, host: Host::Auto }
     }
 }
 
@@ -837,7 +888,7 @@ impl Plan {
         plan.hills = opt.hills;
         let least = size[0].min(size[1]).saturating_sub(2).max(2);
         let lo = opt.min_size.clamp(2, least);
-        plan.options = Opts { density: opt.density, loops: opt.loops, fill: opt.fill, room_size: [lo, opt.max_size.clamp(lo, least)], season: opt.season, cave: opt.cave, district: opt.district, dungeon: opt.dungeon, ruin_place: opt.ruin_place, ruin: opt.ruin };
+        plan.options = Opts { density: opt.density, loops: opt.loops, fill: opt.fill, room_size: [lo, opt.max_size.clamp(lo, least)], season: opt.season, cave: opt.cave, district: opt.district, dungeon: opt.dungeon, ruin_place: opt.ruin_place, ruin: opt.ruin, host: opt.host };
         match opt.kind {
             Kind::Dungeon | Kind::Cyber => plan.rooms = (1..=opt.rooms.max(1)).map(|i| RoomSpec::new(format!("r{i}"), Role::Auto)).collect(),
             Kind::House | Kind::Tavern => {
@@ -854,7 +905,7 @@ impl Plan {
                     plan.rooms.push(RoomSpec::new(format!("{}{}", role_id(role), k + 1), role));
                 }
             }
-            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
+            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Camp | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
         }
         // На крошечной карте столько комнат не поместится: лишние отпадают с конца.
         while plan.rooms.len() > 1 && plan.validate(size).is_err() {
@@ -1033,7 +1084,7 @@ impl Plan {
                     errors.push(format!("комнаты не помещаются: им нужно хотя бы {need} клеток, на карте {w}×{h} их {}", w * h));
                 }
             }
-            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
+            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Camp | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {}
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
     }
@@ -1042,8 +1093,11 @@ impl Plan {
     pub fn unused(&self) -> Vec<String> {
         let mut out = Vec::new();
         let kind = self.kind.label();
+        if self.kind != Kind::Camp && self.options.host != Host::Auto {
+            out.push(format!("{kind}: чей лагерь (options.host) — только у вида «Лагерь»"));
+        }
         match self.kind {
-            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {
+            Kind::Cave | Kind::Forest | Kind::Wilds | Kind::Camp | Kind::Town | Kind::Walls | Kind::Arena | Kind::Church | Kind::Jarl | Kind::Ruins => {
                 if !self.rooms.is_empty() {
                     out.push(format!("{kind}: комнаты не используются ({} шт. пропущено)", self.rooms.len()));
                 }
@@ -1059,11 +1113,11 @@ impl Plan {
                 if self.kind == Kind::Forest && matches!(self.river, River::North | River::South) {
                     out.push("лес: река идёт с севера на юг, подходит только восток или запад".into());
                 }
-                if !matches!(self.kind, Kind::Forest | Kind::Wilds) && !self.river.is_auto() {
+                if !matches!(self.kind, Kind::Forest | Kind::Wilds | Kind::Camp) && !self.river.is_auto() {
                     out.push(format!("{kind}: река не поддерживается"));
                 }
-                if !matches!(self.kind, Kind::Forest | Kind::Wilds) && !self.hills.is_auto() {
-                    out.push(format!("{kind}: рельеф пока только у леса и местности"));
+                if !matches!(self.kind, Kind::Forest | Kind::Wilds | Kind::Camp) && !self.hills.is_auto() {
+                    out.push(format!("{kind}: рельеф пока только у леса, местности и лагеря"));
                 }
             }
             Kind::Dungeon | Kind::Cyber => {

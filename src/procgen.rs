@@ -188,12 +188,15 @@ struct Spots {
     w: i32,
     h: i32,
     used: Vec<bool>,
+    /// Беречь проходы: вещь встаёт, только если мимо неё останется где пройти
+    /// ([`Spots::leaves_way`]). В самих клетках — где не ставить ничего: устья ходов.
+    clear: Option<Vec<bool>>,
 }
 
 impl Spots {
     fn new(m: &Map) -> Self {
         let (w, h) = (m.width as i32, m.height as i32);
-        Self { w, h, used: vec![false; (w * h) as usize] }
+        Self { w, h, used: vec![false; (w * h) as usize], clear: None }
     }
 
     fn block(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -215,6 +218,41 @@ impl Spots {
 
     fn free(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         x >= 0 && y >= 0 && x + w <= self.w && y + h <= self.h && (y..y + h).all(|j| (x..x + w).all(|i| !self.used[(j * self.w + i) as usize]))
+    }
+
+    /// Пройдёт ли фишка, если занять эти клетки: всё свободное, чего они касаются, по-прежнему
+    /// связано ходом в клетку, и обход рядом. Тупичок в клетку-две — не проход: идти туда незачем.
+    /// Без `clear` проходы не в счёт.
+    fn leaves_way(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        const NEAR: i32 = 3;
+        const NOOK: usize = 2;
+        let Some(clear) = &self.clear else { return true };
+        let taken = |i: i32, j: i32| (x..x + w).contains(&i) && (y..y + h).contains(&j);
+        if (y..y + h).any(|j| (x..x + w).any(|i| clear.get((j * self.w + i) as usize).is_some_and(|c| *c))) {
+            return false;
+        }
+        let open = |(i, j): (i32, i32)| (x - NEAR..x + w + NEAR).contains(&i) && (y - NEAR..y + h + NEAR).contains(&j) && !taken(i, j) && self.free(i, j, 1, 1);
+        let sides = (x..x + w).flat_map(|i| [(i, y - 1), (i, y + h)]).chain((y..y + h).flat_map(|j| [(x - 1, j), (x + w, j)]));
+        let mut seen: Vec<(i32, i32)> = Vec::new();
+        let mut parts = 0;
+        for s in sides {
+            if !open(s) || seen.contains(&s) {
+                continue;
+            }
+            let from = seen.len();
+            seen.push(s);
+            let mut k = from;
+            while let Some(&(i, j)) = seen.get(k) {
+                for n in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+                    if open(n) && !seen.contains(&n) {
+                        seen.push(n);
+                    }
+                }
+                k += 1;
+            }
+            parts += (seen.len() - from > NOOK) as i32;
+        }
+        parts < 2
     }
 }
 
@@ -471,7 +509,7 @@ fn put(m: &mut Map, sp: &mut Spots, name: &str, x: i32, y: i32, rot: f32, scale:
 fn put_pick(m: &mut Map, sp: &mut Spots, p: &Pick, slot: &str, x: i32, y: i32, rot: f32, scale: f32) -> bool {
     let [l, t, r, u] = bounds(p, slot, rot, scale);
     let (fw, fh) = claim(p, slot, rot, scale);
-    if !sp.free(x, y, fw, fh) {
+    if !sp.free(x, y, fw, fh) || !sp.leaves_way(x, y, fw, fh) {
         return false;
     }
     sp.block(x, y, fw, fh);
@@ -1444,6 +1482,9 @@ fn cave(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
             sp.used[i] = true;
         }
     }
+    // Ничто не затыкает ни ход, ни перемычку между залами; у самого входа пусто.
+    let (long, far) = if along_x { (w, 0) } else { (h, 1) };
+    sp.clear = Some((0..w * h).map(|i| [i % w, i / w][far]).map(|t| t < 2 || t >= long - 2).collect());
     let inner = |m: &Map, weights: Vec<(usize, f32)>| -> Vec<(usize, f32)> { weights.into_iter().filter(|(i, _)| m.rooms.at(*i) > 200).collect() };
     for (name, count, radius, flow) in look.patches {
         let g = wear::mat_below(m, name);
@@ -1454,28 +1495,88 @@ fn cave(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
         let weights = inner(m, blobs(m, &spots, 0.2, flow));
         stain(m, g, &weights);
     }
+    // Костёр: вокруг клетка свободна, и мимо пройдут.
+    let fire = asset("camp_fire_big");
+    let scale = (1.7 / fire.size[0].max(fire.size[1])).min(1.0);
+    let (fw, fh) = claim(&fire, "camp_fire_big", 0.0, scale);
+    let camp = |sp: &Spots, i: i32| sp.free(i % w - 1, i / w - 1, fw + 2, fh + 2) && sp.leaves_way(i % w, i / w, fw, fh);
     let mut shores = Vec::new();
     if !deep.is_empty()
         && let Some((shallow, depth)) = look.pool
     {
         let (shallow, depth) = (mat(m, shallow), mat(m, depth));
+        let half = (3.0 * look.pool_size).round() as i32;
+        // Через лаву не ходят: от входа до выхода остаётся сухой ход хотя бы в клетку.
+        let mut hot = look.pool.is_some_and(|(s, _)| s == "lava").then(|| vec![false; cells.len()]);
+        let ends = m.portals.iter().map(|g| [0, 1].map(|k| ((g.a[k] + g.b[k]) / 2.0) as i32)).map(|[x, y]| at(x.min(w - 1), y.min(h - 1))).collect::<Vec<_>>();
         for _ in 0..rng.int(look.pools[0], look.pools[1]) {
-            let c = cell_pos(deep[rng.int(0, deep.len() as i32 - 1) as usize]);
-            let mut lobes = Vec::new();
-            for _ in 0..4 {
-                let (dx, dy) = (rng.random() as f32 * 2.0 - 1.0, rng.random() as f32 * 2.0 - 1.0);
-                lobes.push(([c[0] + dx * look.pool_size, c[1] + dy * look.pool_size], (1.1 + rng.random() as f32 * 0.6) * look.pool_size));
+            for _ in 0..8 {
+                let c = cell_pos(deep[rng.int(0, deep.len() as i32 - 1) as usize]);
+                // В тесной пещере водоём занял бы всю глубину: место для ночлега остаётся.
+                let mut then = sp.clone();
+                then.block(c[0] as i32 - half, c[1] as i32 - half, half * 2 + 1, half * 2 + 1);
+                if !deep.iter().any(|&i| camp(&then, i as i32)) {
+                    continue;
+                }
+                let mut lobes = Vec::new();
+                for _ in 0..4 {
+                    let (dx, dy) = (rng.random() as f32 * 2.0 - 1.0, rng.random() as f32 * 2.0 - 1.0);
+                    lobes.push(([c[0] + dx * look.pool_size, c[1] + dy * look.pool_size], (1.1 + rng.random() as f32 * 0.6) * look.pool_size));
+                }
+                let shape = inner(m, blobs(m, &lobes, 0.6, 1.0));
+                let core = inner(m, blobs(m, &[(c, 0.9 * look.pool_size)], 0.3, 0.9));
+                if let Some(old) = &hot {
+                    let mut now = old.clone();
+                    for (i, _) in shape.iter().chain(&core).filter(|(_, v)| *v > 0.25) {
+                        now[at((i % m.rooms.w / mask::RES) as i32, (i / m.rooms.w / mask::RES) as i32)] = true;
+                    }
+                    let dry = reached(w, h, ends[0], |i| cells[i] && !now[i]);
+                    // За лавой ни костра, ни клада: туда не дойти.
+                    (0..cells.len()).filter(|&i| !dry[i]).for_each(|i| then.used[i] = true);
+                    if !ends.iter().all(|&e| dry[e]) || !deep.iter().any(|&i| camp(&then, i as i32)) {
+                        continue;
+                    }
+                    hot = Some(now);
+                }
+                sp = then;
+                m.paint(Layer::Rooms, shallow, &shape);
+                m.paint(Layer::Rooms, depth, &core);
+                shores.push(c);
+                break;
             }
-            let weights = inner(m, blobs(m, &lobes, 0.6, 1.0));
-            m.paint(Layer::Rooms, shallow, &weights);
-            let weights = inner(m, blobs(m, &[(c, 0.9 * look.pool_size)], 0.3, 0.9));
-            m.paint(Layer::Rooms, depth, &weights);
-            let half = (3.0 * look.pool_size).round() as i32;
-            sp.block(c[0] as i32 - half, c[1] as i32 - half, half * 2 + 1, half * 2 + 1);
-            shores.push(c);
         }
     }
-    // У воды — рогоз, у грибной — грибы: кольцом по берегу, за пределами водоёма.
+    // Стоянка в глубине и клад там, куда дальше всего идти, — раньше камней: место им нужнее.
+    let wild = m.props.len();
+    let (mut hoard, mut nooks) = (None, Vec::new());
+    if !deep.is_empty() {
+        let c = deep[rng.int(0, deep.len() as i32 - 1) as usize] as i32;
+        // Ночуют там, где просторнее и не на входе; выпавшая клетка — при прочих равных.
+        let doors: Vec<[f32; 2]> = m.portals.iter().map(|g| [(g.a[0] + g.b[0]) / 2.0, (g.a[1] + g.b[1]) / 2.0]).collect();
+        let door = |i: i32| doors.iter().map(|g| (g[0] - (i % w) as f32 - 0.5).hypot(g[1] - (i / w) as f32 - 0.5)).fold(f32::INFINITY, f32::min);
+        let room = |i: i32| (-3..=3).flat_map(|j| (-3..=3).map(move |k| (j, k))).filter(|&(j, k)| sp.free(i % w + k, i / w + j, 1, 1)).count() as f32;
+        let score = |i: i32| room(i) + door(i).min(8.0) * 1.5 - (i % w - c % w).abs().max((i / w - c / w).abs()) as f32 * 0.3;
+        let c = deep.iter().map(|&i| i as i32).filter(|&i| camp(&sp, i)).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(c);
+        let (x, y) = (c % w, c / w);
+        if put_pick(m, &mut sp, &fire, "camp_fire_big", x, y, 0.0, scale) {
+            lodge(m, &mut sp, p, x, y, fw);
+            // У самого огня камни не валяются.
+            for i in (0..w * h).filter(|&i| (x - 1..=x + fw).contains(&(i % w)) && (y - 1..=y + fh).contains(&(i / w))) {
+                sp.clear.as_mut().map(|c| c[i as usize] = true);
+            }
+        }
+        // Дальше всего от костра бывает и сам вход: клад на пороге не прячут.
+        let mut far: Vec<i32> = open.iter().map(|&i| i as i32).filter(|&i| door(i) > (w.max(h) as f32 * 0.2).min(6.0)).collect();
+        far.sort_by_key(|&i| -((i % w - x).abs() + (i / w - y).abs()));
+        hoard = far.iter().find(|&&f| put(m, &mut sp, "chest", f % w, f / w, 0.0, 1.0)).and_then(|_| m.props.last()).map(|q| q.pos);
+        nooks = far;
+        around(m, &mut sp, rng, &p.objects, [x as f32 + 0.5, y as f32 + 0.5], "пещера", &[], 0.0, warn);
+    } else if !p.objects.is_empty() {
+        warn.push("пещера: негде поставить объекты, нет глубины".into());
+    }
+    let ours: Vec<[f32; 2]> = m.props[wild..].iter().map(|q| q.pos).collect();
+    // У воды — рогоз, у грибной — грибы: кольцом по берегу, за пределами водоёма. После стоянки:
+    // в тесной пещере они заняли бы последнее место у огня.
     if let Some(s) = look.shore.filter(|s| !missing(s)) {
         for c in &shores {
             for k in 0..rng.int(4, 7) {
@@ -1492,9 +1593,11 @@ fn cave(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
     let things: Vec<&str> = look.scatter.iter().copied().filter(|s| !missing(s)).collect();
     let things = if things.is_empty() { vec!["boulder"] } else { things };
     for _ in 0..scatter {
-        let i = open[rng.int(0, open.len() as i32 - 1) as usize] as i32;
         let n = pick(rng, &things);
-        put(m, &mut sp, n, i % w, i / w, 0.0, 0.7 + rng.random() as f32 * 0.5);
+        let scale = 0.7 + rng.random() as f32 * 0.5;
+        // Не встало — тесно или загородило бы проход: пробуем в другом месте.
+        let mut spot = || open[rng.int(0, open.len() as i32 - 1) as usize] as i32;
+        let Some(i) = (0..4).map(|_| spot()).find(|i| put(m, &mut sp, n, i % w, i / w, 0.0, scale)) else { continue };
         // Грибы, кристаллы, рогоз и ледяные сталагмиты растут кучками.
         if n != "boulder" && n != "rubble" {
             for _ in 0..rng.int(1, 3) {
@@ -1505,24 +1608,73 @@ fn cave(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
             }
         }
     }
-    // Стоянка в глубине и клад там, куда дальше всего идти.
-    if !deep.is_empty() {
-        let c = deep[rng.int(0, deep.len() as i32 - 1) as usize] as i32;
-        let (x, y) = (c % w, c / w);
-        if put(m, &mut sp, "campfire", x, y, 0.0, 1.0) {
-            for (i, j, n) in [(-1, -1, "sacks"), (1, -1, "crate"), (0, 1, "barrel")] {
-                put(m, &mut sp, n, x + i, y + j, 0.0, 0.9);
-            }
-        }
-        let far = open.iter().copied().max_by_key(|&i| ((i as i32 % w) - x).abs() + ((i as i32 / w) - y).abs());
-        if let Some(f) = far {
-            put(m, &mut sp, "chest", f as i32 % w, f as i32 / w, 0.0, 1.0);
-        }
-        around(m, &mut sp, rng, &p.objects, [x as f32 + 0.5, y as f32 + 0.5], "пещера", &[], 0.0, warn);
-    } else if !p.objects.is_empty() {
-        warn.push("пещера: негде поставить объекты, нет глубины".into());
+    // Скала идёт не по клеткам и местами заходит в них: точное слово — за «Проверкой». Уходит камень
+    // или гриб, а не стоянка с кладом.
+    wilds::tidy(m, &|q| ours.contains(&q.pos));
+    // Сундук и камень рядом затыкают ход вдвоём: клад ищет другой закуток.
+    let plugs = |m: &Map, at: [f32; 2]| dungeon::staging::audit_open(m).iter().any(|i| i.objects.iter().any(|&k| m.props[k].pos == at));
+    let mut nooks = nooks.into_iter();
+    while let Some(at) = hoard.filter(|&at| plugs(m, at)) {
+        m.props.retain(|q| q.pos != at);
+        hoard = nooks.find(|f| put(m, &mut sp, "chest", f % w, f / w, 0.0, 1.0)).and_then(|_| m.props.last()).map(|q| q.pos);
     }
     open.len()
+}
+
+/// До каких клеток карты `w`×`h` есть ход от `from` по клеткам `ok`, через их стороны.
+fn reached(w: i32, h: i32, from: usize, ok: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut seen = vec![false; (w * h) as usize];
+    let mut todo = vec![(from as i32 % w, from as i32 / w)];
+    while let Some((x, y)) = todo.pop() {
+        let i = (y * w + x) as usize;
+        if x < 0 || y < 0 || x >= w || y >= h || seen[i] || !ok(i) {
+            continue;
+        }
+        seen[i] = true;
+        todo.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
+    }
+    seen
+}
+
+/// Ночлег в пещере у костра с углом в клетке `x`, `y` и шириной `n`: котелок, спальники ногами к
+/// огню, бревно и припасы.
+fn lodge(m: &mut Map, sp: &mut Spots, p: &Plan, x: i32, y: i32, n: i32) {
+    let mut d = Rng::new(&format!("{}/ночлег", p.seed));
+    let Some(mid) = m.props.last().map(|q| q.pos) else { return };
+    if !missing("camp_tripod") {
+        drop(m, "camp_tripod", mid, d.int(0, 359) as f32, 0.6);
+        let rot = d.int(0, 359) as f32;
+        if !missing("camp_pot") {
+            drop(m, "camp_pot", mid, rot, 0.45);
+        }
+    }
+    // Бревно FA вытянуто вниз, встроенная скамья — вбок.
+    let log = asset("camp_log").size;
+    let lying = log[0] > log[1];
+    // Чего в наборе нет, того и не ставим.
+    let mut lay = |name: &str, x: i32, y: i32, rot: f32, scale: f32| {
+        if !missing(name) {
+            put(m, sp, name, x, y, rot, scale);
+        }
+    };
+    let first = d.int(0, 3);
+    for k in 0..4 {
+        let (dx, dy) = [(0, -1), (1, 0), (0, 1), (-1, 0)][((first + k) % 4) as usize];
+        // Проход вокруг огня — клетка.
+        let near = |k: i32, d: i32, long: i32| if d < 0 { k - 1 - long } else if d > 0 { k + n + 1 } else { k };
+        if k == 2 {
+            // Бревно — поперёк.
+            lay("camp_log", near(x, dx, 1), near(y, dy, 1), if (dx == 0) != lying { 90.0 } else { 0.0 }, 0.9);
+            continue;
+        }
+        let rot = (dx as f32).atan2(-dy as f32).to_degrees();
+        lay("camp_bedroll", near(x, dx, 2), near(y, dy, 2), rot, 0.9);
+    }
+    for ((i, j), (name, scale)) in [(-1, -1), (1, -1), (1, 1), (-1, 1)].into_iter().zip([("camp_sack", 0.8), ("camp_crate", 0.85), ("camp_backpack", 0.6), ("camp_barrel", 0.8)]) {
+        let side = |k: i32, s: i32, by: i32| if s < 0 { k - by } else { k + n - 1 + by };
+        let (i, j) = (side(x, i, d.int(1, 2)), side(y, j, d.int(1, 2)));
+        lay(name, i, j, d.int(-20, 20) as f32, scale);
+    }
 }
 
 /// Спокойная кривая: одна-две широкие дуги и немного неровности, без зигзага.
@@ -1696,7 +1848,7 @@ fn bridge(m: &mut Map, path: &Path, river: &Stream) -> bool {
     true
 }
 
-fn forest(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize {
+fn forest(m: &mut Map, p: &Plan, rng: &mut Rng, marks: &mut wear::Marks, warn: &mut Vec<String>) -> usize {
     let density = p.options.density;
     let look = forest_look(p.options.season);
     let (w, h) = (m.width as f32, m.height as f32);
@@ -1760,7 +1912,16 @@ fn forest(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize
     }
     let line = trail.curve();
     let join = line.iter().copied().min_by(|a, b| (a[0] - camp[0]).hypot(a[1] - camp[1]).total_cmp(&(b[0] - camp[0]).hypot(b[1] - camp[1]))).unwrap_or(camp);
-    let side_path = Path { points: road(rng, join, camp, 0.8), material: dirt, width: 1.1, soft: 0.6, rough: 0.3, along: false };
+    let mut spur = road(rng, join, camp, 0.8);
+    // Тропинка кончается у костра, а не под ним.
+    let off = |q: [f32; 2]| (q[0] - camp[0]).hypot(q[1] - camp[1]);
+    while spur.len() > 2 && off(spur[spur.len() - 1]) < 2.4 {
+        spur.pop();
+    }
+    if let Some(&q) = spur.last().filter(|q| off(**q) > 2.4) {
+        spur.push([0, 1].map(|k| camp[k] + (q[k] - camp[k]) * 2.0 / off(q)));
+    }
+    let side_path = Path { points: spur, material: dirt, width: 1.1, soft: 0.6, rough: 0.3, along: false };
     if hills != Hills::None {
         let mut keep = vec![trail.clone(), side_path.clone()];
         keep.extend(water_paths.as_ref().map(|s| s.bank.clone()));
@@ -1831,28 +1992,55 @@ fn forest(m: &mut Map, p: &Plan, rng: &mut Rng, warn: &mut Vec<String>) -> usize
             drop(m, n, q, rng.int(0, 3) as f32 * 90.0, 0.6 + rng.random() as f32 * 0.6);
         }
     }
-    drop(m, "campfire", camp, 0.0, 1.0);
-    for (dx, dy, n) in [(-1.8, 0.6, "sacks"), (1.7, -0.8, "crate"), (0.4, 1.9, "boulder"), (-1.2, -1.6, "barrel")] {
-        drop(m, n, [camp[0] + dx, camp[1] + dy], 0.0, 0.9);
-    }
+    // Поляна — под стоянку: куст, выросший на ней, занял бы место палатки.
+    let clear = glade.min(6.2) + 0.3;
+    m.props.retain(|q| (q.pos[0] - camp[0]).hypot(q.pos[1] - camp[1]) > clear);
+    let was = m.props.len();
+    marks.dug = Some(wilds::glade(m, p, camp, glade + 0.4, join, &[trail.clone(), side_path.clone()], water_paths.as_ref()));
+    let stands: Vec<[[f32; 2]; 4]> = m.props[was..].iter().map(|q| q.corners()).collect();
+    let tall: Vec<[[f32; 2]; 4]> = m.props[was..].iter().filter(|q| !q.ground && q.size[0].max(q.size[1]) * q.scale > 1.6).map(|q| q.corners()).collect();
     if let Some(s) = &water_paths {
         bridge(m, &trail, s);
     }
     if !p.objects.is_empty() {
         let mut sp = Spots::new(m);
         sp.block(camp[0] as i32 - 2, camp[1] as i32 - 2, 5, 5);
+        for q in &stands {
+            let side = |k: usize, by: fn(f32, f32) -> f32| q.iter().map(|c| c[k]).fold(q[0][k], by).floor() as i32;
+            let (x, y) = (side(0, f32::min), side(1, f32::min));
+            sp.block(x, y, side(0, f32::max) - x + 1, side(1, f32::max) - y + 1);
+        }
         let avoid: Vec<Path> = m.paths.clone();
         around(m, &mut sp, rng, &p.objects, camp, "лес", &avoid, 1.8, warn);
     }
     if p.mood == Mood::Abandoned {
         abandon(m, rng, &[]);
     }
+    let mut felled = 0;
     for &(q, scale) in &trees {
         let rot = rng.int(0, 3) as f32 * 90.0;
         let slot = if rng.chance(look.bare) { "tree_bare" } else { tree_slot(p.options.season) };
         drop(m, slot, q, rot, scale);
+        felled += usize::from(!crown_beside(m, &tall));
     }
-    trees.len()
+    trees.len() - felled
+}
+
+/// Крона последнего дерева не накрывает стоянку (`tall` — углы её вещей): у поляны дерево мельче, а
+/// где и мелкому тесно — его нет. Осталось ли дерево.
+fn crown_beside(m: &mut Map, tall: &[[[f32; 2]; 4]]) -> bool {
+    let Some(tree) = m.props.last_mut() else { return false };
+    let q = tree.pos;
+    let room = tall.iter().flat_map(|c| (0..4).map(move |k| crate::map::segment_distance(q, c[k], c[(k + 1) % 4]))).fold(f32::INFINITY, f32::min) + 0.3;
+    let crown = tree.size[0].max(tree.size[1]) * tree.scale * 0.45;
+    if crown > room {
+        tree.scale *= room / crown;
+        if room < crown * 0.55 {
+            m.props.pop();
+            return false;
+        }
+    }
+    true
 }
 
 /// Расстояние до ломаной со знаком: слева по ходу — плюс, справа — минус.
@@ -2211,10 +2399,13 @@ fn along(seg: Segment, from: i32, to: i32) -> ([f32; 2], [f32; 2]) {
 /// Запустение: обломки и валуны там, где нет комнат.
 fn abandon(m: &mut Map, rng: &mut Rng, rooms: &[Room]) {
     let (w, h) = (m.width as f32, m.height as f32);
+    // Камень на пологе палатки висел бы в воздухе.
+    let tents: Vec<[[f32; 2]; 4]> = m.props.iter().filter(|t| t.is_awning()).map(|t| t.corners()).collect();
+    let roofed = |q: [f32; 2]| tents.iter().any(|c| crate::export::inside(q, &[c[0], c[1], c[2], c[3], c[0]]) || (0..4).any(|k| map::segment_distance(q, c[k], c[(k + 1) % 4]) < 1.0));
     for _ in 0..((w * h) / 70.0) as i32 {
         let q = [rng.random() as f32 * w, rng.random() as f32 * h];
         let inside = rooms.iter().any(|r| q[0] >= r.x as f32 - 1.0 && q[0] <= (r.x + r.w) as f32 + 1.0 && q[1] >= r.y as f32 - 1.0 && q[1] <= (r.y + r.h) as f32 + 1.0);
-        if !inside && m.paths.iter().all(|p| p.distance(q) > 1.0) {
+        if !inside && !roofed(q) && m.paths.iter().all(|p| p.distance(q) > 1.0) {
             let n = pick(rng, &["rubble", "rubble", "boulder"]);
             drop(m, n, q, rng.int(0, 3) as f32 * 90.0, 0.6 + rng.random() as f32 * 0.5);
         }
@@ -3015,7 +3206,7 @@ fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Res
         Kind::Dungeon if p.links.iter().any(|l| !l.touches(OUTSIDE)) => dungeon(m, p, material, &mut rng, &mut warnings),
         Kind::Dungeon | Kind::Cyber => dungeon::dungeon(m, p, &mut rng, &mut warnings),
         Kind::Cave => cave(m, p, &mut rng, &mut warnings),
-        Kind::Forest => forest(m, p, &mut rng, &mut warnings),
+        Kind::Forest => forest(m, p, &mut rng, &mut marks, &mut warnings),
         Kind::Town => quarter::quarter(m, p, &mut rng, &mut warnings),
         Kind::House | Kind::Tavern => interior(m, p, &mut rng, &mut warnings),
         Kind::Arena => arena::arena(m, p, &mut rng, &mut warnings),
@@ -3023,7 +3214,7 @@ fn build_marked(m: &mut Map, p: &Plan, material: usize, palette: Palette) -> Res
         Kind::Walls => walls::town_wall(m, p, &mut rng, &mut warnings),
         Kind::Jarl => jarl::jarl(m, p, &mut rng, &mut warnings),
         Kind::Ruins => ruins::ruins(m, p, &mut marks, &mut warnings),
-        Kind::Wilds => wilds::wilds(m, p, &mut marks, &mut warnings),
+        Kind::Wilds | Kind::Camp => wilds::wilds(m, p, &mut marks, &mut warnings),
     };
     wall_up_secrets(m);
     wear::wear(m, p, &marks);
@@ -3404,12 +3595,13 @@ mod tests {
                 let c = r.curve().into_iter().find(|c| at(*c) > 0.4 * FT);
                 assert!(c.is_none(), "{what}: рельеф на ручье у {c:?}");
             }
-            // Колеи — только на дорогах, а не на языках снега и песка.
+            // Колеи — только на дорогах и под возами лагеря, а не на языках снега и песка.
+            let carts = |i, j| marks.dug.as_ref().is_some_and(|d| d.worn.get_u(i, j) > 0);
             if let Some(roads) = &marks.roads {
                 let lines: Vec<_> = roads.iter().map(|&k| (m.paths[k].curve(), m.paths[k].width)).collect();
                 d.worn.for_each_nonzero(|i, j, _| {
                     let p = [i as f32 + 0.5, j as f32 + 0.5].map(|v| v / crate::dents::PER as f32);
-                    assert!(lines.iter().any(|(l, w)| l.windows(2).any(|s| map::segment_distance(p, s[0], s[1]) < *w)), "{what}: колея вне дороги у {p:?}");
+                    assert!(carts(i, j) || lines.iter().any(|(l, w)| l.windows(2).any(|s| map::segment_distance(p, s[0], s[1]) < *w)), "{what}: колея вне дороги у {p:?}");
                 });
             }
             let walls: Vec<_> = m.walls_by_dents(&m.room_edges()).into_iter().map(|w| w.0).filter(|w| !by_old(marks, &w.0)).collect();
@@ -3558,6 +3750,183 @@ mod tests {
             assert_eq!(c.portals.iter().filter(|p| p.kind == PortalKind::Opening).count(), 2);
             assert!(d.portals.iter().any(|p| p.kind == PortalKind::DoubleDoor));
             assert!(d.props.iter().any(|p| p.asset.ends_with("stairs")));
+        }
+    }
+
+    /// Вещь встаёт там, где мимо неё пройдёт фишка: ни перемычку, ни ход целиком она не займёт.
+    #[test]
+    fn a_thing_leaves_a_way_around() {
+        // Два зала 5×5, между ними ход в три клетки.
+        let mut sp = Spots::new(&Map::new(16, 9));
+        for (i, u) in sp.used.iter_mut().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            *u = !((1..6).contains(&x) && (1..8).contains(&y) || (10..15).contains(&x) && (1..8).contains(&y) || (3..6).contains(&y) && (1..15).contains(&x));
+        }
+        assert!(sp.leaves_way(7, 3, 2, 3), "без просьбы проходы не берегутся");
+        sp.clear = Some((0..16 * 9).map(|i| i % 16 == 1).collect());
+        assert!(!sp.leaves_way(7, 3, 2, 3), "весь ход");
+        assert!(!sp.leaves_way(5, 3, 1, 3), "устье зала");
+        assert!(sp.leaves_way(7, 3, 2, 2), "сбоку клетка");
+        assert!(sp.leaves_way(7, 4, 1, 1), "посреди хода: обойдут");
+        assert!(sp.leaves_way(2, 1, 2, 2), "у стены");
+        assert!(!sp.leaves_way(1, 5, 1, 1), "здесь просили пусто");
+        // Второй камень заткнул бы оставшуюся щель, наискось — тоже.
+        sp.block(7, 3, 2, 2);
+        assert!(!sp.leaves_way(7, 5, 1, 1));
+        assert!(!sp.leaves_way(9, 5, 1, 1) && !sp.leaves_way(6, 5, 1, 1));
+        // Угол зала в одну клетку — не проход.
+        assert!(sp.leaves_way(13, 1, 1, 1) && sp.leaves_way(13, 2, 2, 1));
+    }
+
+    /// Куда от входа не дойти посуху: фишка в 0,8 клетки идёт по полу пещеры, в лаву не ступая.
+    fn astray(m: &Map) -> Vec<String> {
+        const STEP: f32 = 0.25;
+        let size = [m.width as f32, m.height as f32];
+        let lava: Vec<bool> = m.materials.iter().map(|k| matches!(&k.paint, Paint::Texture(t) if t.to_lowercase().contains("lava"))).collect();
+        let dry = |q: [f32; 2]| crate::map::floor_at(m, q) >= 128 && matches!(m.floor_under(q), Some((Layer::Rooms, k)) if !lava[k]);
+        let (w, h) = ((size[0] / STEP) as i32, (size[1] / STEP) as i32);
+        let fits = |x: i32, y: i32| (0..8).map(|k| (k as f32 * 45.0).to_radians().sin_cos()).all(|(s, c)| dry([x as f32 * STEP + c * 0.4, y as f32 * STEP + s * 0.4]));
+        let sill = |g: &Portal| [0, 1].map(|k| ((g.a[k] + g.b[k]) / 2.0).clamp(0.5, size[k] - 0.5));
+        let mut seen = vec![false; (w * h) as usize];
+        let mut todo = vec![sill(&m.portals[0]).map(|v| (v / STEP) as i32)];
+        while let Some([x, y]) = todo.pop() {
+            if x < 0 || y < 0 || x >= w || y >= h || seen[(y * w + x) as usize] || !fits(x, y) {
+                continue;
+            }
+            seen[(y * w + x) as usize] = true;
+            todo.extend([[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]);
+        }
+        let near = |q: [f32; 2], d: f32| (0..w * h).any(|k| seen[k as usize] && ((k % w) as f32 * STEP - q[0]).hypot((k / w) as f32 * STEP - q[1]) < d);
+        let mut out = Vec::new();
+        if !near(sill(&m.portals[1]), 0.6) {
+            out.push("посуху не дойти до выхода".to_owned());
+        }
+        for (what, word) in [("костра", "campfire"), ("клада", "chest")] {
+            match m.props.iter().find(|q| q.asset.to_lowercase().contains(word)) {
+                Some(q) if !near(q.pos, 2.0) => out.push(format!("посуху не дойти до {what}")),
+                Some(_) => {}
+                None => out.push(format!("нет {what}")),
+            }
+        }
+        out
+    }
+
+    /// Тесные пещеры одного вида: чего в них не хватает и куда не пройти.
+    fn tight(kind: CaveKind, seed: &str, size: [u32; 2], n: usize) -> Vec<String> {
+        use crate::library::{Asset, Kind as K};
+        let own = |name: &str| Asset::new(format!("pack:fa.dungeondraft_pack|textures/objects/{name}.webp"), &format!("FA/{name}.webp"), K::Object);
+        let names = ["Cattail_Brown_A1_1x1", "Underdark_Mushroom_Brown_A1_1x1", "Mushroom_Brown_J3_1x1", "Boulder_Stone_Slate_A2_2x2", "Boulder_Stone_Slate_C1_1x1"];
+        let mut bad = Vec::new();
+        for i in 0..n {
+            let mut p = Plan::random(&opt(Kind::Cave, &format!("{seed}{i}")), size);
+            p.options.cave = kind;
+            p.assets = Assets::Library;
+            let mut m = Map::new(size[0], size[1]);
+            build(&mut m, &p, 0, Palette::from_library(&names.map(own), Box::new(crate::palette::fake_measure))).unwrap();
+            bad.extend(astray(&m).into_iter().map(|q| format!("«{seed}{i}» {}×{}: {q}", size[0], size[1])));
+        }
+        bad
+    }
+
+    /// Сундук и камень рядом затыкали ход вдвоём: клад переезжает, а не пропадает.
+    #[test]
+    fn a_chest_does_not_plug_a_passage() {
+        use crate::library::{Asset, Kind as K};
+        let own = |name: &str| Asset::new(format!("pack:fa.dungeondraft_pack|textures/objects/{name}.webp"), &format!("FA/{name}.webp"), K::Object);
+        let names = ["Chest_Medium_Wood_Ashen_C1_1x1", "Campfire_Wood_Ashen_Stone_Earthy_Lit_C1_2x2", "Arctic_Stalagmite_Ice_Blue_A9_1x1"];
+        for (seed, size, lib) in [("клад228", [24, 20], false), ("клад633", [24, 20], false), ("клад62", [44, 34], true), ("клад339", [50, 24], true), ("клад372", [44, 34], true)] {
+            let mut p = Plan::random(&opt(Kind::Cave, seed), size);
+            (p.options.cave, p.assets) = if lib { (CaveKind::Ice, Assets::Library) } else { (CaveKind::Stone, Assets::Builtin) };
+            let mut m = Map::new(size[0], size[1]);
+            let palette = if lib { Palette::from_library(&names.map(own), Box::new(crate::palette::fake_measure)) } else { Palette::builtin() };
+            build(&mut m, &p, 0, palette).unwrap();
+            assert!(m.props.iter().any(|q| q.asset.to_lowercase().contains("chest")), "{seed}: клада нет");
+            let bad: Vec<String> = dungeon::staging::audit_open(&m).into_iter().map(|q| q.text).collect();
+            assert!(bad.is_empty(), "{seed}: {bad:#?}");
+        }
+    }
+
+    /// В тесной пещере лава не отрезает ни выхода, ни стоянки, ни клада.
+    #[test]
+    fn lava_never_cuts_a_tight_cave() {
+        let bad = [tight(CaveKind::Volcanic, "лава", [24, 20], 60), tight(CaveKind::Volcanic, "лава", [30, 22], 40), tight(CaveKind::Volcanic, "лава", [22, 30], 20)].concat();
+        assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// Рогоз и грибы у воды не занимают последнего места под костёр.
+    #[test]
+    fn a_tight_wet_cave_still_has_its_camp() {
+        let bad = [tight(CaveKind::Swamp, "болото", [24, 20], 50), tight(CaveKind::Swamp, "болото", [30, 22], 20), tight(CaveKind::Fungal, "грибы", [24, 20], 30)].concat();
+        assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// Камни, грибы и сталагмиты не затыкают ходов ни в одной пещере, и у входа ничего не стоит;
+    /// от входа есть дорога до выхода, до костра и до клада, и лава её не перерезает.
+    #[test]
+    fn nothing_blocks_the_ways_of_a_cave() {
+        use crate::library::{Asset, Kind as K};
+        let own = |name: &str| Asset::new(format!("pack:fa.dungeondraft_pack|textures/objects/{name}.webp"), &format!("FA/{name}.webp"), K::Object);
+        let names = [
+            "Boulder_Stone_Slate_A10_3x3", "Boulder_Stone_Slate_A2_2x2", "Boulder_Stone_Slate_B5_1x2", "Boulder_Stone_Slate_C1_1x1", "Rubble_Pile_Stone_Slate_A1_3x3", "Rubble_Pile_Stone_Slate_A2_2x2",
+            "Mushroom_Brown_J3_1x1", "Mushroom_Brown_M8_1x1", "Mushroom_Tan_J6_1x1", "Underdark_Mushroom_Brown_A1_1x1", "Arctic_Stalagmite_Ice_Blue_A9_1x1", "Arctic_Stalagmite_Ice_Blue_A15_1x1",
+            "Cattail_Brown_A1_1x1", "Campfire_Tripod_Wood_Ashen_A1_2x2",
+        ];
+        let mut bad = Vec::new();
+        for (i, kind) in CaveKind::ALL.into_iter().cycle().take(72).enumerate() {
+            let size = [[36, 28], [28, 36], [44, 34], [24, 20], [50, 24]][i % 5];
+            let mut p = Plan::random(&Options { density: [0.3, 0.6, 1.0][i / 6 % 3], ..opt(Kind::Cave, &format!("валун{i}")) }, size);
+            p.options.cave = kind;
+            p.assets = if i < 36 { Assets::Builtin } else { Assets::Library };
+            let mut m = Map::new(size[0], size[1]);
+            let palette = if i < 36 { Palette::builtin() } else { Palette::from_library(&names.map(own), Box::new(crate::palette::fake_measure)) };
+            build(&mut m, &p, 0, palette).unwrap();
+            let mut say = |what: String| bad.push(format!("{kind:?} {i}: {what}"));
+            dungeon::staging::audit_open(&m).into_iter().for_each(|q| say(q.text));
+            // Полоса у входа, такая же у выхода, костёр и сундук.
+            let pt = |x: f32, y: f32| [x as f64, y as f64];
+            let sill = |g: &Portal| {
+                let q = [0, 1].map(|k| ((g.a[k] + g.b[k]) / 2.0).clamp(0.5, size[k] as f32 - 0.5));
+                let ([l, t], [r, b]) = (pt(q[0] - 0.5, q[1] - 0.5), pt(q[0] + 0.5, q[1] + 0.5));
+                [l, t, r, b]
+            };
+            let mut goals = vec![("выхода", sill(&m.portals[1]), 0.0)];
+            for (what, word) in [("костра", "campfire"), ("клада", "chest")] {
+                let spot = m.props.iter().find(|q| q.asset.to_lowercase().contains(word)).map(|q| [q.pos[0], q.pos[1], q.pos[0], q.pos[1]].map(f64::from));
+                match spot {
+                    Some(b) => goals.push((what, b, 1.6)),
+                    None => say(format!("нет {what}")),
+                }
+            }
+            let list: Vec<_> = goals.iter().map(|g| (g.1, g.2)).collect();
+            for k in dungeon::staging::out_of_reach(&m, sill(&m.portals[0]), &list) {
+                say(format!("не дойти до {}", goals[k].0));
+            }
+            astray(&m).into_iter().for_each(&mut say);
+            for q in m.props.iter().filter(|q| q.asset.starts_with("builtin:") && crate::library::builtin_size(&q.asset).is_none()) {
+                say(format!("нет картинки «{}»", q.asset));
+            }
+        }
+        assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// В каждой пещере горит костёр, а клад лежит не на пороге.
+    #[test]
+    fn caves_have_a_fire_and_no_chest_on_the_doorstep() {
+        for i in 0..16 {
+            let mut m = Map::new(36, 28);
+            random(&mut m, Kind::Cave, &format!("ночлег{i}"));
+            let fire = m.props.iter().find(|p| p.asset.ends_with("campfire")).unwrap_or_else(|| panic!("ночлег{i}: нет костра"));
+            let door = |q: [f32; 2]| m.portals.iter().map(|g| (g.a[0] - q[0]).hypot(g.a[1] - q[1])).fold(f32::INFINITY, f32::min);
+            assert!(door(fire.pos) > 3.0, "ночлег{i}: костёр у входа");
+            // Скамья — вдоль огня: сидят к нему лицом, а не боком.
+            for b in m.props.iter().filter(|p| p.asset.ends_with(":bench")) {
+                let to = [fire.pos[0] - b.pos[0], fire.pos[1] - b.pos[1]];
+                let long = b.rot.to_radians().sin_cos();
+                assert!((to[0] * long.1 + to[1] * long.0).abs() < to[0].hypot(to[1]) * 0.6, "ночлег{i}: скамья торцом к огню, {:?} {}", b.pos, b.rot);
+            }
+            for c in m.props.iter().filter(|p| p.asset.ends_with("chest")) {
+                assert!(door(c.pos) > 4.0, "ночлег{i}: сундук у входа {:?}", c.pos);
+            }
         }
     }
 
@@ -3862,6 +4231,8 @@ mod tests {
         let mut m = Map::new(30, 20);
         let r = build(&mut m, &p, 0, Palette::builtin()).unwrap();
         assert!(r.warnings.iter().any(|w| w.contains("комнаты не используются")), "{:?}", r.warnings);
+        p.options.host = plan::Host::Bandits;
+        assert!(p.unused().iter().any(|w| w.contains("options.host")), "{:?}", p.unused());
         p.size = Some([10, 10]);
         assert!(build(&mut m, &p, 0, Palette::builtin()).unwrap_err().contains("рассчитан на карту"));
         let mut bad = Plan::new(Kind::House);

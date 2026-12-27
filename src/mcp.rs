@@ -312,13 +312,14 @@ fn tools() -> Value {
             "grid": {"type": "boolean", "description": "Cell lines and coordinates on the margins, as in view"}
         }), &["path"]),
         tool("generate", "Replace the map with a procedural one.", json!({
-            "kind": {"type": "string", "enum": ["dungeon", "cave", "forest", "town", "walls", "house", "tavern", "jarl", "church", "arena", "ruins", "wilds", "cyberpunk"]},
+            "kind": {"type": "string", "enum": ["dungeon", "cave", "forest", "town", "walls", "house", "tavern", "jarl", "church", "arena", "ruins", "wilds", "camp", "cyberpunk"]},
             "width": int("Map width in cells (keeps the current size if omitted)"), "height": int("Map height in cells"),
             "seed": text("Same seed — same map"), "density": num("0..1, how full; ruins: how badly destroyed"), "rooms": int("Dungeon: number of rooms"),
             "place": {"type": "string", "enum": ["meadow", "snow", "desert"], "description": "Ruins: where they stand (default meadow)"},
             "building": {"type": "string", "enum": ["auto", "monastery", "outpost", "temple"], "description": "Ruins: what they once were (default auto)"},
             "season": {"type": "string", "enum": ["summer", "spring", "autumn", "winter", "magic"], "description": "Everything outdoors but ruins (default summer)"},
-            "hills": {"type": "string", "enum": ["auto", "none", "gentle", "cliffs"], "description": "Forest and wilds: how hilly (default auto)"}
+            "hills": {"type": "string", "enum": ["auto", "none", "gentle", "cliffs"], "description": "Forest, wilds and camp: how hilly (default auto)"},
+            "host": {"type": "string", "enum": ["auto", "travelers", "hunters", "merchants", "bandits", "soldiers", "goblins"], "description": "Camp: whose it is (default auto)"}
         }), &["kind"]),
         tool("build_plan", "Build the map from a JSON plan: rooms, corridors, doors, furniture, terrain. Format: plans/README.md in the Kartograf repository.", json!({"plan": {"type": "object", "description": "The plan"}}), &["plan"]),
         tool("terrain_from_place", "Build real terrain from OpenStreetMap and satellite imagery around a point: buildings with roofs, roads, water, trees. Takes from seconds to a minute.", json!({

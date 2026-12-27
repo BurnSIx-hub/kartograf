@@ -24,6 +24,8 @@ pub struct Obj {
     pub rot: f64,
     pub layer: i32,
     pub canopy: bool,
+    /// Палатка со входом: вещи внутри — под ней, а не внахлёст.
+    pub tent: bool,
     /// Видимая часть картинки в клетках от середины, до поворота: лево, верх, право, низ.
     pub vis: Option<[f64; 4]>,
     /// Маска видимой части 16×16 (`library::visible_shape`): строка — число, бит i — столбец i.
@@ -229,6 +231,15 @@ const PARTS: &[(&str, &str)] = &[
     ("Cage_Metal", "Bones_"),
     ("Cage_Metal", "Skeleton_"),
     ("Cage_Metal", "Hay_Pile"),
+    ("Cage_Wood", "Hay_Pile"),
+    ("Clothes_Line", "_Post_"),
+    ("Campfire_Tripod", "Campfire_"),
+    ("Campfire_Tripod", "Костёр"),
+    ("Campfire_Spit", "Campfire_"),
+    ("Campfire_Spit", "Костёр"),
+    ("Campfire_Tripod", "Cauldron"),
+    ("Cauldron", "Campfire"),
+    ("Cauldron", "Костёр"),
 ];
 /// Живое и дикое: растёт сквозь осыпь и друг на друге, а за краем карты продолжается, как лес.
 /// Сверяется с начала слова ([`Ctx::wild`]): `Redrock_` — камень алтаря, а не валун.
@@ -641,6 +652,10 @@ fn overlaps(c: &mut Ctx) {
         for b in near(&grid, ba).into_iter().filter(|&j| j > i).map(|j| cand[j]) {
             let ob = &objs[b];
             if oa.layer != ob.layer || oa.game && ob.game {
+                continue;
+            }
+            // Постель в палатке — под пологом, а груда камней легла бы поверх него.
+            if [(a, b), (b, a)].iter().any(|&(t, k)| objs[t].tent && !objs[k].tent && !c.has(k, HEAP) && !c.wild(k) && in_poly([objs[k].x, objs[k].y], &body(&objs[t]))) {
                 continue;
             }
             // Вещь на помосте — не наложение; два куска моста внахлёст — наложение.

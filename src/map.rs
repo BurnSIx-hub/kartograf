@@ -558,6 +558,7 @@ pub struct Prop {
     pub tint: Option<[u8; 3]>,
     /// Палатка: с какой стороны картинки вход (0 — верх, 1 — право, 2 — низ, 3 — лево).
     /// Нет — снизу, как у встроенных лавок. С остальных сторон в Foundry — стены полога.
+    /// 4 — навес на столбах: заходят отовсюду, стен нет.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<u8>,
     /// Свой свет поверх вида (`light`): радиус, цвет, анимация, её скорость и сила.
@@ -1544,6 +1545,27 @@ impl Prop {
         self.canopy.unwrap_or_else(|| name_traits(&self.asset).canopy)
     }
 
+    /// Навес или палатка со входом: в Foundry — тайлом над токенами, который гаснет, когда под
+    /// ним кто-то, держит дождь и огорожен пологом со всех сторон, кроме входа.
+    pub fn is_awning(&self) -> bool {
+        !self.is_canopy() && (self.open.is_some() || name_traits(&self.asset).awning)
+    }
+
+    /// Другая картинка на том же месте. Вход остаётся у палатки, которую сменила палатка: бочка
+    /// на её месте — просто бочка, без полога и стен.
+    pub fn redraw(&mut self, asset: String, size: [f32; 2]) {
+        let family = |key: &str| crate::library::label(key).split(['_', ' ']).next().unwrap_or_default().to_lowercase();
+        if family(&asset) != family(&self.asset) && !name_traits(&asset).awning {
+            self.open = None;
+        }
+        (self.asset, self.size) = (asset, size);
+    }
+
+    /// Палатка, в которую входят: что в ней стоит, стоит под ней, а не поперёк неё.
+    pub fn is_tent(&self) -> bool {
+        self.open.is_some() && !name_traits(&self.asset).awning
+    }
+
     /// Часть земли ([`Prop::ground`]) в картинке карты. Крона и кладка над стенами ею не бывают:
     /// у них своё место в Foundry.
     pub fn in_ground(&self) -> bool {
@@ -1567,7 +1589,7 @@ impl Prop {
         // Целиком под водой — лежит на дне, в картинке карты: вода «Wild Canvas» идёт поверх.
         // Наполовину в воде — тайлом идёт сухой верх, низ остаётся в фоне.
         let on_bottom = self.sunk() >= 1.0;
-        !on_bottom && !self.in_ground() && !self.is_canopy() && !t.bush && !t.awning && !t.line && !t.bridge && (!t.floor || over_stairs || alive)
+        !on_bottom && !self.in_ground() && !self.is_canopy() && !t.bush && !self.is_awning() && !t.line && !t.bridge && (!t.floor || over_stairs || alive)
     }
 
     /// Плоская вещь на полу — ковёр, лужа, люк, кабель: в Foundry свой тайл, но не везде
@@ -3816,6 +3838,18 @@ mod tests {
         assert_eq!(m(&format!("{pack}Stone_Pattern/Stone_Tile_A.webp")).surface(), Some('s'));
         assert_eq!(m("builtin:dungeon_floor").surface(), Some('s'));
     }
+    /// Палатку сменили на бочку — входа у неё нет, на другую палатку — есть.
+    #[test]
+    fn a_tent_redrawn_as_a_barrel_loses_its_way_in() {
+        let mut m = Map::new(4, 4);
+        m.props.push(serde_json::from_value(serde_json::json!({"asset": "x/Tent_Cloth_Red_A1_3x3.webp", "pos": [2.0, 2.0], "size": [3.0, 3.0], "rot": 0.0, "scale": 1.0, "open": 2})).unwrap());
+        let q = &mut m.props[0];
+        q.redraw("y/Tent_Leather_Tan_B2_2x2.webp".into(), [2.0, 2.0]);
+        assert!(q.is_tent() && q.size == [2.0, 2.0]);
+        q.redraw("y/Barrel_Wood_Ashen_A_1x1.webp".into(), [1.0, 1.0]);
+        assert!(!q.is_tent() && !q.is_awning() && q.open.is_none());
+    }
+
 
     #[test]
     fn a_spoiled_relief_upstairs_is_healed_like_on_the_first_floor() {

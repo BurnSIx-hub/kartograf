@@ -339,7 +339,7 @@ fn bumps(p: &Plan) -> Option<Bumps> {
     let out = |look: Look, per: [f32; 3]| Bumps { look, per, size: (1.1, 3.0), depth: (0.5, 1.6), inside: false };
     Some(match p.kind {
         Kind::Cyber => return None,
-        Kind::Forest | Kind::Wilds => out(yard, [70.0, 95.0, 150.0]),
+        Kind::Forest | Kind::Wilds | Kind::Camp => out(yard, [70.0, 95.0, 150.0]),
         Kind::House | Kind::Tavern | Kind::Church | Kind::Jarl | Kind::Walls => out(yard, [95.0, 130.0, 160.0]),
         Kind::Town => Bumps { size: (0.8, 1.7), depth: (0.4, 0.9), ..out(Look { wave: 0.2, ..yard }, [0.0, 90.0, 140.0]) },
         Kind::Arena => Bumps { size: (0.9, 2.0), depth: (0.4, 0.9), ..out(Look { wave: 0.15, ..yard }, [0.0, 60.0, 40.0]) },
@@ -606,8 +606,8 @@ pub(super) fn wear(m: &mut Map, p: &Plan, marks: &Marks) {
             RuinPlace::Desert => vec![film("ruin_sand", (0.62, 2.4), (0.55, 0.45))],
         },
         // На местности мостят только руины.
-        Kind::Wilds if winter => vec![film("ruin_snow", (0.62, 2.4), (0.55, 0.42))],
-        Kind::Wilds => vec![film("ruin_dirt", (0.3, 1.2), (0.36, 0.55)), film("ruin_meadow", (0.6, 2.2), (0.5, 0.5))],
+        Kind::Wilds | Kind::Camp if winter => vec![film("ruin_snow", (0.62, 2.4), (0.55, 0.42))],
+        Kind::Wilds | Kind::Camp => vec![film("ruin_dirt", (0.3, 1.2), (0.36, 0.55)), film("ruin_meadow", (0.6, 2.2), (0.5, 0.5))],
         _ if winter => vec![film("snow", (0.6, 1.8), (0.5, 0.46))],
         _ => vec![film("ruin_dirt", (0.3, 1.2), (0.36, 0.55)), film(town_grass(o.season).0, (0.55, 1.4), (0.24, 0.66))],
     };

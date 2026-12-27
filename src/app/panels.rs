@@ -103,7 +103,7 @@ impl App {
                         if kind == generate::Kind::Dungeon {
                             self.material = crate::procgen::dungeon_look(&mut self.map);
                         }
-                        let mut o = Options { kind, seed: generate::new_seed(), library: self.settings.gen_library, season: self.gen_season, hills: self.gen_hills, cave: self.gen_cave, district: self.gen_district, dungeon: self.gen_dungeon, ruin_place: self.gen_ruin.0, ruin: self.gen_ruin.1, ..Default::default() };
+                        let mut o = Options { kind, seed: generate::new_seed(), library: self.settings.gen_library, season: self.gen_season, hills: self.gen_hills, cave: self.gen_cave, district: self.gen_district, dungeon: self.gen_dungeon, ruin_place: self.gen_ruin.0, ruin: self.gen_ruin.1, host: if kind == generate::Kind::Camp { self.gen_host } else { Default::default() }, ..Default::default() };
                         // Подземелье и киберпанк растут от входа: комнат побольше, колец заметно.
                         if kind.grows() {
                             (o.rooms, o.loops) = (10, 0.4);

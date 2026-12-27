@@ -1,4 +1,4 @@
-//! Сцены мест на местности: стоянка, логово, капище, вырубка, погост, разбитый воз, рыбаки, топь,
+//! Сцены мест на местности: логово, капище, вырубка, погост, разбитый воз, рыбаки, топь,
 //! хутор и руины. У каждой своя поляна ([`Place`]) — ровная, с тропой, пришедшей со стороны
 //! `face`. Мелкий рельеф здесь — часть сцены: раскопанная могила, курган, борозды поля, лужи топи.
 //! Он копится в [`Done`] и попадает на карту вместе с общим (`wear.rs`).
@@ -9,6 +9,9 @@ use super::*;
 use crate::plan::RuinPlace;
 use crate::dents::{Brush as Spade, Dents, Dig, FT, Look as Soil, Style};
 use std::f32::consts::PI;
+
+#[path = "wilds_camps.rs"]
+mod camps;
 
 /// Круче этого вещь не стоит, клеток высоты на клетку.
 const LEVEL: f32 = 1.0;
@@ -80,8 +83,6 @@ enum Turn {
     In,
     /// Длинной стороной поперёк луча.
     Across,
-    /// Длинной стороной вдоль луча.
-    Along,
     Any,
 }
 
@@ -117,6 +118,14 @@ pub(super) struct Stage<'a> {
     lanes: Vec<(Vec<P>, f32)>,
     wet: Option<(Vec<P>, f32)>,
     out: Done,
+    /// Цвет ткани у лагеря: начало имени слота и тон.
+    tones: Vec<(&'static str, &'static str)>,
+    /// Всё по линейке: военный лагерь.
+    neat: bool,
+    /// Ограда: вещи лагеря — внутри неё.
+    yard: Option<(P, f32)>,
+    /// Палатки солдат — все одного покроя.
+    drill: Option<Pick>,
 }
 
 /// Нетронутая земля карты.
@@ -135,6 +144,10 @@ impl<'a> Stage<'a> {
             lanes: roads.iter().map(|r| (r.curve(), r.width / 2.0)).collect(),
             wet: river.map(|s| (s.water.curve(), s.water.width / 2.0)),
             out: Done { dug, pours: Vec::new(), gaps: Vec::new(), old: None },
+            tones: Vec::new(),
+            neat: false,
+            yard: None,
+            drill: None,
             m,
         };
         // Мосты уже стоят.
@@ -248,7 +261,6 @@ impl<'a> Stage<'a> {
             let rot = match turn {
                 Turn::In => facing(to),
                 Turn::Across => facing(to) + wide,
-                Turn::Along => facing(to) + 90.0 - wide,
                 Turn::Any => self.d.turn(),
             } + self.d.gauss(4.0);
             if self.put_pick(slot, &pick, at, rot, scale, How::Firm) {
@@ -284,8 +296,7 @@ impl<'a> Stage<'a> {
 
     pub(super) fn play(&mut self, place: &Place, old: Option<&Old>) {
         match place.what {
-            What::Camp => self.camp(place),
-            What::Band => self.band(place),
+            What::Camp(host) => self.camp(place, host),
             What::Den => self.den(place),
             What::Shrine => self.shrine(place),
             What::Logging => self.logging(place),
@@ -300,87 +311,6 @@ impl<'a> Stage<'a> {
                 }
             }
         }
-    }
-
-    /// Костёр и сиденья вокруг; `n` — сколько.
-    fn hearth(&mut self, c: P, gate: f32, n: i32) {
-        self.trod(c, 2.5);
-        self.put("ruin_fire", c, 0.0, 1.35, How::There);
-        let seat = if missing("wild_seat") { "stump" } else { "wild_seat" };
-        for i in 0..n {
-            let a = gate + PI + TAU * (i as f32 + 1.0) / (n as f32 + 1.0) - PI;
-            let scale = if seat == "stump" { Self::within(seat, 0.8) } else { 1.0 };
-            self.ring(seat, c, (1.55, 1.8), a, 0.3, Turn::Across, scale);
-        }
-    }
-
-    /// Стоянка у дороги: путники встали на ночь.
-    fn camp(&mut self, place: &Place) {
-        let (c, gate) = (place.at, place.face[1].atan2(place.face[0]));
-        self.hearth(c, gate, 3);
-        let back = gate + PI;
-        let side = self.d.sign();
-        for a in [back - 0.5 * side, back + 0.75 * side] {
-            if self.ring("ruin_tent", c, (3.1, 3.6), a, 0.3, Turn::In, 1.0).is_none() {
-                self.ring("wild_shelter", c, (3.0, 3.6), a, 0.4, Turn::In, 1.0);
-            }
-        }
-        self.ring("ruin_bedroll_other", c, (2.4, 2.9), gate + 1.5 * side, 0.5, Turn::Along, 1.0);
-        self.ring("firewood_pile", c, (2.7, 3.4), gate - 1.2 * side, 0.5, Turn::Across, 0.9);
-        let cart = if self.season == Season::Winter && !missing("ruin_cart_snow") { "ruin_cart_snow" } else { "cart" };
-        self.ring(cart, c, (3.4, 4.0), gate - 0.7 * side, 0.4, Turn::Any, 1.0);
-        for slot in ["sacks", "crate", "barrel", "sacks"] {
-            self.ring(slot, c, (3.0, 4.0), back, 1.9, Turn::Any, 0.95);
-        }
-        if let Some(at) = self.ring("stump", c, (3.2, 3.9), gate + 0.8 * side, 0.6, Turn::Any, Self::within("stump", 1.0)) {
-            let turn = self.d.turn();
-            self.put("wild_axe", add(at, ray(turn), 0.8), turn, 1.0, How::Flat);
-        }
-    }
-
-    /// Лагерь разбойников: частокол со спины, рогатки у входа, добыча у дальнего шатра.
-    fn band(&mut self, place: &Place) {
-        let (c, gate) = (place.at, place.face[1].atan2(place.face[0]));
-        let r = place.half[0] - 0.4;
-        // Частокол — встроенный: у паков стены из кольев нет, доска вместо неё — забор, а не укрепление.
-        let stakes = WallStyle { paint: Paint::Texture(format!("{}wall_palisade", crate::library::BUILTIN)), width: 0.4 };
-        // Частокол дугами; где склон или край карты — его нет.
-        let mut run: Vec<P> = Vec::new();
-        let n = 22;
-        let skip = [self.d.int(4, 8), self.d.int(13, 17)];
-        for i in 0..=n {
-            let a = gate + 0.75 + (TAU - 1.5) * i as f32 / n as f32;
-            let q = add(c, ray(a), r + self.d.f(-0.12, 0.12));
-            let ok = i < n && !skip.contains(&i) && self.on_map(q, 0.5) && !self.steep(q, 0.4) && self.shore(q) > 0.6;
-            if ok {
-                run.push(q);
-                continue;
-            }
-            let line = std::mem::take(&mut run);
-            if line.len() < 3 {
-                continue;
-            }
-            for s in line.windows(2) {
-                let l = gap(s[0], s[1]).max(0.1);
-                let o = [-(s[1][1] - s[0][1]) / l * 0.22, (s[1][0] - s[0][0]) / l * 0.22];
-                self.taken.push([add(s[0], o, 1.0), add(s[1], o, 1.0), add(s[1], o, -1.0), add(s[0], o, -1.0)]);
-            }
-            self.m.walls.push(Wall { points: line, closed: false, bends: Vec::new(), low: false, style: Some(stakes.clone()) });
-        }
-        for side in [-0.55, 0.55] {
-            self.ring("arena_barricade", c, (r - 0.2, r + 0.3), gate + side, 0.15, Turn::In, 0.9);
-        }
-        self.hearth(c, gate, 4);
-        let back = gate + PI;
-        for a in [0.0, 1.05, -1.05] {
-            self.ring("ruin_tent", c, (3.0, 3.3), back + a, 0.25, Turn::In, 1.0);
-        }
-        self.ring("chest", c, (2.6, r - 0.6), back + 0.5, 0.6, Turn::In, 0.95);
-        self.ring("weapon_rack", c, (2.8, r - 0.6), gate + 1.35, 0.5, Turn::Across, 0.9);
-        for slot in ["crate", "barrel", "sacks", "crate", "ruin_bedroll_other"] {
-            self.ring(slot, c, (2.6, r - 0.5), back, 2.2, Turn::Any, 0.95);
-        }
-        self.strew("bones", add(c, ray(gate + 0.4), 2.4), 0.8, 1, (0.5, 0.7));
     }
 
     /// Логово: нора под обрывом, а где скалы нет — яма под насыпью. Чем дальше от дорог, тем
@@ -962,7 +892,7 @@ impl<'a> Stage<'a> {
 
 /// Последний проход глазами проверки: из каждой пары, что легла внахлёст, уходит младшая вещь.
 /// `kept` — что поставлено по просьбе: оно остаётся, как и мосты.
-pub(super) fn tidy(m: &mut Map, kept: &dyn Fn(&Prop) -> bool) {
+pub(in crate::procgen) fn tidy(m: &mut Map, kept: &dyn Fn(&Prop) -> bool) {
     let dear = |q: &Prop| ["wild_den", "ruin_altar", "ruin_statue", "ruin_goddess", "ruin_well"].iter().any(|s| fits(s, &q.asset));
     for round in 0..6 {
         let issues = dungeon::staging::audit_open(m);

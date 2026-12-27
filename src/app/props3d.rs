@@ -41,7 +41,7 @@ pub(super) fn lift(p: &Prop, map: &Map) -> Option<Lift> {
     if p.in_ground() || p.flat_thing() {
         return None;
     }
-    if map::awning_by_name(&p.asset) || map::line_by_name(&p.asset) {
+    if p.is_awning() || map::line_by_name(&p.asset) {
         return Some(Lift::Mid);
     }
     (p.with_walls() || map::bush_by_name(&p.asset) || p.own_tile()).then_some(Lift::Floor)

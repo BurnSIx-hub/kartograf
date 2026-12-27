@@ -74,7 +74,7 @@ impl App {
                 // Сид пустого плана случайный и наружу не выходит — тогда карта без сида.
                 self.map.seed = plan.seed.clone();
                 // Время года — у всего, что под открытым небом, кроме пещеры и подземелья.
-                let outdoor = matches!(plan.kind, generate::Kind::Forest | generate::Kind::Wilds | generate::Kind::Town | generate::Kind::Walls | generate::Kind::House | generate::Kind::Tavern | generate::Kind::Arena | generate::Kind::Church | generate::Kind::Jarl);
+                let outdoor = matches!(plan.kind, generate::Kind::Forest | generate::Kind::Wilds | generate::Kind::Camp | generate::Kind::Town | generate::Kind::Walls | generate::Kind::House | generate::Kind::Tavern | generate::Kind::Arena | generate::Kind::Church | generate::Kind::Jarl);
                 let ruins = (plan.kind == generate::Kind::Ruins).then_some(plan.options.ruin_place);
                 self.map.particles = match plan.kind {
                     _ if outdoor => plan.options.season.particles(),
@@ -141,7 +141,7 @@ impl App {
                 generate::Kind::Walls => "построек",
                 generate::Kind::Jarl => "комнат",
                 generate::Kind::Ruins => "помещений",
-                generate::Kind::Wilds => "мест",
+                generate::Kind::Wilds | generate::Kind::Camp => "мест",
             }));
         }
         true

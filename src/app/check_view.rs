@@ -114,6 +114,7 @@ impl App {
                 rot: f(p.rot),
                 layer: p.layer() as i32,
                 canopy: p.is_canopy(),
+                tent: p.is_tent(),
                 vis: None,
                 mask: None,
                 game: norm(&p.asset).starts_with(&shelf) || norm(&p.asset).starts_with(&floors),

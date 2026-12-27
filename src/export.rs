@@ -775,7 +775,7 @@ pub fn layout_seen(map: &Map, room_edges: &[Segment], seen: &dyn Fn(&str) -> Opt
         }
     }
     // Палатки — по прямоугольнику картинки; выгрузка заменит на контур (`tent_walls`).
-    let tents = map.props.iter().filter(|p| map::awning_by_name(&p.asset)).flat_map(|p| tent_walls(p, None)).collect();
+    let tents = map.props.iter().filter(|p| p.is_awning() && !p.in_ground()).flat_map(|p| tent_walls(p, None)).collect();
     let cliffs = map
         .relief
         .as_ref()
@@ -875,10 +875,16 @@ fn convex_hull(mut pts: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 }
 
 /// Стены полога палатки: по контуру картинки (`hull`, доли картинки) или, если его
-/// нет, по её прямоугольнику чуть внутрь. Рёбра, что смотрят во вход (`open`), —
+/// нет, по её прямоугольнику чуть внутрь. Сторона, где нарисован вход (`open`), —
 /// без стен. Каждый отрезок — внутренность палатки слева от него.
 pub fn tent_walls(p: &map::Prop, hull: Option<&[[f32; 2]]>) -> Vec<([f32; 2], [f32; 2])> {
-    let (w, h) = (p.size[0] * p.scale, p.size[1] * p.scale);
+    // Навес на одних столбах: заходят с любой стороны.
+    if p.open == Some(4) {
+        return Vec::new();
+    }
+    // Отражённая — вместе с картинкой: и полог, и вход сбоку.
+    let fx = if p.flip { -1.0 } else { 1.0 };
+    let (w, h) = (p.size[0] * p.scale * fx, p.size[1] * p.scale);
     let local: Vec<[f32; 2]> = match hull {
         Some(hl) if hl.len() >= 3 => hl.iter().map(|v| [(v[0] - 0.5) * w, (v[1] - 0.5) * h]).collect(),
         // Без контура — чуть внутрь: у картинки поля, а верёвки и колья — снаружи полога.
@@ -886,7 +892,7 @@ pub fn tent_walls(p: &map::Prop, hull: Option<&[[f32; 2]]>) -> Vec<([f32; 2], [f
     };
     let n = local.len();
     let c = local.iter().fold([0.0, 0.0], |s, v| [s[0] + v[0] / n as f32, s[1] + v[1] / n as f32]);
-    let door = [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]][p.open.unwrap_or(2) as usize % 4];
+    let door = [[0.0, -1.0], [fx, 0.0], [0.0, 1.0], [-fx, 0.0]][p.open.unwrap_or(2) as usize % 4];
     // Наружная нормаль ребра: перпендикуляр, повёрнутый от середины.
     let facing: Vec<f32> = (0..n)
         .map(|i| {
@@ -902,11 +908,16 @@ pub fn tent_walls(p: &map::Prop, hull: Option<&[[f32; 2]]>) -> Vec<([f32; 2], [f
         })
         .collect();
     let widest = (0..n).max_by(|&a, &b| facing[a].total_cmp(&facing[b])).unwrap_or(0);
+    // Открыта сторона, где нарисован вход, и срезанные уголки при ней. У круглого шатра соседние
+    // грани того же размера — это уже полог.
+    let long = |i: usize| (local[i][0] - local[(i + 1) % n][0]).hypot(local[i][1] - local[(i + 1) % n][1]);
+    let front = long(widest);
+    let way_in = |i: usize| i == widest || facing[i] > 0.9 || facing[i] > 0.55 && long(i) < front * 0.4;
     let (s, co) = p.rot.to_radians().sin_cos();
     let world = |v: [f32; 2]| [p.pos[0] + v[0] * co - v[1] * s, p.pos[1] + v[0] * s + v[1] * co];
     let mid = world(c);
     let mut out = Vec::new();
-    for i in (0..n).filter(|&i| i != widest && facing[i] <= 0.55) {
+    for i in (0..n).filter(|&i| !way_in(i)) {
         let (a, b) = (world(local[i]), world(local[(i + 1) % n]));
         // Внутренность слева на экране (y вниз): середина палатки по ту сторону, где крест < 0.
         let cross = (b[0] - a[0]) * (mid[1] - a[1]) - (b[1] - a[1]) * (mid[0] - a[0]);
@@ -4008,6 +4019,27 @@ mod tests {
             let cross = (b[0] - a[0]) * (10.0 - a[1]) - (b[1] - a[1]) * (10.0 - a[0]);
             assert!(cross < 0.0);
             assert!((a[1] + b[1]) / 2.0 < 10.0 + 0.5 || (a[0] - b[0]).abs() < 0.2, "{a:?} {b:?}");
+        }
+    }
+
+    /// Круглый шатёр открыт одной гранью из восьми, квадратная палатка — стороной вместе со
+    /// срезанными уголками; отражение переносит и полог, и вход.
+    #[test]
+    fn a_tent_opens_only_where_the_way_in_is_drawn() {
+        let tent = |open: u8, flip: bool| crate::map::Prop { open: Some(open), flip, ..thing("Tent_Cloth_Red_E2_4x4", [10.0, 10.0], [4.0, 4.0], 0.0) };
+        let round: Vec<[f32; 2]> = (0..8).map(|k| (22.5 + 45.0 * k as f32).to_radians().sin_cos()).map(|(s, c)| [0.5 + 0.4 * c, 0.5 + 0.4 * s]).collect();
+        let walls = tent_walls(&tent(2, false), Some(&round));
+        assert_eq!(walls.len(), 7, "{walls:?}");
+        assert!(walls.iter().all(|(a, b)| (a[1] + b[1]) / 2.0 < 11.4), "внизу вход: {walls:?}");
+        let cut = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.85], [0.85, 0.9], [0.15, 0.9], [0.1, 0.85]];
+        assert_eq!(tent_walls(&tent(2, false), Some(&cut)).len(), 3, "уголки у входа открыты");
+        // Полог кособокий, вход справа; у отражённой — слева.
+        let skew = [[0.1, 0.1], [0.7, 0.1], [0.7, 0.9], [0.1, 0.9]];
+        let reach = |flip: bool| tent_walls(&tent(1, flip), Some(&skew)).iter().filter(|(a, b)| (a[0] - b[0]).abs() < 0.01).map(|(a, _)| a[0]).collect::<Vec<_>>();
+        assert!(matches!(reach(false)[..], [x] if (x - 8.4).abs() < 0.01), "{:?}", reach(false));
+        assert!(matches!(reach(true)[..], [x] if (x - 11.6).abs() < 0.01), "{:?}", reach(true));
+        for (a, b) in tent_walls(&tent(1, true), Some(&skew)) {
+            assert!((b[0] - a[0]) * (10.0 - a[1]) - (b[1] - a[1]) * (10.2 - a[0]) < 0.0, "внутренность слева");
         }
     }
 

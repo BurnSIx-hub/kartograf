@@ -638,7 +638,7 @@ impl App {
             let mut lay = export::layout_seen(map, &edges, &seen);
             // Стены палаток — по нарисованному пологу, а не по полям картинки.
             let mut tents = Vec::new();
-            for p in map.props.iter().filter(|p| map::awning_by_name(&p.asset)) {
+            for p in map.props.iter().filter(|p| p.is_awning() && !p.in_ground()) {
                 if !hulls.contains_key(&p.asset) {
                     let hull = self.textures.bytes(&p.asset).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| export::alpha_hull(&i.to_rgba8())).unwrap_or_default();
                     hulls.insert(p.asset.clone(), hull);
@@ -763,7 +763,7 @@ impl App {
             }
             laps.lap("roofs");
             // Кроны — один файл на вид дерева, выше токенов, как крыши.
-            for (i, prop) in map.props.iter().enumerate().filter(|(_, p)| e.canopies && !p.in_ground() && (p.is_canopy() || map::bush_by_name(&p.asset) || map::awning_by_name(&p.asset) || map::line_by_name(&p.asset))) {
+            for (i, prop) in map.props.iter().enumerate().filter(|(_, p)| e.canopies && !p.in_ground() && (p.is_canopy() || map::bush_by_name(&p.asset) || p.is_awning() || map::line_by_name(&p.asset))) {
                 // Подкрашенная крона — свой файл: та же картинка в другом цвете. В мире Boundless
                 // отражённая — тоже свой файл: отражать тайлы он не умеет.
                 let mirror = chunk && prop.flip;
@@ -799,7 +799,7 @@ impl App {
                 tile.flip = prop.flip && !mirror;
                 tile.fade = !map::is_bare_tree(&prop.asset);
                 // Навес не качается, но держит дождь; куст и крона — под ветром.
-                tile.shelter = !prop.is_canopy() && map::awning_by_name(&prop.asset);
+                tile.shelter = prop.is_awning();
                 tile.low = tile.shelter;
                 // Бельё колышется, но не гаснет: оно выше голов, и листья с него не летят.
                 if map::line_by_name(&prop.asset) {

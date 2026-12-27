@@ -10,10 +10,13 @@
 use super::quarter;
 use super::ruins::{Dice, add, dot, gap, mix, ray};
 use super::*;
+use crate::plan::Host;
 use crate::relief::{CLIFF, Relief, fbm, noise};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::f32::consts::{PI, TAU};
+
+pub(super) use scenes::tidy;
 
 #[path = "wilds_river.rs"]
 pub(super) mod river;
@@ -42,9 +45,8 @@ pub(super) enum What {
     Farm,
     Ruin,
     Den,
-    Camp,
-    /// Лагерь разбойников: в стороне от дороги, за рогатками.
-    Band,
+    /// Лагерь: чей.
+    Camp(Host),
     Shrine,
     Logging,
     Graves,
@@ -59,8 +61,9 @@ impl What {
     fn worth(self) -> f32 {
         match self {
             What::Farm | What::Ruin => 3.0,
-            What::Den | What::Band => 2.5,
-            What::Shrine | What::Camp => 2.0,
+            What::Den => 2.5,
+            What::Camp(h) => if rough(h) { 2.5 } else { 2.0 },
+            What::Shrine => 2.0,
             _ => 1.5,
         }
     }
@@ -68,8 +71,15 @@ impl What {
     /// Радиус поляны.
     fn reach(self) -> f32 {
         match self {
-            What::Band => 5.2,
-            What::Den | What::Camp | What::Shrine | What::Bog => 4.4,
+            What::Camp(h) => match h {
+                Host::Auto | Host::Travelers => 5.0,
+                Host::Hunters => 6.0,
+                Host::Goblins => 6.8,
+                Host::Bandits => 7.0,
+                Host::Merchants => 7.6,
+                Host::Soldiers => 8.2,
+            },
+            What::Den | What::Shrine | What::Bog => 4.4,
             What::Logging => 4.6,
             What::Graves => 4.2,
             What::Fishing => 3.8,
@@ -93,6 +103,11 @@ impl What {
     fn trail(self) -> bool {
         !matches!(self, What::Bog | What::Wreck)
     }
+}
+
+/// Лихой народ: от дороги держится подальше.
+fn rough(h: Host) -> bool {
+    matches!(h, Host::Bandits | Host::Goblins)
 }
 
 /// Место: где, какой поляной и куда открыто.
@@ -279,6 +294,8 @@ struct Draft {
     roads: Vec<Road>,
     /// Вязкость земли: ею дороги и реки виляют и там, где ровно.
     rough: Vec<f32>,
+    /// Карта одного лагеря ([`Kind::Camp`]).
+    camp: bool,
 }
 
 /// Река для [`square_crossing`] и расстояний — без красок.
@@ -517,12 +534,24 @@ impl Draft {
 
     /// Лучшее место для `what`: перебор по клеткам, цена — по вкусу каждого.
     fn seat(&self, d: &mut Dice, what: What, lot: Option<Lot>, dry: &[f32], tall: &dyn Fn(P) -> f32) -> Option<Place> {
+        // Карта лагеря без лагеря не бывает: между дорогой и берегом тесно — он встанет потеснее.
+        let tight: &[f32] = if self.camp && matches!(what, What::Camp(_)) { &[1.0, 0.85, 0.7, 0.58] } else { &[1.0] };
+        tight.iter().find_map(|k| self.seat_in(d, what, lot, dry, tall, *k))
+    }
+
+    fn seat_in(&self, d: &mut Dice, what: What, lot: Option<Lot>, dry: &[f32], tall: &dyn Fn(P) -> f32, tight: f32) -> Option<Place> {
         let mut best: Option<(f32, Place)> = None;
         let shy = d.f(0.0, 60.0);
         let main: Option<Vec<P>> = self.roads.first().map(|t| map::smooth_line(&t.points).into_iter().step_by(4).collect());
         for k in 0..self.w * self.h {
             let q = self.pos(k);
             let mut place = Place::round(what, q);
+            if self.camp && matches!(what, What::Camp(_)) {
+                // Карта мала — лагерь теснее, но он есть.
+                place.half = place.half.map(|r| r.min(self.size[0].min(self.size[1]) / 2.0 - 1.0) * tight);
+                // Тропа кончается у поляны, а не в костре.
+                place.deep = place.half[0] - what.end();
+            }
             if let Some(l) = lot {
                 // Постройки стоят по клеткам.
                 place = Place { at: [q[0] - 0.5 + (l.half[0] % 1.0), q[1] - 0.5 + (l.half[1] % 1.0)], half: l.half, round: false, face: l.face, side: l.side, shift: l.shift, deep: l.deep, ..place };
@@ -562,8 +591,11 @@ impl Draft {
             score += match what {
                 What::Farm => near(shore, 4.0, 12.0) - tall(q) * 1.2,
                 What::Ruin => tall(q) * 2.2 + near(way, 9.0, 14.0),
-                What::Den | What::Band => (way / 14.0).min(1.4) + near(shore, 9.0, 20.0) * 0.3,
-                What::Camp => near(way, 2.0, 7.0) + near(shore, 5.0, 14.0) * 0.6,
+                // Лагерь — вся карта: ему место посередине.
+                What::Camp(_) if self.camp => -gap(q, [self.size[0] / 2.0, self.size[1] / 2.0]) / self.size[0].min(self.size[1]) * 12.0,
+                What::Den => (way / 14.0).min(1.4) + near(shore, 9.0, 20.0) * 0.3,
+                What::Camp(h) if rough(h) => (way / 14.0).min(1.4) + near(shore, 9.0, 20.0) * 0.3,
+                What::Camp(h) => near(way, if h == Host::Hunters { 7.0 } else { 2.0 }, 7.0) + near(shore, 5.0, 14.0) * 0.6,
                 What::Shrine => tall(q) * 2.6 + (way / 18.0).min(0.8),
                 What::Logging => near(way, 6.0, 9.0),
                 What::Graves => self.places.iter().filter(|p| matches!(p.what, What::Farm | What::Ruin)).map(|p| near(gap(p.at, q), 15.0, 9.0)).fold(-1.0, f32::max) + tall(q) * 0.6,
@@ -571,6 +603,10 @@ impl Draft {
                 What::Fishing => near(way, 8.0, 12.0),
                 What::Bog => -tall(q) * 2.4 + near(shore, 3.0, 9.0) + (way / 16.0).min(0.6),
             };
+            if matches!(what, What::Camp(_)) {
+                // Берег сходит к воде уступами: по ним палаток не поставить.
+                score -= (4.5 - shore).max(0.0) * 0.8;
+            }
             if what == What::Den {
                 match self.rock(q) {
                     Some((v, rise)) => {
@@ -931,6 +967,18 @@ impl Draft {
         if self.roads.is_empty() {
             score -= 12.0;
         }
+        // Лагерь — вся карта: он в середине, остальное вокруг.
+        if self.camp {
+            score -= match self.places.first() {
+                Some(p) if matches!(p.what, What::Camp(_)) => (gap(p.at, [w / 2.0, h / 2.0]) / w.min(h) - 0.08).max(0.0) * 40.0 + (p.what.reach().min(w.min(h) / 2.0 - 1.0) - p.half[0]) * 3.0,
+                _ => 60.0,
+            };
+        }
+        // И большая дорога идёт мимо костра: на тесной карте ей проще всего напрямик.
+        if let Some(p) = self.places.first().filter(|p| self.camp && matches!(p.what, What::Camp(_))) {
+            let near = self.roads.iter().filter(|r| r.width > 2.0).flat_map(|r| map::smooth_line(&r.points)).map(|q| gap(q, p.at) - 1.0).fold(f32::INFINITY, f32::min);
+            score -= (p.half[0] * 0.65 - near).max(0.0) * 12.0;
+        }
         // Сквозь дом и руины дороги не ходят. Выпрямленный подъезд к мосту бывает длиннее, чем
         // дорога шла по нему сама, — такой замысел проигрывает.
         let built: Vec<&Place> = self.places.iter().filter(|p| !p.round).collect();
@@ -969,7 +1017,7 @@ impl Draft {
         }
         let rough_seed = d.int(0, 1 << 24) as u32;
         let rough = (0..w * h).map(|k| smooth(0.42, 0.6, fbm([(k % w) as f32, (k / w) as f32], 6.0, rough_seed))).collect();
-        let mut me = Self { size, w, h, land, hills, river: None, places: Vec::new(), roads: Vec::new(), rough };
+        let mut me = Self { size, w, h, land, hills, river: None, places: Vec::new(), roads: Vec::new(), rough, camp: p.kind == Kind::Camp };
 
         let mut d = dice("вода");
         let water = match p.river {
@@ -999,21 +1047,39 @@ impl Draft {
                 me.places.push(place);
             }
         };
+        // Чьи лагеря: мирный и лихой. Хозяина выбирают только у вида «Лагерь».
+        let asked = if me.camp { p.options.host } else { Host::Auto };
+        let host = match asked {
+            Host::Auto if me.camp && wide < 20.0 => *d.of(&[Host::Travelers, Host::Hunters]),
+            Host::Auto if me.camp => *d.of(&Host::ALL[1..]),
+            Host::Auto if wide >= 40.0 => *d.of(&[Host::Travelers, Host::Travelers, Host::Hunters, Host::Merchants]),
+            Host::Auto => *d.of(&[Host::Travelers, Host::Travelers, Host::Hunters]),
+            h => h,
+        };
+        let foe = if wide >= 44.0 { *d.of(&[Host::Bandits, Host::Bandits, Host::Goblins, Host::Soldiers]) } else { *d.of(&[Host::Bandits, Host::Goblins]) };
+        if me.camp {
+            settle(&mut me, &mut d, What::Camp(host), None);
+        }
         // Крупное — первым: ему места меньше всего.
         if let Some(l) = lots.farm(&mut d)
+            && !me.camp
             && most >= 3
             && d.chance(0.72)
         {
             settle(&mut me, &mut d, What::Farm, Some(l));
         }
         if let Some(l) = lots.ruin
+            && !me.camp
             && most >= 3
             && (me.places.is_empty() || most >= 5 && d.chance(0.75))
         {
             settle(&mut me, &mut d, What::Ruin, Some(l));
         }
         me.pave(&mut dice("дорога"));
-        let mut rest = vec![What::Shrine, What::Logging, What::Graves, What::Wreck, What::Bog, What::Band];
+        let mut rest = vec![What::Shrine, What::Logging, What::Graves, What::Wreck, What::Bog];
+        if !me.camp {
+            rest.push(What::Camp(foe));
+        }
         if me.river.is_some() {
             rest.push(What::Fishing);
         }
@@ -1022,7 +1088,10 @@ impl Draft {
             rest.swap(i, j);
         }
         // Логово и стоянка есть почти всегда: чего бояться и где отдохнуть.
-        for what in [What::Den, What::Camp].into_iter().chain(rest) {
+        let first = if me.camp { Vec::new() } else { vec![What::Den, What::Camp(host)] };
+        // Вокруг лагеря — лес: места лишь там, где до них далеко.
+        let most = if me.camp { 1 + most / 3 } else { most };
+        for what in first.into_iter().chain(rest) {
             if me.places.len() >= most {
                 break;
             }
@@ -1330,12 +1399,17 @@ pub(super) fn wilds(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn:
                 sp.block(x, y, 1, 1);
             }
         }
+        // Частокол — тоже занято: колодец на кольях не стоит.
+        for (a, b) in m.walls.iter().flat_map(|k| k.segments()) {
+            let n = (gap(a, b) / 0.2).ceil().max(1.0);
+            (0..=n as i32).map(|k| mix(a, b, k as f32 / n)).for_each(|q| sp.block(q[0] as i32, q[1] as i32, 1, 1));
+        }
         for q in &m.props {
             let [l, t, r, b] = prop_box(q);
             sp.block(l.floor() as i32, t.floor() as i32, (r.ceil() - l.floor()) as i32, (b.ceil() - t.floor()) as i32);
         }
         // Нет стоянки — у первого же места, а у постройки — перед воротами.
-        let c = plan.places.iter().find(|q| q.what == What::Camp).or(plan.places.first()).map_or([w / 2.0, h / 2.0], |q| if q.round { q.at } else { add(q.gate(), q.face, 1.0) });
+        let c = plan.places.iter().find(|q| matches!(q.what, What::Camp(_))).or(plan.places.first()).map_or([w / 2.0, h / 2.0], |q| if q.round { q.at } else { add(q.gate(), q.face, 1.0) });
         let mut avoid = m.paths.clone();
         avoid.extend(river.iter().map(|s| s.bank.clone()));
         let was = m.props.len();
@@ -1383,9 +1457,22 @@ pub(super) fn wilds(m: &mut Map, p: &Plan, marks: &mut super::wear::Marks, warn:
             k <= loose || q.ground || q.is_canopy() || map::name_traits(&q.asset).bush || kept(q) || level(q)
         });
     }
-    scenes::tidy(m, &kept);
+    tidy(m, &kept);
     m.prune();
     plan.places.len()
+}
+
+/// Стоянка на готовой поляне леса: `r` — сколько вокруг `at` свободно, `from` — откуда приходят.
+pub(super) fn glade(m: &mut Map, p: &Plan, at: P, r: f32, from: P, roads: &[Path], river: Option<&Stream>) -> crate::dents::Dents {
+    let mut d = Dice(Rng::new(&format!("{}/стоянка", p.seed)));
+    let mut place = Place::round(What::Camp(*d.of(&[Host::Travelers, Host::Travelers, Host::Hunters])), at);
+    place.half = place.half.map(|k| k.min(r));
+    let l = gap(from, at).max(0.1);
+    place.face = [(from[0] - at[0]) / l, (from[1] - at[1]) / l];
+    let dug = scenes::earth(m);
+    let mut stage = scenes::Stage::new(m, p, roads, river, dug);
+    stage.play(&place, None);
+    stage.done().dug
 }
 
 fn m_half(cells: u32) -> f32 {
@@ -1502,6 +1589,10 @@ fn grow(m: &mut Map, p: &Plan, plan: &Draft, roads: &[Path], river: Option<&Stre
     let free = |q: P, by: f32| plan.places.iter().all(|p| p.out(q) > by);
     let steep = |m: &Map, q: P, r: f32, lim: f32| m.relief.as_ref().is_some_and(|l| l.steepest(q, r) > lim);
     let solid: Vec<(P, f32)> = m.props.iter().filter(|q| !q.ground).map(|q| (q.pos, q.size[0].max(q.size[1]) * q.scale * 0.5)).collect();
+    let tents: Vec<[P; 4]> = m.props.iter().filter(|q| {
+        let camp = plan.places.iter().any(|p| matches!(p.what, What::Camp(_)) && p.out(q.pos) < 0.5);
+        camp && !q.ground && q.size[0].max(q.size[1]) * q.scale > 1.6
+    }).map(|q| q.corners()).collect();
     let bridges: Vec<P> = river.map_or(Vec::new(), |s| roads.iter().filter_map(|r| crossing(r, &s.water)).map(|c| c.0).collect());
     let mut trees: Vec<(P, f32, f32)> = Vec::new();
     for _ in 0..(w * h * 4.0) as i32 {
@@ -1602,6 +1693,7 @@ fn grow(m: &mut Map, p: &Plan, plan: &Draft, roads: &[Path], river: Option<&Stre
     for &(q, scale, _) in &trees {
         let slot = if rng.chance(look.bare) { "tree_bare" } else { tree_slot(p.options.season) };
         drop(m, slot, q, rng.random() as f32 * 360.0, scale);
+        super::crown_beside(m, &tents);
     }
 }
 
@@ -1772,6 +1864,20 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 
+    /// Хозяин выбирается только у вида «Лагерь»: местность от него не меняется.
+    #[test]
+    fn a_wild_ignores_whose_camp_was_asked_for() {
+        let map = |kind, host| {
+            let p = Plan::random(&crate::generate::Options { kind, seed: "чей".into(), host, ..Default::default() }, [44, 34]);
+            let mut m = Map::new(44, 34);
+            build_marked(&mut m, &p, 0, Palette::builtin()).unwrap();
+            m.to_json()
+        };
+        let (wild, camp) = (crate::generate::Kind::Wilds, crate::generate::Kind::Camp);
+        assert!(map(wild, Host::Auto) == map(wild, Host::Goblins), "местность та же");
+        assert!(map(camp, Host::Hunters) != map(camp, Host::Goblins), "а лагерь другой");
+    }
+
     #[test]
     fn an_abandoned_wild_has_no_rubble_indoors() {
         let bad = sweep([40, 30], 0..12, "рев", &|_, p| p.mood = Mood::Abandoned);
@@ -1788,6 +1894,118 @@ mod tests {
         let side = |i: usize, p: &mut Plan| p.river = [River::North, River::East, River::South, River::West][i / 4 % 4];
         bad.extend(sweep([16, 30], 0..16, "река", &side));
         bad.extend(sweep([24, 24], 0..16, "река", &side));
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Лагеря перебором: костёр посреди карты и в стороне от дороги, «Проверка» молчит, в палатку
+    /// можно войти. `own` — с палатками, повозками и кострами из библиотеки.
+    fn camps(host: Host, sizes: &[[u32; 2]], own: bool) -> Vec<String> {
+        use crate::library::{Asset, Kind as K};
+        let a = |name: &str| Asset::new(format!("pack:fa.dungeondraft_pack|textures/objects/{name}.webp"), &format!("FA/{name}.webp"), K::Object);
+        let names = [
+            "Tent_Cloth_Tan_A1_3x3", "Tent_Cloth_Red_A1_3x3", "Tent_Cloth_Tan_B2_2x2", "Tent_Cloth_Red_B2_2x2", "Tent_Cloth_Tan_E2_4x4", "Tent_Cloth_Red_E2_4x4", "Tent_Leather_Tan_B2_2x2", "Tent_Leather_Tan_E2_4x4",
+            "Campfire_Wood_Ashen_Stone_Earthy_Lit_C1_2x2", "Wagon_Wood_Ashen_A3_3x6", "Wagon_Wood_Ashen_B3_3x6", "Barrel_Wood_Ashen_A_1x1", "Crate_Wood_Ashen_A_1x1", "Cage_Wood_Ashen_A_2x2",
+        ];
+        let palette = || if own { Palette::from_library(&names.map(a), Box::new(crate::palette::fake_measure)) } else { Palette::builtin() };
+        let mut all = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let (hills, season) = (Hills::ALL[(i + host as usize) % 4], Season::ALL[(i + host as usize) % 5]);
+            let seed = format!("стан{i}");
+            let what = format!("{host:?} «{seed}» {size:?} {hills:?} {season:?}");
+            let mut p = Plan::random(&crate::generate::Options { kind: crate::generate::Kind::Camp, seed, hills, season, host, ..Default::default() }, size);
+            p.assets = if own { Assets::Library } else { Assets::Builtin };
+            let mut m = Map::new(size[0], size[1]);
+            let (r, marks) = build_marked(&mut m, &p, 0, palette()).unwrap();
+            let mut bad = flaws(&m, &marks, &[], &r.warnings, &palette());
+            bad.extend(r.warnings);
+            bad.extend(super::super::dungeon::staging::audit_open(&m).into_iter().map(|i| i.text));
+            let mid = [m_half(size[0]), m_half(size[1])];
+            let fires = m.props.iter().filter(|q| q.asset.to_lowercase().contains("campfire"));
+            if !fires.into_iter().any(|q| gap(q.pos, mid) < size[0].max(size[1]) as f32 * 0.42) {
+                bad.push("посреди карты нет костра".into());
+            }
+            let tents: Vec<&Prop> = m.props.iter().filter(|q| q.is_tent()).collect();
+            // У обоза шатёр один, зато возы.
+            if own && size[0].min(size[1]) > 25 && tents.len() < if host == Host::Merchants { 1 } else { 2 } {
+                bad.push(format!("палаток {}", tents.len()));
+            }
+            bad.extend(m.props.iter().filter(|q| q.asset.contains("/Tent_") && q.open.is_none()).map(|q| format!("палатка без входа у {:?}", q.pos)));
+            // Крона не накрывает палатку, и ствол в ней не стоит.
+            for t in &tents {
+                let c = t.corners();
+                for k in m.props.iter().filter(|k| k.is_canopy() && !k.is_awning()) {
+                    let near = (0..4).map(|i| map::segment_distance(k.pos, c[i], c[(i + 1) % 4])).fold(f32::INFINITY, f32::min);
+                    let crown = k.size[0].max(k.size[1]) * k.scale * 0.45;
+                    if near < crown - 0.35 || crate::export::inside(k.pos, &[c[0], c[1], c[2], c[3], c[0]]) {
+                        bad.push(format!("«{}» {:?}×{:.2} у {:?} на палатке {:?}×{:.2} у {:?}", k.asset, k.size, k.scale, k.pos, t.size, t.scale, t.pos));
+                    }
+                }
+            }
+            all.extend(bad.into_iter().map(|f| format!("{what}: {f}")));
+        }
+        all
+    }
+
+    const YARDS: [[u32; 2]; 10] = [[36, 32], [30, 40], [18, 18], [60, 24], [16, 22], [20, 20], [18, 18], [24, 24], [22, 16], [18, 18]];
+
+    #[test]
+    fn camps_of_quiet_folk_hold_together() {
+        let bad: Vec<String> = [Host::Auto, Host::Travelers, Host::Hunters, Host::Merchants].into_iter().flat_map(|h| camps(h, &YARDS, false)).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn camps_of_armed_folk_hold_together() {
+        let bad: Vec<String> = [Host::Bandits, Host::Soldiers, Host::Goblins].into_iter().flat_map(|h| camps(h, &YARDS, false)).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Колодец по просьбе — за частоколом или внутри него, но не на кольях.
+    #[test]
+    fn asked_things_keep_off_the_palisade() {
+        let mut bad = Vec::new();
+        for i in 0..32 {
+            let host = [Host::Bandits, Host::Soldiers][i % 2];
+            let mut p = Plan::random(&crate::generate::Options { kind: crate::generate::Kind::Camp, seed: format!("кол{i}"), host, ..Default::default() }, [36, 32]);
+            p.objects = ["well", "table", "well", "table"].map(String::from).to_vec();
+            let mut m = Map::new(36, 32);
+            build_marked(&mut m, &p, 0, Palette::builtin()).unwrap();
+            for q in m.props.iter().filter(|q| q.asset == "builtin:well" || q.asset == "builtin:table") {
+                let c = q.corners().map(|c| mix(q.pos, c, 0.85));
+                let inside = |v: P| crate::export::inside(v, &[c[0], c[1], c[2], c[3], c[0]]);
+                if m.walls.iter().flat_map(|k| k.segments()).any(|(a, b)| (0..=8).any(|k| inside(mix(a, b, k as f32 / 8.0)))) {
+                    bad.push(format!("«кол{i}» {host:?}: «{}» на частоколе у {:?}", q.asset, q.pos));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}: {bad:#?}", bad.len());
+    }
+
+    /// Запустение сыплет камни на землю, а не на палатки.
+    #[test]
+    fn an_abandoned_camp_has_no_rubble_on_its_tents() {
+        use crate::library::{Asset, Kind as K};
+        let a = |name: &str| Asset::new(format!("pack:fa.dungeondraft_pack|textures/objects/{name}.webp"), &format!("FA/{name}.webp"), K::Object);
+        let names = ["Tent_Cloth_Tan_A1_3x3", "Tent_Cloth_Tan_B2_2x2", "Tent_Cloth_Tan_E2_4x4", "Tent_Leather_Tan_B2_2x2", "Tent_Leather_Tan_E2_4x4", "Rubble_Pile_Stone_Slate_A2_2x2", "Boulder_Stone_Slate_C1_1x1"];
+        let mut bad = Vec::new();
+        for i in 0..36 {
+            let kind = [crate::generate::Kind::Camp, crate::generate::Kind::Forest][i % 2];
+            let mut p = Plan::random(&crate::generate::Options { kind, seed: format!("брошен{i}"), ..Default::default() }, [36, 32]);
+            (p.mood, p.assets) = (Mood::Abandoned, Assets::Library);
+            let mut m = Map::new(36, 32);
+            build_marked(&mut m, &p, 0, Palette::from_library(&names.map(a), Box::new(crate::palette::fake_measure))).unwrap();
+            for t in m.props.iter().filter(|t| t.is_awning()) {
+                let c = t.corners();
+                let on = |q: &&Prop| ["Rubble", "Boulder"].iter().any(|w| q.asset.contains(w)) && crate::export::inside(q.pos, &[c[0], c[1], c[2], c[3], c[0]]);
+                bad.extend(m.props.iter().filter(on).map(|q| format!("«брошен{i}» {kind:?}: «{}» на палатке у {:?}", q.asset, t.pos)));
+            }
+        }
+        assert!(bad.is_empty(), "{}: {bad:#?}", bad.len());
+    }
+
+    #[test]
+    fn camps_with_own_tents_have_a_way_in() {
+        let bad: Vec<String> = [Host::Travelers, Host::Merchants, Host::Bandits, Host::Soldiers, Host::Goblins].into_iter().flat_map(|h| camps(h, &YARDS[..2], true)).collect();
         assert!(bad.is_empty(), "{bad:#?}");
     }
 

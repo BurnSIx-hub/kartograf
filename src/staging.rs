@@ -1272,6 +1272,7 @@ pub(super) fn drawn(index: usize, p: &Prop) -> check::Obj {
         rot: p.rot as f64,
         layer: p.layer() as i32,
         canopy: p.is_canopy(),
+        tent: p.is_tent(),
         vis: seen.map(|[l, t, r, b]| [r2(l * w), r2(t * h), r2(r * w), r2(b * h)]),
         mask,
         game: false,
@@ -1295,6 +1296,14 @@ pub(in crate::procgen) fn audit_open(m: &Map) -> Vec<check::Issue> {
         Some(check::House { index: n + i, area: None, points: p.rings.first()?.iter().map(|&q| pt(q)).collect(), flat: p.form == crate::map::RoofForm::Flat })
     }));
     check::run(&all)
+}
+
+/// До чего фишка от `from` не доходит: номера целей ([`check::cut_off`]). Кучи щебня, о которых
+/// проверка молчит, здесь — преграда.
+#[cfg(test)]
+pub(in crate::procgen) fn out_of_reach(m: &Map, from: [f64; 4], goals: &[([f64; 4], f64)]) -> Vec<usize> {
+    let edges = m.room_edges().into_iter().map(|s| (s.0.map(f64::from), s.1.map(f64::from)));
+    check::cut_off(&view(m, edges, &|_| true), [0.0, 0.0, m.width as f64, m.height as f64], from, goals)
 }
 
 /// Карта глазами проверки; предметы — только там, где `there`.

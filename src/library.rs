@@ -129,7 +129,7 @@ pub const BUILTIN_OBJECTS: [(&str, &str, [f32; 2], &[u8]); 55] = [
 /// полоса гребня стены, бесшовная по длине, высотой «толщина × 256» с обводкой
 /// по краям, как в паках FA (`tools/walls.py`); исходные текстуры — ambientCG CC0,
 /// сборка всех стен и проёмов — `tools/walls_cc0.py`.
-pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 22] = [
+pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 23] = [
     ("wall_stone_blocks", "Каменные блоки", 0.45, include_bytes!("../assets/builtin/walls/stone_blocks.webp")),
     ("wall_sandstone", "Песчаник", 0.45, include_bytes!("../assets/builtin/walls/sandstone.webp")),
     ("wall_brick", "Кирпич", 0.35, include_bytes!("../assets/builtin/walls/brick.webp")),
@@ -138,6 +138,7 @@ pub const BUILTIN_WALLS: [(&str, &str, f32, &[u8]); 22] = [
     ("wall_ruined_blocks", "Руины из блоков", 0.45, include_bytes!("../assets/builtin/walls/ruined_blocks.webp")),
     ("wall_wood", "Доски", 0.3, include_bytes!("../assets/builtin/walls/wood.webp")),
     ("wall_palisade", "Частокол", 0.4, include_bytes!("../assets/builtin/walls/palisade.webp")),
+    ("wall_stakes", "Частокол из кольев", 0.4, include_bytes!("../assets/builtin/walls/stakes.webp")),
     ("wall_metal", "Металл", 0.3, include_bytes!("../assets/builtin/walls/metal.webp")),
     // Тюремная решётка, `tools/bars.py`: сквозь неё видно ([`is_bars`]).
     ("wall_bars", "Решётка", 0.14, include_bytes!("../assets/builtin/walls/bars.webp")),
@@ -386,7 +387,7 @@ pub fn is_bar_door(key: &str) -> bool {
 
 /// Стены из отдельных штук (брёвна частокола): картинка — ряд из стольких
 /// кругов, и программа расставляет их вдоль стены, а не тянет полосу.
-pub const STAMPED_WALLS: [(&str, u32); 1] = [("wall_palisade", 8)];
+pub const STAMPED_WALLS: [(&str, u32); 2] = [("wall_palisade", 8), ("wall_stakes", 8)];
 
 pub fn builtin_wall_stamps(key: &str) -> Option<u32> {
     let id = key.strip_prefix(BUILTIN)?;

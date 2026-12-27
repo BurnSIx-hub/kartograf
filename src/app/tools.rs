@@ -693,8 +693,7 @@ impl App {
         }
         p.scale = scale;
         if let (Some(k), Some(sz)) = (asset, size) {
-            p.asset = k;
-            p.size = sz;
+            p.redraw(k, sz);
         }
         match recolor {
             Some(Some(c)) => p.asset = library::tint_key(c, &p.asset),
@@ -2000,6 +1999,9 @@ impl App {
         }
         if !a["building"].is_null() {
             o.ruin = serde_json::from_value(a["building"].clone()).map_err(|_| "building: auto, monastery, outpost или temple")?;
+        }
+        if !a["host"].is_null() {
+            o.host = serde_json::from_value(a["host"].clone()).map_err(|_| "host: auto, travelers, hunters, merchants, bandits, soldiers или goblins")?;
         }
         if !a["season"].is_null() {
             o.season = serde_json::from_value(a["season"].clone()).map_err(|_| "season: summer, spring, autumn, winter или magic")?;
